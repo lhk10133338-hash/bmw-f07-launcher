@@ -493,6 +493,26 @@ class LauncherActivity : ScaledActivity() {
 
     private fun applyPreset(index: Int) {
         val preset = cachedPresets.getOrNull(index) ?: return
+        // v4.16: a preset that would change nothing is not applied again. Its apps are already in
+        // their panes at that ratio, and the launch path below would start them a second time —
+        // with `FLAG_ACTIVITY_RESET_TASK_IF_NEEDED` on the launch intent, which pops an open
+        // navigation route or a player back to the app's main activity. (Until v4.16 the second
+        // tap of a preset was what switched the apps, so this is also the tap a driver may still
+        // make out of habit.)
+        if (preset.ratio == ratio && preset.left == leftPkg && preset.right == rightPkg &&
+            fullscreen == null
+        ) {
+            currentPreset = index
+            updatePresetHighlight()
+            // The press is not wasted: the panes are checked the way a return checks them, so a
+            // pane whose app the platform took away is started again (and one that is drawing is
+            // left alone — no launch intent, so no route is reset).
+            val sides = HashSet<Side>()
+            if (leftPkg != null) sides.add(Side.LEFT)
+            if (rightPkg != null) sides.add(Side.RIGHT)
+            engine?.resume(sides)
+            return
+        }
         val inlineRatioChanges = engine?.inline == true && (preset.ratio != ratio || fullscreen != null)
         if (inlineRatioChanges) {
             leftPkg = preset.left
@@ -504,6 +524,9 @@ class LauncherActivity : ScaledActivity() {
             if (preset.left == null) engine?.clear(Side.LEFT)
             if (preset.right == null) engine?.clear(Side.RIGHT)
             setFullscreen(null)
+            // v4.16: the engine keeps each pane's display and resizes it, so it also has to carry
+            // the preset's apps onto it — the ratio and the apps change in this one tap (see
+            // VirtualDisplayEngine.applyPackagesOnLiveDisplay).
             setRatio(preset.ratio, persist = true, commit = true)
             updateEmptyStates()
             currentPreset = index

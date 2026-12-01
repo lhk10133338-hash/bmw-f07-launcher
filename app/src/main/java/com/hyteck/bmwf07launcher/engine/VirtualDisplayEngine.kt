@@ -237,6 +237,40 @@ import kotlin.math.abs
 * log says `resize sent=false` — the fallback launch only happens when the move failed, because ending a
 * running app is what the user asked to stop.
 *
+* ## v4.16 — the same tap that changes the ratio changes the app (2026-11-30)
+*
+* The car unit tested v4.15: "옆에 독에서 설정해 놓은 비율을 여러 개 설정해 놓고, 독에서 선택해서 바꾸면 처음에
+* 한 번 딱 눌렀을 때는 비율은 바뀌는데 앱이 변경이 안 된다. 두 번째 누르면 바뀐다." One tap, half a change.
+*
+* The launcher halves were both right. `LauncherActivity.applyPreset` takes the quick path whenever the preset
+* also changes the ratio: it records the two packages with `preparePackages` (which only states the intention —
+* v4.11), changes the ratio, and lets the layout pass replace each pane's display, so the *new* app is started on
+* the display the pane is about to have. v4.15 then changed what "replace the display" means: the live display is
+* kept and resized in place (CarCar's pattern, see [finishPendingSwap]), which is why the ratio did move. What that
+* branch never did was look at [packages]: it resized the display the **old** app was on and left it there.
+*
+* The second tap worked only by accident of the same condition: the ratio was equal by then, so `applyPreset` fell
+* through to the plain `applySide` path, which calls [launch] — and a launch does switch the app.
+*
+* v4.16 keeps the in-place resize and makes it carry the pane's app with it
+* ([applyPackagesOnLiveDisplay]):
+*
+*  - `packages[side]` is compared with the app the pane is really showing ([occupantOf]); a pane moving on to
+*    another app has the old one taken off the display ([TaskMover.removeTasks]) before the new one is started
+*    there — the same rule v4.11 gave the launch path, so a navigation app cannot keep talking behind the app that
+*    replaced it;
+*  - a pane the preset empties is emptied for real (the app on the kept display is ended), instead of being left
+*    running behind the empty overlay;
+*  - a pane that keeps its app only gets it woken on the display that was resized (and the auto-play step, where
+*    the player was recreated), exactly as the move path does for a created display — no app is restarted.
+*
+* The other half of the same report is on the launcher side: pressing a preset that changes nothing (the ratio and
+* both apps already match) no longer re-launches them, because a launch intent carries
+* `FLAG_ACTIVITY_RESET_TASK_IF_NEEDED` and can pull an open route or a player back to the app's main activity.
+*
+* A display this engine never froze is also never sent `setDisplayState(true)` from this path any more (v4.11 — that
+* call is what blanked both panes in v4.1); the pane fullscreen hides is resumed by [setPaneVisible] alone.
+*
 * ## What else is kept from v4.0–v4.4
  *
  *  - The first display of a pane is created exactly the way v4.0 created it and the way CarCar
@@ -1036,26 +1070,33 @@ class VirtualDisplayEngine(
             // v4.15 (CarCar La8/c0 pattern): keep the live virtual display and swap in a fresh
             // TextureView/SurfaceTexture with setDefaultBufferSize + setSurface + resize. The app
             // never restarts and DisplayContent resizes cleanly to the new pane width.
+            //
+            // v4.16: "show" is no longer sent to this display. A display this engine never froze
+            // is left alone (v4.11 — `setDisplayState(true)` on one is what blanked both panes in
+            // v4.1), and a display it *did* freeze (fullscreen) is resumed only by
+            // [setPaneVisible], so this branch has nothing to say about the state.
             newView.surfaceTexture?.setDefaultBufferSize(width, height)
             pending.host.setSurface(oldId, surface)
             pending.host.resize(oldId, width, height, dpi)
-            if (!frozenPanes.contains(side)) pending.host.setState(oldId, true)
             panes[side] = Pane(oldId, surface, width, height, dpi)
             swappedAt[side] = System.currentTimeMillis()
             surfaceLost.remove(side)
             lossRepairs.remove(side)
             hideStatus(side)
+            val sizeChanged = abs(pending.oldPane.width - width) > SIZE_TOLERANCE ||
+                abs(pending.oldPane.height - height) > SIZE_TOLERANCE
             Log.i(
                 TAG,
                 "pane $side resized display $oldId in place to ${width}x$height @$dpi " +
-                    "(wasLost=$wasLost, surface=${surface.hashCode()})"
+                    "(wasLost=$wasLost, sizeChanged=$sizeChanged, " +
+                    "surface=${surface.hashCode()})"
             )
-            if (wasLost) {
-                packages[side]?.let { pkg ->
-                    wakeOnDisplay(side, pkg, oldId)
-                    scheduleRewake(side, pkg, oldId)
-                }
-            }
+            // v4.16: the display was kept, so the app it held is still on it — but what the pane
+            // is *meant* to show may have moved on in the very same tap (a dock preset changes the
+            // ratio and the apps together). Until v4.16 nothing compared the two here, so the
+            // first tap resized the display and left the old app, and only a second tap — which
+            // found the ratio already equal and took the launch path — switched it.
+            applyPackagesOnLiveDisplay(side, oldId, sizeChanged, wasLost)
             handler.postDelayed({
                 if (!released) {
                     (pending.oldView.parent as? ViewGroup)?.removeView(pending.oldView)
@@ -1085,6 +1126,88 @@ class VirtualDisplayEngine(
             lastSwapEndedAt = System.currentTimeMillis()
         }
     }
+
+    /**
+     * v4.16: makes the app a pane shows agree with the app the launcher asked for, on a display
+     * that was **kept** and resized in place (the branch in [finishPendingSwap]).
+     *
+     * Same rule as the launch path has had since v4.11, applied to the app that is already on the
+     * display:
+     *
+     *  - the pane moves on to another app → the old app is ended on this display before the new
+     *    one is started there, so two navigation apps cannot talk over each other in the meantime;
+     *  - the pane is meant to be empty → the app it held is ended as well ([LauncherActivity]'s
+     *    preset path already asks for that, but a display that was rebuilt after it still has to
+     *    be told);
+     *  - the pane keeps its app → it is only woken on the display that was resized (the platform
+     *    reports the configuration change and an activity that was stopped by it draws nothing
+     *    until it is resumed), and the auto-play step runs for a player the re-layout left paused.
+     *    **The app is never restarted for this** — that is what v4.14 removed.
+     *
+     * Nothing here works on a guess about a pane whose app is unknown: an app is only ended when
+     * this engine knows which app it is, and a missing task is only taken as "gone" when the
+     * platform listed the display's tasks and none of them is the app ([TaskMover.hasTask]).
+     */
+    private fun applyPackagesOnLiveDisplay(
+        side: Side,
+        displayId: Int,
+        sizeChanged: Boolean,
+        wasLost: Boolean
+    ) {
+        val pkg = packages[side]
+        val occupant = occupantOf(side)
+        if (pkg == null) {
+            if (occupant != null) {
+                if (TaskMover.removeTasks(displayId, occupant)) {
+                    Log.i(TAG, "pane $side emptied; $occupant removed from display $displayId")
+                }
+                if (activePackages[side] == occupant) activePackages.remove(side)
+            }
+            return
+        }
+        if (pkg != occupant) {
+            // Another app for this pane, in the same tap that moved the divider. The app that is
+            // no longer shown goes first (v4.11), then the new one is started at the rectangle the
+            // display was just resized to, so it is measured at the pane's size from the start.
+            if (occupant != null) {
+                if (TaskMover.removeTasks(displayId, occupant)) {
+                    Log.i(TAG, "pane $side removed $occupant from display $displayId before $pkg")
+                }
+                if (activePackages[side] == occupant) activePackages.remove(side)
+            }
+            val started = launchOnDisplay(side, pkg, displayId, reorder = false, fatal = false)
+            Log.i(
+                TAG,
+                "pane $side switched to $pkg on the kept display $displayId " +
+                    "(was $occupant, started=$started)"
+            )
+            if (started) {
+                // The display was being resized as this launch went in; one more look a moment
+                // later is what made the created-display path reliable (v4.10).
+                scheduleRewake(side, pkg, displayId)
+            }
+            return
+        }
+        // The same app stays on the display: only its rectangle moved.
+        if (!TaskMover.hasTask(displayId, pkg)) {
+            Log.w(TAG, "pane $side app $pkg is gone from display $displayId; starting it again")
+            launchOnDisplay(side, pkg, displayId, reorder = false, fatal = false)
+            return
+        }
+        if (sizeChanged || wasLost) {
+            Log.i(
+                TAG,
+                "pane $side kept $pkg across the resize of display $displayId; waking it " +
+                    "(sizeChanged=$sizeChanged, wasLost=$wasLost)"
+            )
+            wakeOnDisplay(side, pkg, displayId)
+            scheduleRewake(side, pkg, displayId)
+            if (sizeChanged) onAppRestarted?.invoke(side, pkg)
+        }
+    }
+
+    /** The app this pane is really showing right now (v4.16) — see [applyPackagesOnLiveDisplay]. */
+    private fun occupantOf(side: Side): String? = activePackages[side] ?: shownPackages[side]
 
     private fun completeSwap(
         side: Side,
@@ -1116,7 +1239,11 @@ class VirtualDisplayEngine(
         )
 
         val pkg = packages[side]
-        val sameApp = pkg != null && pkg == activePackages[side]
+        // v4.16: the app the pane is really showing, whether the last launch recorded it as active
+        // or only as shown (both are kept because a preset states its intention before anything is
+        // started — v4.11); the same question [applyPackagesOnLiveDisplay] asks on the kept path.
+        val occupant = occupantOf(side)
+        val sameApp = pkg != null && pkg == occupant
         // v4.14: a size change no longer divides the paths. The app that is already running in
         // this pane is carried onto the new display and then **resized** to its rectangle by the
         // platform, so a ratio change does not end it (the user's report on v4.13: "비율 변경할
@@ -1174,7 +1301,6 @@ class VirtualDisplayEngine(
             // shown is taken off the old display so it cannot talk from behind the new one, and
             // the desired app is started on the new display at its rectangle.
             if (sizeChanged) {
-                val occupant = activePackages[side]
                 if (occupant != null && occupant != pkg) {
                     TaskMover.removeTasks(oldPane.displayId, occupant)
                 }
