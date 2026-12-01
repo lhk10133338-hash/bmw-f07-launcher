@@ -105,6 +105,19 @@ class Settings(context: Context) {
         }
 
     /**
+     * v4.17: the wait used when the music app is being started by the boot itself.
+     *
+     * A player opened on a running system shows its player within the delay the user chose, but a
+     * player that is cold-started next to a navigation app on this unit is still loading its
+     * splash, its database and its session when that delay is up. The car unit answered the PLAY
+     * keys of v4.16 with the system's ANR dialog ("응답 없음 · 대기", 2026-12-01), so a cold start
+     * waits at least [COLD_START_MIN_AUTO_PLAY_DELAY_SEC] seconds first. A longer delay the user
+     * picked is kept as it is.
+     */
+    val autoPlayColdStartDelaySec: Int
+        get() = maxOf(autoPlayDelaySec, COLD_START_MIN_AUTO_PLAY_DELAY_SEC)
+
+    /**
      * v4.9: hold the PLAY key back until a data connection exists. The unit's LTE link is
      * usually up a few seconds after boot, and streaming players refuse to start without it.
      */
@@ -310,6 +323,12 @@ class Settings(context: Context) {
         const val MIN_AUTO_PLAY_DELAY_SEC = 0
         const val MAX_AUTO_PLAY_DELAY_SEC = 15
         const val DEFAULT_AUTO_PLAY_DELAY_SEC = 3
+
+        /**
+         * v4.17: the shortest first wait a cold-started player gets before its first PLAY key.
+         * See [Settings.autoPlayColdStartDelaySec].
+         */
+        const val COLD_START_MIN_AUTO_PLAY_DELAY_SEC = 6
 
         const val MAX_PRESETS = 12
         const val MIN_DPI = 120

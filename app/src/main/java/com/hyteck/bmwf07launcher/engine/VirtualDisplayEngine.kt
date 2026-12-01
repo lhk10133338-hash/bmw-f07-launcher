@@ -237,6 +237,33 @@ import kotlin.math.abs
 * log says `resize sent=false` — the fallback launch only happens when the move failed, because ending a
 * running app is what the user asked to stop.
 *
+* ## v4.17 — one launch per pane at the boot (2026-12-01)
+*
+* The car unit reported: "런처에서 시작하면 음악앱이 자꾸 응답 없음 · 대기 이런게 떠. 아직 부팅전에 뭔가명령이
+* 계속나가서 그런가?" — the system's ANR dialog for the music app, every time the launcher brought the
+* session up.
+*
+* Three things met at that moment. The launcher asked for a pane's app from more than one place (the layout
+* pass that creates the display starts what `packages` holds — [createDisplay] — and the launcher's own
+* `launchApp` asks again a moment later), both panes were cold-started in the same frame, and 3 s later the
+* auto-play step began pushing PLAY keys at a player whose main thread was still loading. The second launch of
+* an app that is still starting is the expensive one: the platform has to hand a brand-new start request to a
+* process that has not finished its first.
+*
+* v4.17 leaves the launch paths as they are and puts one answer in front of them, where every one of them
+* arrives ([launchOnDisplay]):
+*
+*  - a pane that was given **the same app on the same display** within [LAUNCH_DEDUPE_MS] is not given it
+*    again — the launch returns as if it had gone out, so callers keep their flow;
+*  - [repairPane] (the 280 ms return check) no longer takes "no task yet" for "the app is gone" while an app it
+*    started less than [STARTUP_SETTLE_MS] ago is still coming up on that same display, which is the third place
+*    the old code launched the music app again;
+*  - a pane that is emptied or given a new intention ([clear], [forget]) forgets its mark, so a swap or a preset
+*    right after a boot still starts both apps.
+*
+* The launcher staggers the two cold starts itself ([LauncherActivity.startSession]): the second pane waits
+* 600 ms even in this engine's mode, where the two used to go out together.
+*
 * ## v4.16 — the same tap that changes the ratio changes the app (2026-11-30)
 *
 * The car unit tested v4.15: "옆에 독에서 설정해 놓은 비율을 여러 개 설정해 놓고, 독에서 선택해서 바꾸면 처음에
@@ -352,6 +379,18 @@ class VirtualDisplayEngine(
 
     private val packages = HashMap<Side, String>()
     private val activePackages = HashMap<Side, String>()
+
+    /**
+     * The app last launched into a pane, on which display and when (v4.17).
+     *
+     * Only used to keep the boot from starting one app two or three times in a second: the layout
+     * pass that creates a pane's display starts what [packages] holds, and the launcher's own
+     * `launchApp` — or the 280 ms return check — can ask for the same app again while the first
+     * start is still being created in its process. See the class header.
+     */
+    private class LaunchMark(val pkg: String, val displayId: Int, val at: Long)
+
+    private val launchMarks = HashMap<Side, LaunchMark>()
 
     /**
      * The app last launched into a pane (v4.11). Kept apart from [packages], which is the app the
@@ -732,10 +771,32 @@ class VirtualDisplayEngine(
         }
 
         if (!TaskMover.hasTask(pane.displayId, pkg)) {
+            // v4.17: "no task yet" is not "gone" for an app this engine started a moment ago —
+            // the task of a cold-started player appears several hundred ms after the launch, and
+            // starting it a second time is what put the unit in front of an ANR dialog.
+            val age = launchAge(side, pkg, pane.displayId)
+            if (age in 0..STARTUP_SETTLE_MS) {
+                Log.i(
+                    TAG,
+                    "pane $side $pkg was started ${age}ms ago on display ${pane.displayId}; " +
+                        "it is still coming up, not starting it again"
+                )
+                return true
+            }
             Log.w(TAG, "pane $side app $pkg is gone from display ${pane.displayId}; starting it again")
             launchOnDisplay(side, pkg, pane.displayId, reorder = false)
         }
         return true
+    }
+
+    /**
+     * How long ago this pane was given [pkg] on [displayId], in ms (v4.17); [Long.MAX_VALUE] when
+     * it was not. See [LaunchMark].
+     */
+    private fun launchAge(side: Side, pkg: String, displayId: Int): Long {
+        val mark = launchMarks[side] ?: return Long.MAX_VALUE
+        if (mark.pkg != pkg || mark.displayId != displayId) return Long.MAX_VALUE
+        return System.currentTimeMillis() - mark.at
     }
 
     /**
@@ -1162,6 +1223,8 @@ class VirtualDisplayEngine(
                     Log.i(TAG, "pane $side emptied; $occupant removed from display $displayId")
                 }
                 if (activePackages[side] == occupant) activePackages.remove(side)
+                // v4.17: whatever this pane was given last has been taken off the display.
+                launchMarks.remove(side)
             }
             return
         }
@@ -1174,6 +1237,8 @@ class VirtualDisplayEngine(
                     Log.i(TAG, "pane $side removed $occupant from display $displayId before $pkg")
                 }
                 if (activePackages[side] == occupant) activePackages.remove(side)
+                // v4.17: the previous instance is gone, so this is a real start.
+                launchMarks.remove(side)
             }
             val started = launchOnDisplay(side, pkg, displayId, reorder = false, fatal = false)
             Log.i(
@@ -1466,6 +1531,9 @@ class VirtualDisplayEngine(
                 Log.i(TAG, "pane $side removed $previous from display $displayId before $packageName")
             }
             if (activePackages[side] == previous) activePackages.remove(side)
+            // v4.17: the app this pane was given last is off the display now, so the launch below
+            // is a real start and must not be taken for a repeat (see [launchOnDisplay]).
+            launchMarks.remove(side)
         }
         launchOnDisplay(side, packageName, displayId, reorder = false)
     }
@@ -1483,6 +1551,8 @@ class VirtualDisplayEngine(
     private fun forget(side: Side) {
         packages.remove(side)
         activePackages.remove(side)
+        // v4.17: a new intention is a new launch, even when the app is the same one.
+        launchMarks.remove(side)
     }
 
     override fun clear(side: Side) {
@@ -1492,6 +1562,8 @@ class VirtualDisplayEngine(
         val pkg = shownPackages.remove(side)
         packages.remove(side)
         activePackages.remove(side)
+        // v4.17: an emptied pane starts its next app fresh, even inside the launch-dedupe window.
+        launchMarks.remove(side)
         if (pkg != null) {
             val displayId = panes[side]?.displayId ?: return
             if (TaskMover.removeTasks(displayId, pkg)) {
@@ -1622,6 +1694,21 @@ class VirtualDisplayEngine(
             onMessage("앱을 찾을 수 없습니다: $packageName")
             return false
         }
+        // v4.17: the same app, on the same display, asked for twice in a moment. One of these
+        // callers is the layout pass that creates a pane's display ([createDisplay]), another is
+        // the launcher's launchApp, a third is the return check ([repairPane]); with a cold-starting
+        // player the platform stacks three start requests onto one busy process and the system
+        // shows "응답 없음 · 대기". The first one is enough.
+        val age = launchAge(side, packageName, displayId)
+        if (age in 0..LAUNCH_DEDUPE_MS) {
+            Log.i(
+                TAG,
+                "pane $side was given $packageName on display $displayId ${age}ms ago; " +
+                    "not starting it again"
+            )
+            shownPackages[side] = packageName
+            return true
+        }
         shownPackages[side] = packageName
         intent.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
@@ -1643,6 +1730,9 @@ class VirtualDisplayEngine(
         }
         val options = ActivityOptions.makeBasic()
         options.setLaunchDisplayId(displayId)
+        // v4.17: recorded before the call, so a launch the platform refuses is not retried in a
+        // tight loop either (the pane names the failure — see below).
+        launchMarks[side] = LaunchMark(packageName, displayId, System.currentTimeMillis())
         return try {
             context.startActivity(intent, options.toBundle())
             activePackages[side] = packageName
@@ -1759,6 +1849,20 @@ class VirtualDisplayEngine(
 
         /** A pixel of rounding between the pane rectangle and the display metrics is normal. */
         private const val SIZE_TOLERANCE = 2
+
+        /**
+         * v4.17: the same app is not started twice on one display inside this window — see
+         * [launchOnDisplay]. Long enough to cover the layout pass, the launcher's own launch and
+         * the 280 ms return check of one boot, short enough that a real "open it again" tap works.
+         */
+        private const val LAUNCH_DEDUPE_MS = 1_500L
+
+        /**
+         * v4.17: how long after a launch a missing task is read as "still starting" rather than
+         * "gone" — see [repairPane]. A cold player's task appears well inside this, and the pane
+         * is checked again on the next return after it.
+         */
+        private const val STARTUP_SETTLE_MS = 4_000L
 
         /** ~2.6 s of waiting for the Shizuku touch service before the local host is used. */
         private const val MAX_WAIT_TRIES = 40

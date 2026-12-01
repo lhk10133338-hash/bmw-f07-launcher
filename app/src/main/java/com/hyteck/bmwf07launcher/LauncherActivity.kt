@@ -136,6 +136,20 @@ class LauncherActivity : ScaledActivity() {
     private var autoPlaySendCount = 0
     private val autoPlaySteps = ArrayList<Runnable>()
 
+    /**
+     * v4.17: how long after the session starts the music app is still being cold-started.
+     *
+     * See [markColdStart]. While this is in the future, [scheduleAutoPlay] gives the player a
+     * longer first wait and only a few, widely spaced retries, because a key that arrives while
+     * the player is still loading its splash, its database and its media session is what the car
+     * unit answered with the system's ANR dialog ("음악앱이 자꾸 응답 없음 · 대기", 2026-12-01).
+     */
+    private var coldStartUntil = 0L
+
+    /** Per-request retry spacing and attempt limit, set by [scheduleAutoPlay] (v4.17). */
+    private var autoPlayRetryMs = AUTO_PLAY_RETRY_MS
+    private var autoPlayMaxAttempts = MAX_AUTO_PLAY_ATTEMPTS
+
     private val restoreRunnable = Runnable {
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@Runnable
         if (suppressAutoRestore) return@Runnable
@@ -904,6 +918,14 @@ class LauncherActivity : ScaledActivity() {
      *
      * v4.9: how long that is, and whether to wait for data first, comes from the settings; the
      * key is repeated while the player stays silent (see the user report of 2026-11-27).
+     *
+     * v4.17: the boot itself is not that moment. A player cold-started beside a navigation app is
+     * still loading when the user's delay (3 s by default) is up, and the four keys v4.9 sent 2 s
+     * apart went into a main thread that had not finished starting: the car unit answered with the
+     * system's ANR dialog ("음악앱이 자꾸 응답 없음 · 대기", 2026-12-01). A cold start now waits at
+     * least [Settings.COLD_START_MIN_AUTO_PLAY_DELAY_SEC] seconds (the user's own delay wins when
+     * it is longer), retries every [AUTO_PLAY_COLD_RETRY_MS] instead of every
+     * [AUTO_PLAY_RETRY_MS], and gives up after [AUTO_PLAY_COLD_MAX_ATTEMPTS] keys.
      */
     private fun scheduleAutoPlay(pkg: String) {
         if (!settings.autoPlayMusic) {
@@ -916,10 +938,29 @@ class LauncherActivity : ScaledActivity() {
         val token = autoPlayToken
         autoPlaySendCount = 0
         autoPlayNetworkWaitStart = 0L
-        val delayMs = settings.autoPlayDelaySec * 1_000L
-        Log.i(TAG, "auto play: $pkg in ${delayMs}ms, waitNetwork=${settings.autoPlayWaitNetwork}")
+        val cold = isColdStart()
+        val delayMs = (if (cold) settings.autoPlayColdStartDelaySec else settings.autoPlayDelaySec)
+            .toLong() * 1_000L
+        autoPlayRetryMs = if (cold) AUTO_PLAY_COLD_RETRY_MS else AUTO_PLAY_RETRY_MS
+        autoPlayMaxAttempts = if (cold) AUTO_PLAY_COLD_MAX_ATTEMPTS else MAX_AUTO_PLAY_ATTEMPTS
+        Log.i(
+            TAG,
+            "auto play: $pkg in ${delayMs}ms (cold=$cold, retry=${autoPlayRetryMs}ms, " +
+                "max=$autoPlayMaxAttempts), waitNetwork=${settings.autoPlayWaitNetwork}"
+        )
         postAutoPlayStep(delayMs) { awaitNetworkOrPlay(token, pkg) }
     }
+
+    /**
+     * v4.17: marks the moment the boot session started, so [scheduleAutoPlay] can tell a player
+     * that is being cold-started from one the user just picked on a running system.
+     */
+    private fun markColdStart() {
+        coldStartUntil = SystemClock.elapsedRealtime() + COLD_START_WINDOW_MS
+    }
+
+    /** True while this boot's cold start is still settling — see [coldStartUntil]. */
+    private fun isColdStart(): Boolean = SystemClock.elapsedRealtime() < coldStartUntil
 
     /** Drops every waiting auto-play step; a step already running stops on its token. */
     private fun cancelAutoPlay() {
@@ -993,12 +1034,12 @@ class LauncherActivity : ScaledActivity() {
             Log.i(TAG, "auto play: $pkg is playing")
             return
         }
-        if (autoPlaySendCount >= MAX_AUTO_PLAY_ATTEMPTS) {
+        if (autoPlaySendCount >= autoPlayMaxAttempts) {
             Log.w(TAG, "auto play: no sound after $autoPlaySendCount keys, giving up")
             return
         }
-        Log.i(TAG, "auto play: no sound yet, retrying in ${AUTO_PLAY_RETRY_MS}ms")
-        postAutoPlayStep(AUTO_PLAY_RETRY_MS) { sendAutoPlayKey(token, pkg) }
+        Log.i(TAG, "auto play: no sound yet, retrying in ${autoPlayRetryMs}ms")
+        postAutoPlayStep(autoPlayRetryMs) { sendAutoPlayKey(token, pkg) }
     }
 
     /**
@@ -1252,6 +1293,7 @@ class LauncherActivity : ScaledActivity() {
     private fun startSession() {
         if (sessionStarted) return
         sessionStarted = true
+        markColdStart()
         if (settings.rememberSession) {
             if (leftPkg == null) leftPkg = repo.installedOrNull(settings.sessionLeft)
             if (rightPkg == null) rightPkg = repo.installedOrNull(settings.sessionRight)
@@ -1264,11 +1306,14 @@ class LauncherActivity : ScaledActivity() {
             leftPkg?.let { launchApp(Side.LEFT, it) }
             val right = rightPkg
             if (right != null) {
-                if (engine?.inline == true) {
-                    launchApp(Side.RIGHT, right)
-                } else {
-                    handler.postDelayed({ launchApp(Side.RIGHT, right) }, PANE_GAP_MS)
-                }
+                // v4.17: the two panes used to start in the same frame here even in the virtual
+                // display mode. A navigation app and a player cold-starting together is what the
+                // unit cannot take (the player answered with "응답 없음 · 대기"), so the second
+                // pane waits [COLD_START_PANE_GAP_MS]. The engine also refuses to start the same
+                // app twice on one display in that window (see VirtualDisplayEngine).
+                handler.postDelayed({
+                    if (!isFinishing && !isDestroyed) launchApp(Side.RIGHT, right)
+                }, COLD_START_PANE_GAP_MS)
             }
         }, SESSION_START_DELAY_MS)
         updateEmptyStates()
@@ -1279,6 +1324,7 @@ class LauncherActivity : ScaledActivity() {
         val coldStart = !sessionStarted
         if (coldStart) {
             sessionStarted = true
+            markColdStart()
             // v4.11: a launcher that was killed while the app drawer was open comes back from the
             // drawer's intent alone. The pane the drawer did not name comes back from the
             // remembered session instead of staying empty for the rest of the drive.
@@ -1303,8 +1349,11 @@ class LauncherActivity : ScaledActivity() {
                 if (isFinishing || isDestroyed) return@postDelayed
                 applyBounds(commit = false)
                 if (other != null) {
+                    // v4.17: one cold start at a time — see startSession().
                     if (engine?.inline == true) {
-                        launchApp(otherSide, other)
+                        handler.postDelayed({
+                            if (!isFinishing && !isDestroyed) launchApp(otherSide, other)
+                        }, COLD_START_PANE_GAP_MS)
                     } else {
                         handler.postDelayed({ launchApp(otherSide, other) }, PANE_GAP_MS)
                     }
@@ -1652,6 +1701,16 @@ class LauncherActivity : ScaledActivity() {
         private const val AUTO_PLAY_RETRY_MS = 2_000L
         private const val MAX_AUTO_PLAY_ATTEMPTS = 4
 
+        /**
+         * v4.17: a player that the boot itself is starting gets a wider berth — at most 3 keys,
+         * 3.5 s apart — so a still-loading app is not answered with an "응답 없음" dialog.
+         */
+        private const val AUTO_PLAY_COLD_RETRY_MS = 3_500L
+        private const val AUTO_PLAY_COLD_MAX_ATTEMPTS = 3
+
+        /** How long after the boot the music app still counts as cold-started (v4.17). */
+        private const val COLD_START_WINDOW_MS = 12_000L
+
         /** v4.9: data connection polling — once a second, 25 s at most. */
         private const val AUTO_PLAY_NETWORK_POLL_MS = 1_000L
         private const val AUTO_PLAY_NETWORK_TIMEOUT_MS = 25_000L
@@ -1674,5 +1733,12 @@ class LauncherActivity : ScaledActivity() {
 
         /** Gap between starting the two panes: one launch each, never in the same frame. */
         private const val PANE_GAP_MS = 350L
+
+        /**
+         * v4.17: the gap between the two panes of a cold start, in the virtual-display mode too.
+         * The unit's CPU and storage cannot bring a navigation app and a player up together — the
+         * player ended up with the system's ANR dialog (2026-12-01).
+         */
+        private const val COLD_START_PANE_GAP_MS = 600L
     }
 }
