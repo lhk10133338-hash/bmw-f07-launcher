@@ -1,4 +1,4 @@
-# BMW MN-Launcher 4.17
+# BMW MN-Launcher 4.18
 
 BMW F07 2016 530d xDrive 5GT + MEKEDE MN-L (Android 14, 2560×720 울트라와이드) 전용
 개인용 홈 런처입니다. Kotlin + Android SDK만 사용하며 네이티브 라이브러리(.so)가 없어
@@ -23,7 +23,149 @@ ARM64 실기기와 x86_64 에뮬레이터(LD플레이어 등) 모두에서 설�
 4.15는 화면을 갈아끼우지 않고 **살아 있는 가상화면을 제자리에서 리사이즈**하는 방식(원본 카카런처 패턴)으로 바꾼 버전이고,
 4.16은 그 방식에서 **독의 프리셋을 한 번 눌렀을 때 비율만 바뀌고 앱이 안 바뀌던** 문제를 고친 버전입니다(아래 4.16 절).
 4.17은 **런처가 부팅되며 세션을 열 때마다 음악 앱에 "응답 없음 · 대기"(ANR) 창이 뜨던** 문제를 고친 버전입니다(아래 4.17 절).
+4.18은 **FLO가 소리를 내며 재생 중인데도 그 위에 "응답하지 않음"이 뜨던** 문제를, 음악 자동 재생 코드와 가상화면 엔진 전체를 다시 점검해 고친 버전입니다(아래 4.18 절).
 상단 바·하단 바를 없애고 **화면 전체를 두 개의 분할 창**, 왼쪽에 **56dp 슬림 독**만 남겼습니다.
+
+## 4.18 — 재생 중인 FLO에 "응답하지 않음"이 뜨던 문제 (가상화면·자동재생 전수 점검)
+
+사용자 제보(2026-12-02): 사진 한 장 — FLO 화면이 그대로 그려져 있고 재생 바에는 `||`(재생 중)가 떠 있는데,
+그 위에 시스템의 **"FLO이(가) 응답하지 않음 · 앱 닫기 / 대기"** 창이 떠 있었습니다. 그리고
+*"Flo뿐만아니고 다른앱도 문제 될수있으니까 잘검토해"*, *"뭔 음악자동재생 코드에서 문제가 생기는듯"*.
+
+사진이 원인의 절반을 말해 줍니다. **앱은 소리를 내고 있었고 화면도 그려져 있었는데** 시스템은 그 앱의
+메인 스레드가 입력에 답하지 않는다고 판단한 상태입니다. 그런 모습이 나오는 길은 두 가지였고, 둘 다 런처가
+만들고 있었습니다. (세 번째·네 번째는 같은 조사에서 함께 찾은, 다른 앱에도 그대로 해당되는 원인입니다.)
+
+### 원인 1 — 앱이 그리던 표면이 사라진 뒤에도 가상화면이 그 표면을 계속 물고 있었다
+
+`engine/VirtualDisplayEngine.kt`의 `onSurfaceTextureDestroyed()`는 TextureView의 `SurfaceTexture`와 그 위의
+`Surface`를 즉시 `release()`한 뒤 `true`를 돌려주면서, 그 판의 `VirtualDisplay`에는 `setSurface(null)`을 하지
+않았습니다.
+
+런처가 다른 창에 가려지거나(후진 카메라·다른 앱·차량 메뉴), 비율이 바뀌어 TextureView가 갈아 끼워지거나,
+엔진이 다시 만들어질 때 TextureView의 소비자는 사라집니다. 그런데 가상화면은 그 BufferQueue에 계속 프레임을
+밀어 넣습니다. 앱 입장에서는 **자기가 그리는 창의 출력이 영원히 돌아오지 않는 상태**가 되고, RenderThread가
+`dequeueBuffer`에서 멈춘 뒤 메인 스레드도 프레임 동기화에서 입력을 처리하지 못합니다. 시스템은 그것을
+"응답하지 않음"으로 판정합니다 — 그때 화면에는 앱의 마지막 프레임이 그대로 남아 있으므로, 사진처럼 **멀쩡해
+보이는 앱 위에 ANR 창**이 뜨는 것입니다.
+
+수정 (`engine/VirtualDisplayEngine.kt`):
+
+- `onSurfaceTextureDestroyed()`가 표면을 해제하기 **전에** 그 판의 디스플레이를 표면에서 떼어 냅니다
+  (`host.setSurface(displayId, null)`, 새 `detachSurface()`). 이제 표면이 사라지면 앱은 잠시 "출력 없음"
+  상태일 뿐, 죽은 큐에 그리지 않습니다.
+- 엔진을 내릴 때(`release()`)도 판의 디스플레이를 먼저 떼고 나서 해제합니다. 셰이더·엔진 전환처럼 런처가
+  자신의 디스플레이를 통째로 버리는 순간에도 앱이 죽은 큐를 붙들지 않습니다.
+- 돌아오는 길은 v4.15 그대로입니다. 새 표면이 생기면 제자리 재부착(`setSurface` → `resize`)으로 다시 그립니다.
+
+### 원인 2 — 리사이즈·프리셋·복귀가 겹칠 때마다 PLAY 키가 최대 4번씩 나갔다
+
+`LauncherActivity`의 자동 재생은 **`AudioManager.isMusicActive` 하나만** 보고 "아직 안 울리니 키를 더 보내자"를
+판단했습니다. 스트리밍 앱은 재생 명령을 받고 **버퍼링·접속 중일 때 오디오 출력이 없습니다** — 즉 키를 이미
+받아 열심히 준비하고 있는데도 "무음"으로 읽혔고, 2초 간격으로 최대 4번까지 같은 키가 다시 들어갔습니다.
+그 키는 앱의 `MediaSession`을 거쳐 **앱의 메인 스레드**에서 처리됩니다. 준비로 바쁜 그 스레드에 키를
+계속 얹은 것이 ANR입니다. 여기에 요청이 겹치는 구조도 있었습니다.
+
+- `onAppRestarted`가 **리사이즈(비율 변경·프리셋)마다** `scheduleAutoPlay()`를 불렀고,
+- 독 프리셋(`applyPreset`)과 앱 선택(`launchApp`)도 각각 불렀으며,
+- 부팅 12초가 지나면 그 요청들은 모두 `3초 대기 + 2초 간격 최대 4회`라는 공격적인 정책으로 돌았습니다.
+- 키는 `AudioManager.dispatchMediaKeyEvent()`로 **런처 메인 스레드에서** 나갔습니다(바인더 호출 + 앱 세션 전달).
+
+수정 (`LauncherActivity.kt`, `AndroidManifest.xml`):
+
+| | v4.9 ~ v4.17 | v4.18 |
+|---|---|---|
+| 무엇을 보고 판단하나 | `isMusicActive` 만 | **앱의 `MediaSession` 재생 상태**(재생·버퍼링·접속·일시정지) + 오디오 믹서의 활성 플레이어 + `isMusicActive` |
+| 재생·버퍼링 중이면 | 2초 뒤 또 전송 | **아무 키도 보내지 않음** |
+| 일시정지 상태면 | 최대 4회 | **1회만** (살아서 답하는 세션이므로 한 번이면 충분) |
+| 최대 키 수 / 간격 | 4회(콜드 3회) / 2초(콜드 3.5초) | **2회(콜드 2회) / 5초** |
+| 같은 앱에 연속 전송 | 제한 없음 | **6초 안에 두 번 없음** (요청이 겹쳐도) |
+| 앱을 새로 열 때 첫 키 | 설정값(기본 3초) | 설정값, **최소 4초** |
+| 리사이즈 후 | 3초 뒤 2초 간격 최대 4회 | **음악이 살아 있으면 요청 자체를 만들지 않음**, 조용할 때만 7초 뒤 1회 |
+| 키를 보내는 곳 | 런처 메인 스레드 | 전용 스레드 `MN-MediaKey` |
+
+- 새 `playerPhase()`가 앱의 `MediaSession`(`MediaSessionManager.getActiveSessions`)과 오디오 믹서
+  (`getActivePlaybackConfigurations`)를 차례로 물어 `PLAYING` / `PAUSED` / `SILENT`를 돌려줍니다. 두 조회는
+  시그니처 권한이 필요한데, 플랫폼 서명 SystemUID 빌드는 그대로 보유하고(매니페스트에
+  `MEDIA_CONTENT_CONTROL`·`MODIFY_AUDIO_ROUTING` 선언) 일반 빌드는 예외를 받아 예전처럼 `isMusicActive`만
+  으로 동작합니다.
+- `onAppRestarted` → `onPaneRelayout()`: 리사이즈되는 **그 순간** 오디오가 살아 있으면(=플레이어가 리사이즈를
+  견뎠으면) 자동 재생 요청을 아예 만들지 않습니다. v4.12가 이 보정을 넣은 이유는 그때 비율 변경이 앱을
+  **재시작**시켰기 때문이고, v4.14 이후로는 앱을 옮기고 리사이즈할 뿐이라 재생 중이던 플레이어는 그대로
+  재생됩니다.
+- `dispatchPlayKey()`: `KEYCODE_MEDIA_PLAY`의 down/up을 `MN-MediaKey` 스레드에서 보냅니다. 런처 메인 스레드는
+  레이아웃·디스플레이 작업 중에 미디어 서비스 바인더를 기다리지 않습니다.
+
+### 원인 3 — 포커스가 오갈 때마다 두 창을 전부 "복구"했다
+
+`onWindowFocusChanged(true)`가 올 때마다 `scheduleRestore()` → `repairSides()`가 돌았습니다. 볼륨 팝업·토스트·
+시스템 대화상자·**ANR 창**은 이 화면을 멈추지 않고 포커스만 가져갔다 돌려주는데, 그때마다 창 하나에
+`getTasks` 바인더 왕복이 한 번씩, 태스크 목록이 잠깐 비어 보이면 `startActivity`까지 나갔습니다. 하필 앱이
+바쁜 순간에, 그 앱의 디스플레이를 상대로요.
+
+수정:
+
+- **새 `checkPanes()`** — 포커스만 돌아온 복귀는 **표면과 디스플레이만** 봅니다(앱 태스크 목록은 보지 않음).
+  앱까지 보는 확인은 1.2초 뒤 한 번만 따라가고, 창마다 2.5초에 한 번으로 제한합니다(`appCheckAt`).
+- `LauncherActivity`는 한 번의 복귀에 **점검을 한 번만** 요청합니다(`scheduleReturn`, 700 ms). `onResume`·
+  `onNewIntent`·포커스 변화가 같은 복귀에서 겹쳐도 마지막 하나만 남고, `onResume` 직후(500 ms)의 포커스
+  변화는 같은 복귀로 봅니다.
+- `applyPackagesOnLiveDisplay()` — **제자리 리사이즈**에서 220 ms 뒤 한 번 더 보내던 `startActivity`를 없앴습니다.
+  그 창은 디스플레이도 표면도 잃지 않았고 액티비티도 멈추지 않았으므로, 두 번째 시작 요청은 앱의 재레이아웃
+  도중에 들어가는 중복 호출이었습니다. (표면을 잃었다 돌아온 경우는 예전처럼 두 번 깨웁니다 — 그 경로가
+  까매짐을 막는 v4.10의 수정입니다.)
+
+### 원인 4 — 터치마다 블로킹 동기화를 두 번 했다
+
+`touch/SystemTouchInjector.kt`는 `ACTION_DOWN`마다, 그리고 제스처가 끝날 때마다
+`IWindowManager.syncInputTransactions(true)`를 불렀습니다. 이 호출은 **윈도우 매니저의 입력 트랜잭션이 적용될
+때까지 기다리는 블로킹 바인더 호출**입니다. 원래 목적은 하나뿐입니다 — 디스플레이가 방금 만들어지거나
+리사이즈된 직후에 손가락이 닿으면 새 좌표계로 들어가게 하는 것. 그 순간이 아닌 보통의 탭에서는 기다릴 것이
+없고, 비용만 냅니다.
+
+수정: 엔진이 디스플레이를 만들거나·리사이즈하거나·표면을 다시 붙일 때 그 시각을 기록하고
+(`SystemTouchInjector.noteDisplayChange`), **그로부터 1.5초 안에 시작한 제스처만**, 400 ms에 한 번만
+동기화합니다. 제스처가 끝난 뒤의 두 번째 동기화는 없앴습니다(이미 닿은 손가락의 좌표를 바꾸지 않으므로).
+비동기 주입(`MODE_ASYNC`)과 전용 스레드 원칙(v4.6)은 그대로입니다.
+
+### 함께 본 것 (전수 점검)
+
+`LauncherActivity`·`VirtualDisplayEngine`·`SystemDisplayHost`·`ShizukuDisplayHost`·`TaskMover`·
+`SystemTouchInjector`·`VirtualTouchRouter`·`SystemSplitEngine`·`Settings`·`AndroidManifest.xml`을 다시 훑었고,
+기존 수정이 되돌아가지 않는지 확인했습니다.
+
+- 터치 먹통(v4.6): 주입은 여전히 UI 스레드 밖, `MODE_ASYNC`.
+- 복귀 까매짐(v4.8·v4.10): 표면을 잃은 창은 여전히 새 `TextureView` + 새 디스플레이로 복구하고, 그 경로의 두 번
+  깨우기는 그대로 두었습니다.
+- 내비 소리 중복(v4.11): `MULTIPLE_TASK`는 반대편 창이 같은 앱일 때만, 창을 비우거나 앱을 바꾸면 옛 태스크 제거.
+- 비율 변경 시 앱 재시작 없음(v4.14) / 제자리 리사이즈(v4.15) / 프리셋 첫 터치에 앱 변경(v4.16): 그대로입니다.
+  v4.18은 그 경로에서 **불필요한 두 번째 wake만** 덜어냈습니다.
+- 부팅 중복 시작 방지(v4.17): `LaunchMark`·`STARTUP_SETTLE_MS` 유지.
+
+### 확인용 로그(`adb logcat -s MNLauncher`)
+
+```
+auto play: com.music.player in 6000ms (reason=OPEN, cold=true, retry=5000ms, max=2), waitNetwork=true
+auto play: com.music.player took the key and is preparing; leaving it alone
+auto play: com.music.player still has sound after the relayout; not sending a key
+pane LEFT display 13 detached from its surface (texture gone)
+pane LEFT resized display 13 in place to 1280x720 @200 (wasLost=true, sizeChanged=false, surface=...)
+```
+
+### 실차에서 확인할 것
+
+1. FLO가 재생 중일 때 "응답하지 않음"이 **다시 뜨지 않는지** — 특히 ① 부팅 직후 ② 비율 변경·프리셋 전환 직후
+   ③ 후진 카메라·다른 화면에서 돌아온 직후
+2. 음악이 예전처럼 자동으로 재생되는지(설정한 지연 뒤 첫 키, 최대 2번)
+3. 비율을 바꿔도 음악이 끊기거나 처음부터 다시 시작하지 않는지
+4. FLO 말고 다른 앱(내비·유튜브 등)에서도 같은 창이 뜨지 않는지
+5. 두 창이 까매지지 않는지, 독 프리셋 첫 터치가 그대로 동작하는지(회귀 확인)
+
+### APK 파일명
+
+- `BMW-MN-Launcher-SystemUID_v4.18.apk` / `BMW-MN-Launcher-SystemUID.apk` — 실차용, AOSP `platform` 키 서명
+  (`versionCode 27`, `versionName 4.18-systemuid`)
+- `BMW-MN-Launcher.apk` — 일반 빌드(`versionCode 27`, `versionName 4.18`)
 
 ## 4.17 — 부팅 직후 음악 앱에 뜨던 "응답 없음 · 대기"(ANR)
 
@@ -74,7 +216,8 @@ ARM64 실기기와 x86_64 에뮬레이터(LD플레이어 등) 모두에서 설�
 | 최대 시도 | 4회(1+3) | **3회(1+2)** |
 
 부팅 후 12초(`COLD_START_WINDOW_MS`)까지를 콜드 스타트로 봅니다. 그 뒤에 사용자가 직접 고른 음악 앱은 예전
-그대로 설정값·2초 간격으로 동작합니다. `autoPlayWanted()`(그 창에 그 음악 앱이 아직 있는지) 검사는 그대로입니다.
+그대로 설정값·2초 간격으로 동작합니다. (v4.18에서 이 정책을 다시 조정했습니다 — 아래 4.18 절.)
+`autoPlayWanted()`(그 창에 그 음악 앱이 아직 있는지) 검사는 그대로입니다.
 
 ### 확인용 로그(`adb logcat -s MNLauncher`)
 

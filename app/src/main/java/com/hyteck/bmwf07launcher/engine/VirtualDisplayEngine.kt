@@ -21,6 +21,7 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import com.hyteck.bmwf07launcher.data.Settings
 import com.hyteck.bmwf07launcher.shizuku.ShizukuBridge
+import com.hyteck.bmwf07launcher.touch.SystemTouchInjector
 import com.hyteck.bmwf07launcher.util.dp
 import kotlin.math.abs
 
@@ -430,6 +431,12 @@ class VirtualDisplayEngine(
     /** Displays whose release is scheduled; [retire] lets one go at a time. */
     private val retiring = ArrayDeque<Pair<DisplayHost, Int>>()
 
+    /** When the app of a pane was last looked for in the task list (v4.18). */
+    private val appCheckAt = HashMap<Side, Long>()
+
+    /** The one pending follow-up check of a focus-only return (v4.18) — see [checkPanes]. */
+    private var fullCheck: Runnable? = null
+
     /**
      * The display each pane's current gesture was started on (v4.11).
      *
@@ -542,6 +549,22 @@ class VirtualDisplayEngine(
             }
 
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                // v4.18: the display lets go of this surface **before** the surface is gone.
+                //
+                // Until v4.17 the TextureView's SurfaceTexture and our Surface were released
+                // here while the pane's VirtualDisplay still had that Surface attached. The
+                // consumer side (the BufferQueue behind it) is destroyed with the TextureView,
+                // so the display went on producing into a dead queue: every frame an app on
+                // that display drew waited on a buffer that would never come back, its render
+                // thread stalled, and the main thread waiting to sync a frame stopped answering
+                // its input — the system then shows "…이(가) 응답하지 않음" over a pane that
+                // still shows the app's last frame. That is exactly the FLO report of
+                // 2026-12-02 (a playing player, its picture drawn, the ANR dialog on top).
+                //
+                // `setSurface(null)` first, so the display has nothing to draw into while the
+                // pane is between two surfaces; the return path ([swapDisplay]) attaches a new
+                // one. The display itself is kept, so the app keeps running.
+                if (!released && viewOf(side) === view) detachSurface(side)
                 surfaces.remove(view)?.release()
                 if (released || viewOf(side) !== view) return true
                 Log.i(TAG, "pane $side texture destroyed; display ${panes[side]?.displayId} kept")
@@ -706,7 +729,37 @@ class VirtualDisplayEngine(
      */
     override fun resume(sides: Set<Side>) {
         if (released || sides.isEmpty()) return
-        repairSides(HashSet(sides), 0)
+        repairSides(HashSet(sides), 0, appCheck = true)
+    }
+
+    /**
+     * v4.18: the cheap half of [resume], for a return that only handed the window focus back.
+     *
+     * A volume popup, a toast, a system dialog (an ANR dialog included) and the car's own overlay
+     * make the launcher lose and regain the window focus without ever stopping it: the panes keep
+     * their surfaces and the apps keep running. Until v4.17 every one of those focus flips ran the
+     * full repair over both panes — two `getTasks` binder round trips and, for a pane whose task
+     * list the moment did not answer, a launch. That is work on the apps' own displays for no
+     * reason, in the middle of whatever the apps are doing.
+     *
+     * This pass looks only at what can really be lost without a pause: a surface that went away
+     * and a display the platform dropped. An app that the platform killed is looked for by the
+     * full [resume] the launcher sends on a real resume.
+     */
+    override fun checkPanes(sides: Set<Side>) {
+        if (released || sides.isEmpty()) return
+        repairSides(HashSet(sides), 0, appCheck = false)
+        // Surfaces and displays only, now. One full look at the apps follows a moment later, so a
+        // pane whose app the platform really took away while an overlay was up still comes back —
+        // and [repairPane]'s own throttle keeps a burst of focus flips from turning that into a
+        // burst of binder calls.
+        fullCheck?.let { handler.removeCallbacks(it) }
+        val check = Runnable {
+            fullCheck = null
+            if (!released) repairSides(HashSet(sides), 0, appCheck = true)
+        }
+        fullCheck = check
+        handler.postDelayed(check, FULL_CHECK_AFTER_FOCUS_MS)
     }
 
     /**
@@ -716,16 +769,16 @@ class VirtualDisplayEngine(
      * `onResume` runs, so a pane can have no surface or no size for another moment. Returning to it
      * later is what makes the fix reliable; the number of passes is small and bounded (v4.8).
      */
-    private fun repairSides(sides: Set<Side>, pass: Int) {
+    private fun repairSides(sides: Set<Side>, pass: Int, appCheck: Boolean) {
         if (released) return
         var again = false
         for (side in sides) {
-            if (!repairPane(side)) again = true
+            if (!repairPane(side, appCheck)) again = true
         }
         scheduleSync()
         if (again && pass < MAX_RESUME_PASSES) {
             handler.postDelayed({
-                if (!released) repairSides(sides, pass + 1)
+                if (!released) repairSides(sides, pass + 1, appCheck)
             }, RESUME_RETRY_MS)
         }
     }
@@ -735,7 +788,7 @@ class VirtualDisplayEngine(
      *
      * @return true when this pass left nothing to do for the pane, false to be looked at again.
      */
-    private fun repairPane(side: Side): Boolean {
+    private fun repairPane(side: Side, appCheck: Boolean): Boolean {
         val pkg = packages[side] ?: return true
         // A replacement that is already on its way brings the picture and the app back by itself.
         if (pendingSwaps.containsKey(side)) return true
@@ -770,6 +823,14 @@ class VirtualDisplayEngine(
             return true
         }
 
+        // v4.18: the app itself is only looked for on a full resume. A focus-only return
+        // ([checkPanes]) leaves the task list alone: asking is a binder round trip, and the
+        // answer can only lead to a launch, which is the one thing a pane that is already
+        // drawing must never get from a passing dialog.
+        if (!appCheck) return true
+        val lastCheck = appCheckAt[side] ?: 0L
+        if (System.currentTimeMillis() - lastCheck < APP_CHECK_MIN_INTERVAL_MS) return true
+        appCheckAt[side] = System.currentTimeMillis()
         if (!TaskMover.hasTask(pane.displayId, pkg)) {
             // v4.17: "no task yet" is not "gone" for an app this engine started a moment ago —
             // the task of a cold-started player appears several hundred ms after the launch, and
@@ -818,6 +879,24 @@ class VirtualDisplayEngine(
         } catch (t: Throwable) {
             true
         }
+    }
+
+    /**
+     * v4.18: detaches a pane's display from its surface, keeping the display and its app.
+     *
+     * Called when the pane's TextureView loses its SurfaceTexture (the launcher was covered by an
+     * opaque window, the view was replaced, the engine is going away). A display left attached to
+     * a destroyed BufferQueue is the ANR source described in [onSurfaceTextureDestroyed]; a
+     * display with no surface simply has nothing to draw into until the return path attaches one.
+     */
+    private fun detachSurface(side: Side): Boolean {
+        val pane = panes[side] ?: return false
+        val host = hosts[side] ?: return false
+        if (!displayAlive(host, pane.displayId)) return false
+        host.setSurface(pane.displayId, null)
+        SystemTouchInjector.noteDisplayChange(pane.displayId)
+        Log.i(TAG, "pane $side display ${pane.displayId} detached from its surface (texture gone)")
+        return true
     }
 
     private fun syncSide(side: Side) {
@@ -926,6 +1005,7 @@ class VirtualDisplayEngine(
         }
         panes[side] = Pane(created, surface, width, height, dpi)
         swappedAt[side] = System.currentTimeMillis()
+        SystemTouchInjector.noteDisplayChange(created)
         surfaceLost.remove(side)
         lossRepairs.remove(side)
         // A display made for a pane that is hidden right now is frozen as well (fullscreen).
@@ -1068,6 +1148,7 @@ class VirtualDisplayEngine(
             )
             host.setSurface(pane.displayId, surface)
             host.resize(pane.displayId, width, height, dpi)
+            SystemTouchInjector.noteDisplayChange(pane.displayId)
             panes[side] = Pane(pane.displayId, surface, width, height, dpi)
             // The record now matches the surface; a loss left set here would make every later pass
             // try to replace the display again.
@@ -1139,6 +1220,7 @@ class VirtualDisplayEngine(
             newView.surfaceTexture?.setDefaultBufferSize(width, height)
             pending.host.setSurface(oldId, surface)
             pending.host.resize(oldId, width, height, dpi)
+            SystemTouchInjector.noteDisplayChange(oldId)
             panes[side] = Pane(oldId, surface, width, height, dpi)
             swappedAt[side] = System.currentTimeMillis()
             surfaceLost.remove(side)
@@ -1266,7 +1348,14 @@ class VirtualDisplayEngine(
                     "(sizeChanged=$sizeChanged, wasLost=$wasLost)"
             )
             wakeOnDisplay(side, pkg, displayId)
-            scheduleRewake(side, pkg, displayId)
+            // v4.18: the second wake (220 ms later, a whole `startActivity` more) is only for a
+            // pane that lost its surface — there the display was re-attached underneath the app
+            // and the window manager may not have laid it out yet. A pane that was merely resized
+            // in place never stopped its activity and was never detached from its display; a
+            // second start request there lands in the middle of the app's own relayout (a config
+            // change on its main thread) and buys nothing. That was one of the calls made on
+            // every ratio change, over and over, for a player that was already playing.
+            if (wasLost) scheduleRewake(side, pkg, displayId)
             if (sizeChanged) onAppRestarted?.invoke(side, pkg)
         }
     }
@@ -1291,6 +1380,7 @@ class VirtualDisplayEngine(
         lossRepairs.remove(side)
         panes[side] = Pane(created, surface, width, height, dpi)
         swappedAt[side] = System.currentTimeMillis()
+        SystemTouchInjector.noteDisplayChange(created)
         // A pane that fullscreen has hidden keeps its new display frozen, so the app does not draw
         // into a pane nobody sees and does not start making a sound nobody asked for.
         if (frozenPanes.contains(side)) host.setState(created, false)
@@ -1587,7 +1677,10 @@ class VirtualDisplayEngine(
             if (frozenPanes.remove(side)) {
                 host.setState(pane.displayId, true)
                 val surface = surfaceOf(viewOf(side))
-                if (surface != null && surface.isValid) host.setSurface(pane.displayId, surface)
+                if (surface != null && surface.isValid) {
+                    host.setSurface(pane.displayId, surface)
+                    SystemTouchInjector.noteDisplayChange(pane.displayId)
+                }
             }
             scheduleSync()
         } else if (frozenPanes.add(side)) {
@@ -1772,7 +1865,12 @@ class VirtualDisplayEngine(
         for (side in listOf(Side.LEFT, Side.RIGHT)) {
             swaps.remove(side)?.let { handler.removeCallbacks(it) }
             val displayId = panes[side]?.displayId
-            if (displayId != null) hosts[side]?.release(displayId)
+            if (displayId != null) {
+                // v4.18: the app on this display is let go of cleanly before the display is
+                // released, so it never draws into a queue that is being torn down.
+                hosts[side]?.setSurface(displayId, null)
+                hosts[side]?.release(displayId)
+            }
         }
         panes.clear()
         hosts.clear()
@@ -1787,6 +1885,7 @@ class VirtualDisplayEngine(
         pendingTimeouts.values.forEach { handler.removeCallbacks(it) }
         pendingTimeouts.clear()
         pendingSwaps.clear()
+        fullCheck = null
         lossRepairs.clear()
         commitAt.clear()
         restoreOriginalSurface(leftView, leftSurface)
@@ -1873,6 +1972,20 @@ class VirtualDisplayEngine(
         /** A pane that a return found not laid out yet is looked at again a few times (v4.8). */
         private const val MAX_RESUME_PASSES = 6
         private const val RESUME_RETRY_MS = 350L
+
+        /**
+         * v4.18: how long a focus-only return waits before it looks for the panes' apps too — see
+         * [checkPanes]. Long enough that a dialog which only blinked the focus does not make it
+         * fire, short enough that an app killed behind an overlay is back within a second.
+         */
+        private const val FULL_CHECK_AFTER_FOCUS_MS = 1_200L
+
+        /**
+         * v4.18: no pane's task list is asked twice inside this window. `getTasks` is a binder
+         * round trip to ActivityTaskManager, and a resume/focus burst used to make it twice per
+         * pane per event while the apps on those displays were busy.
+         */
+        private const val APP_CHECK_MIN_INTERVAL_MS = 2_500L
 
         /** How many times a pane may be rebuilt on a reported surface loss before giving up (v4.10). */
         private const val MAX_LOSS_REPAIRS = 3

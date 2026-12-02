@@ -77,6 +77,16 @@ interface SplitEngine {
     fun resume(sides: Set<Side>)
 
     /**
+     * v4.18: the cheap half of [resume], for a return that only handed the window focus back (a
+     * volume popup, a toast, a system dialog): look at surfaces and displays, leave the apps'
+     * task lists alone.
+     *
+     * The default does nothing, because an engine that does not draw the apps inside the launcher
+     * has no surface to lose.
+     */
+    fun checkPanes(sides: Set<Side>) {}
+
+    /**
      * Brings one pane's picture back on demand (the pane menu's "화면 다시 그리기").
      *
      * Only an engine that draws the app inside the launcher can do this; the system engine leaves

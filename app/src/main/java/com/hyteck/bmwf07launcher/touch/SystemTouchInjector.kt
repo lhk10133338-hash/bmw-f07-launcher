@@ -54,6 +54,24 @@ import java.util.concurrent.atomic.AtomicInteger
  *     transactions are synchronised again, the way the original does it.
  *
  * Mouse hover/scroll events skip the synchronisation, exactly as in the original.
+ *
+ * ## v4.18 — the transaction synchronisation is a rare event, not a tax on every tap
+ *
+ * v4.6 kept the synchronisation off the UI thread, which is what fixed the freeze; it still made
+ * **two blocking binder calls per gesture** (one before the down, one after the up) on this one
+ * thread, forever, whether or not any display transaction had happened.
+ *
+ * `syncInputTransactions(true)` waits for the window manager's input transactions to be applied.
+ * Its only purpose here is the one CarCar gave it: a finger that lands right after a pane's display
+ * was created, resized or re-attached must land at the new geometry. Outside that moment the call
+ * has nothing to wait for and only costs time — and on a busy unit it is the injector thread that
+ * pays it, in front of every later touch of the pane (touch-down, the whole drag, the next tap).
+ *
+ * So the engine reports each display change it makes ([noteDisplayChange]), and a gesture is
+ * synchronised only when it starts inside [SYNC_WINDOW_MS] of one, at most once per
+ * [MIN_SYNC_INTERVAL_MS]. The synchronisation after the gesture is gone: it applies no geometry to
+ * that gesture (the finger already landed), and it is exactly the second blocking call that a drag
+ * on a resizing pane used to queue behind.
  */
 object SystemTouchInjector {
 
@@ -74,9 +92,36 @@ object SystemTouchInjector {
      */
     private const val MAX_PENDING = 24
 
+    /** v4.18: how long after a display change a touch still waits for its transactions. */
+    private const val SYNC_WINDOW_MS = 1_500L
+
+    /** v4.18: two synchronisations never follow each other closer than this. */
+    private const val MIN_SYNC_INTERVAL_MS = 400L
+
     /** Cached answer of [canInject]: a permission query is an IPC and must not run per event. */
     @Volatile
     private var injectAllowed: Boolean? = null
+
+    /**
+     * When each display last had its surface or geometry changed, by `uptimeMillis` (v4.18).
+     *
+     * Written by the engine on the main thread right after a create/resize/re-attach, read on the
+     * injector thread: a touch that starts inside [SYNC_WINDOW_MS] of a change is synchronised, so
+     * it lands at the geometry that change made; every other touch is injected straight away.
+     */
+    private val changedAt = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+
+    /** When this thread last waited for the window manager's input transactions (v4.18). */
+    private var lastSyncAt = 0L
+
+    /**
+     * v4.18: [displayId] was just created, resized or re-attached by the engine. The next gesture
+     * that starts within [SYNC_WINDOW_MS] waits for those transactions; nothing else does.
+     */
+    fun noteDisplayChange(displayId: Int) {
+        if (displayId < 0) return
+        changedAt[displayId] = SystemClock.uptimeMillis()
+    }
 
     private val pending = AtomicInteger(0)
     private var dropReported = false
@@ -193,20 +238,26 @@ object SystemTouchInjector {
 
         val action = event.actionMasked
         val fromMouse = event.isFromSource(SOURCE_MOUSE)
-        val syncBefore = if (fromMouse) {
+        val startsGesture = if (fromMouse) {
             action != MotionEvent.ACTION_SCROLL && action != MotionEvent.ACTION_MOVE
         } else {
             action == MotionEvent.ACTION_DOWN ||
                 action == MotionEvent.ACTION_POINTER_DOWN ||
                 action == MotionEvent.ACTION_HOVER_ENTER
         }
-        // `La8/c0.i`: a gesture is bracketed, not a frame. v4.5 had this inverted and synchronised
-        // after every move of a drag.
-        val syncAfter = action == MotionEvent.ACTION_UP ||
-            action == MotionEvent.ACTION_CANCEL ||
-            action == MotionEvent.ACTION_HOVER_EXIT
+        // v4.18: only a gesture that starts right after this display was created, resized or
+        // re-attached waits for the window manager — and only one of those waits per
+        // [MIN_SYNC_INTERVAL_MS]. The synchronisation is a blocking binder call on this thread,
+        // and making it for every tap of an unchanged display bought nothing at all.
+        val now = SystemClock.uptimeMillis()
+        val recentlyChanged = now - (changedAt[displayId] ?: 0L) <= SYNC_WINDOW_MS
+        val syncBefore = startsGesture && recentlyChanged &&
+            now - lastSyncAt >= MIN_SYNC_INTERVAL_MS
 
-        if (syncBefore) WindowService.syncInputTransactions(true)
+        if (syncBefore) {
+            lastSyncAt = now
+            WindowService.syncInputTransactions(true)
+        }
         val sent = try {
             (method.invoke(manager, event, MODE_ASYNC) as? Boolean) ?: false
         } catch (t: Throwable) {
@@ -215,7 +266,9 @@ object SystemTouchInjector {
         if (!sent) {
             Log.d(TAG, "touch inject refused (display $displayId, action $action)")
         }
-        if (syncAfter) WindowService.syncInputTransactions(true)
+        // v4.18: no synchronisation after the gesture. The wait the original does at the end of a
+        // touch applies no geometry to the touch that has already landed, and on a pane that is
+        // being resized it put one more blocking call in front of the next touch.
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.hyteck.bmwf07launcher
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -7,11 +8,14 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
 import android.media.AudioManager
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
@@ -146,9 +150,65 @@ class LauncherActivity : ScaledActivity() {
      */
     private var coldStartUntil = 0L
 
-    /** Per-request retry spacing and attempt limit, set by [scheduleAutoPlay] (v4.17). */
+    /** Per-request retry spacing and attempt limit, set by [scheduleAutoPlay] (v4.18). */
     private var autoPlayRetryMs = AUTO_PLAY_RETRY_MS
     private var autoPlayMaxAttempts = MAX_AUTO_PLAY_ATTEMPTS
+
+    /** Why the current auto-play request was made (v4.18) — see [AutoPlayReason]. */
+    private var autoPlayReason = AutoPlayReason.OPEN
+
+    /** When the last PLAY key went out and to which app, so two requests cannot pile up (v4.18). */
+    private var lastKeyAt = 0L
+    private var lastKeyPkg: String? = null
+
+    /**
+     * v4.18: the media key is dispatched from a thread of this launcher's own.
+     *
+     * `AudioManager.dispatchMediaKeyEvent` is a binder call into the media session service, which
+     * then hands the key to the player's session — and a player answers it on its **own** main
+     * thread. Sending it from the launcher's main thread put that call in the middle of the layout
+     * and display work this screen is doing (and, on a unit whose media service is slow to answer,
+     * in the middle of its input). A thread of its own keeps the launcher's main thread out of it
+     * entirely, and lets the key-up follow its 60 ms later without a posted step on the UI thread.
+     */
+    private var keyThread: HandlerThread? = null
+    private var keyHandler: Handler? = null
+
+    /** The handler the media key is dispatched on, created on first use (v4.18). */
+    private fun mediaKeyHandler(): Handler? {
+        keyHandler?.let { return it }
+        return try {
+            val thread = HandlerThread("MN-MediaKey").apply { start() }
+            keyThread = thread
+            Handler(thread.looper).also { keyHandler = it }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * What kind of moment started an auto-play request (v4.18).
+     *
+     * - [OPEN] — the user picked the music app, or the session started with it: the app is being
+     *   brought up, so it may legitimately need one gentle nudge.
+     * - [PRESET] — a dock preset put the app in its pane, the same thing as [OPEN].
+     * - [RESIZE] — a pane's display was resized or replaced (a ratio change, a preset of the same
+     *   apps). Since v4.14 the app is **not** restarted for this, so a player that was playing is
+     *   still playing; a key here is only for a player that the re-layout really left silent.
+     */
+    private enum class AutoPlayReason { OPEN, PRESET, RESIZE }
+
+    /** What the music app's own player says, when the platform is willing to tell (v4.18). */
+    private enum class PlayerPhase {
+        /** The app is playing, buffering or connecting: it has the key already. */
+        PLAYING,
+
+        /** The app has a session that is paused or stopped: it is alive and answering. */
+        PAUSED,
+
+        /** No session, nothing playing, or the platform will not say. */
+        SILENT
+    }
 
     private val restoreRunnable = Runnable {
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@Runnable
@@ -164,8 +224,25 @@ class LauncherActivity : ScaledActivity() {
             if (leftPkg != null) sides.add(Side.LEFT)
             if (rightPkg != null) sides.add(Side.RIGHT)
         }
-        if (sides.isNotEmpty()) current.resume(sides)
+        if (sides.isEmpty()) return@Runnable
+        // v4.18: a return that only handed the focus back checks surfaces, not the apps.
+        if (surfaceOnlyReturn) current.checkPanes(sides) else current.resume(sides)
     }
+
+    /**
+     * True while the pending return check is the surface-only one (v4.18).
+     *
+     * See [scheduleSurfaceCheck]: a window that covers this launcher and leaves again (a volume
+     * popup, a toast, the system's "응답하지 않음" dialog, the car's own overlay) never stops this
+     * activity, so no pane's app can have gone away — what it can have lost is a surface.
+     */
+    private var surfaceOnlyReturn = false
+
+    /** When this activity was last resumed, so a focus gain can be told from a return. */
+    private var lastResumeAt = 0L
+
+    /** When a return check was last asked for, so one return asks for it once. */
+    private var lastReturnRequestAt = 0L
 
     private val handler = Handler(Looper.getMainLooper())
     private val presetRows = ArrayList<DockPresetBinding>()
@@ -545,8 +622,8 @@ class LauncherActivity : ScaledActivity() {
             updateEmptyStates()
             currentPreset = index
             updatePresetHighlight()
-            preset.left?.let { scheduleAutoPlay(it) }
-            preset.right?.let { scheduleAutoPlay(it) }
+            preset.left?.let { scheduleAutoPlay(it, AutoPlayReason.PRESET) }
+            preset.right?.let { scheduleAutoPlay(it, AutoPlayReason.PRESET) }
             return
         }
         // Ratio first, then the apps (the order CarCar users found reliable).
@@ -926,8 +1003,28 @@ class LauncherActivity : ScaledActivity() {
      * least [Settings.COLD_START_MIN_AUTO_PLAY_DELAY_SEC] seconds (the user's own delay wins when
      * it is longer), retries every [AUTO_PLAY_COLD_RETRY_MS] instead of every
      * [AUTO_PLAY_RETRY_MS], and gives up after [AUTO_PLAY_COLD_MAX_ATTEMPTS] keys.
+     *
+     * v4.18: fewer, later, and only when the player is really silent.
+     *
+     * The car unit still got the ANR dialog on v4.17, with FLO's own screen fully drawn and its
+     * progress bar showing `||` — the player **was** playing — so the keys were not being dropped
+     * by a player that had not started: they were arriving at a player that was already busy. The
+     * whole check was `audio.isMusicActive`, and a streaming player has no audio in the mixer while
+     * it buffers or negotiates, so "silent" was read as "needs a key" and the key was sent again,
+     * into the same main thread that was preparing the stream:
+     *
+     *  - the request now asks [playerPhase] first — the app's MediaSession state, and the audio
+     *    mixer's player list — and **stops** when the app is playing, buffering or connecting;
+     *  - at most [MAX_AUTO_PLAY_ATTEMPTS] keys are sent (two), [AUTO_PLAY_RETRY_MS] apart, and no
+     *    key ever follows another to the same app within [AUTO_PLAY_KEY_GAP_MS], whatever started
+     *    it (a preset re-tap, a ratio change, the return path);
+     *  - a pane that was only **resized** ([AutoPlayReason.RESIZE], [onPaneRelayout]) is a special
+     *    case: since v4.14 the app is not restarted for a ratio change, so a player that was playing
+     *    is still playing and gets no key at all; only a pane that is completely silent gets one,
+     *    [AUTO_PLAY_RESIZE_DELAY_MS] later and once;
+     *  - the key itself leaves on [keyThread], not on this activity's main thread.
      */
-    private fun scheduleAutoPlay(pkg: String) {
+    private fun scheduleAutoPlay(pkg: String, reason: AutoPlayReason = AutoPlayReason.OPEN) {
         if (!settings.autoPlayMusic) {
             cancelAutoPlay()
             return
@@ -938,17 +1035,59 @@ class LauncherActivity : ScaledActivity() {
         val token = autoPlayToken
         autoPlaySendCount = 0
         autoPlayNetworkWaitStart = 0L
+        autoPlayReason = reason
         val cold = isColdStart()
-        val delayMs = (if (cold) settings.autoPlayColdStartDelaySec else settings.autoPlayDelaySec)
+        var delayMs = (if (cold) settings.autoPlayColdStartDelaySec else settings.autoPlayDelaySec)
             .toLong() * 1_000L
-        autoPlayRetryMs = if (cold) AUTO_PLAY_COLD_RETRY_MS else AUTO_PLAY_RETRY_MS
-        autoPlayMaxAttempts = if (cold) AUTO_PLAY_COLD_MAX_ATTEMPTS else MAX_AUTO_PLAY_ATTEMPTS
+        when {
+            reason == AutoPlayReason.RESIZE -> {
+                delayMs = maxOf(delayMs, AUTO_PLAY_RESIZE_DELAY_MS)
+                autoPlayRetryMs = AUTO_PLAY_KEY_GAP_MS
+                autoPlayMaxAttempts = 1
+            }
+
+            cold -> {
+                autoPlayRetryMs = AUTO_PLAY_COLD_RETRY_MS
+                autoPlayMaxAttempts = AUTO_PLAY_COLD_MAX_ATTEMPTS
+            }
+
+            else -> {
+                delayMs = maxOf(delayMs, AUTO_PLAY_OPEN_MIN_DELAY_MS)
+                autoPlayRetryMs = AUTO_PLAY_RETRY_MS
+                autoPlayMaxAttempts = MAX_AUTO_PLAY_ATTEMPTS
+            }
+        }
         Log.i(
             TAG,
-            "auto play: $pkg in ${delayMs}ms (cold=$cold, retry=${autoPlayRetryMs}ms, " +
-                "max=$autoPlayMaxAttempts), waitNetwork=${settings.autoPlayWaitNetwork}"
+            "auto play: $pkg in ${delayMs}ms (reason=$reason, cold=$cold, " +
+                "retry=${autoPlayRetryMs}ms, max=$autoPlayMaxAttempts), " +
+                "waitNetwork=${settings.autoPlayWaitNetwork}"
         )
         postAutoPlayStep(delayMs) { awaitNetworkOrPlay(token, pkg) }
+    }
+
+    /**
+     * v4.18: a pane's display was resized or replaced, and its app may have been laid out again.
+     *
+     * This replaces the v4.12 behaviour of "send a key, a player that the re-layout left paused
+     * picks up where it was". That reasoning belonged to v4.12, which ended and restarted the app
+     * for a ratio change; since v4.14 the app is moved and resized in place, so a player that was
+     * playing is still playing, and one that is paused is paused because the user paused it.
+     *
+     * So the check is made **now**, while the pane's app is being relaid out: if music is audible
+     * anywhere in the mixer, the player survived the relayout and is left completely alone. Only a
+     * silent unit gets a single, late nudge (and [sendAutoPlayKey] checks the app's own session
+     * once more before it sends).
+     */
+    private fun onPaneRelayout(side: Side, pkg: String) {
+        if (!settings.autoPlayMusic || settings.musicPackage != pkg) return
+        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audio != null && audio.isMusicActive) {
+            Log.i(TAG, "auto play: $pkg still has sound after the relayout; not sending a key")
+            return
+        }
+        Log.i(TAG, "auto play: $pkg is silent after the relayout of $side; checking it once, late")
+        scheduleAutoPlay(pkg, AutoPlayReason.RESIZE)
     }
 
     /**
@@ -979,9 +1118,16 @@ class LauncherActivity : ScaledActivity() {
      * Waits for a working data connection when the user asked for it: polled once a second, at
      * most 25 s, then the player is tried anyway (a local file plays without a network and a
      * streaming player says so itself).
+     *
+     * v4.18: the app's own player is asked before the wait starts, so a player that is already
+     * buffering thanks to a key from an earlier request is not nudged again after the poll ends.
      */
     private fun awaitNetworkOrPlay(token: Int, pkg: String) {
         if (!autoPlayWanted(token, pkg)) return
+        if (playerPhase(pkg) == PlayerPhase.PLAYING) {
+            Log.i(TAG, "auto play: $pkg is already playing or preparing; nothing to do")
+            return
+        }
         if (!settings.autoPlayWaitNetwork || hasDataConnection()) {
             sendAutoPlayKey(token, pkg)
             return
@@ -997,7 +1143,14 @@ class LauncherActivity : ScaledActivity() {
         postAutoPlayStep(AUTO_PLAY_NETWORK_POLL_MS) { awaitNetworkOrPlay(token, pkg) }
     }
 
-    /** Sends one PLAY key, then checks 1.5 s later whether the player really started. */
+    /**
+     * Sends one PLAY key, then checks 1.5 s later whether the player really started.
+     *
+     * v4.18: "silent in the mixer" is no longer taken for "needs a key". The app's own session is
+     * asked first ([playerPhase]); a player that is playing, buffering or connecting is left
+     * completely alone, and a player that has a paused session gets exactly one key, because it is
+     * alive and answering and a second one would only toggle it back.
+     */
     private fun sendAutoPlayKey(token: Int, pkg: String) {
         if (!autoPlayWanted(token, pkg)) return
         val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -1006,32 +1159,99 @@ class LauncherActivity : ScaledActivity() {
             Log.i(TAG, "auto play: music is already playing, leaving it alone")
             return
         }
+        val phase = playerPhase(pkg)
+        if (phase == PlayerPhase.PLAYING) {
+            Log.i(
+                TAG,
+                "auto play: $pkg is playing, buffering or connecting already; not sending a key"
+            )
+            return
+        }
+        if (autoPlayReason == AutoPlayReason.RESIZE && phase != PlayerPhase.SILENT) {
+            // v4.18: the pane was only resized and the app still has a session of its own — it is
+            // alive, answering, and paused because someone paused it. A ratio change must not
+            // start a song nobody asked to start.
+            Log.i(
+                TAG,
+                "auto play: $pkg kept its session (phase=$phase) across the relayout; " +
+                    "not sending a key"
+            )
+            return
+        }
+        val limit = if (phase == PlayerPhase.PAUSED) 1 else autoPlayMaxAttempts
+        if (autoPlaySendCount >= limit) {
+            Log.w(TAG, "auto play: no sound after $autoPlaySendCount keys, giving up")
+            return
+        }
+        // v4.18: two requests (a preset re-tap, a relayout, the return path) can fall on the same
+        // app in the same moment. The second key waits for the gap instead of following the first.
+        val now = SystemClock.elapsedRealtime()
+        val since = now - lastKeyAt
+        if (lastKeyPkg == pkg && lastKeyAt != 0L && since < AUTO_PLAY_KEY_GAP_MS) {
+            Log.i(TAG, "auto play: a key went to $pkg ${since}ms ago; waiting for the gap")
+            postAutoPlayStep(AUTO_PLAY_KEY_GAP_MS - since) { sendAutoPlayKey(token, pkg) }
+            return
+        }
         autoPlaySendCount++
-        Log.i(TAG, "auto play: sending PLAY ($autoPlaySendCount) for $pkg")
-        val keyDown = try {
-            audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
-            true
-        } catch (ignored: Exception) {
-            // No audio service, or the platform refuses the key: never crash the launcher.
-            false
-        }
-        if (!keyDown) return
-        postAutoPlayStep(AUTO_PLAY_KEY_UP_MS) {
-            try {
-                audio.dispatchMediaKeyEvent(
-                    KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)
-                )
-            } catch (ignored: Exception) {
-                // The player went away between the two events; nothing to do.
-            }
-        }
-        postAutoPlayStep(AUTO_PLAY_VERIFY_MS) { verifyAutoPlay(token, pkg, audio) }
+        lastKeyAt = now
+        lastKeyPkg = pkg
+        Log.i(
+            TAG,
+            "auto play: sending PLAY ($autoPlaySendCount/$limit) for $pkg " +
+                "(reason=$autoPlayReason, phase=$phase)"
+        )
+        if (!dispatchPlayKey()) return
+        postAutoPlayStep(AUTO_PLAY_VERIFY_MS) { verifyAutoPlay(token, pkg) }
     }
 
-    private fun verifyAutoPlay(token: Int, pkg: String, audio: AudioManager) {
+    /**
+     * v4.18: puts the PLAY key on [keyThread] and its key-up there 60 ms later.
+     *
+     * Nothing of the launcher's own screen is touched: the launcher's main thread only gets the
+     * result flag. A platform that refuses the key (no audio service, the player gone between down
+     * and up) is swallowed here, as before.
+     */
+    private fun dispatchPlayKey(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0)
+        val up = KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY, 0)
+        val posted = try {
+            val handler = mediaKeyHandler() ?: return false
+            handler.post {
+                val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (audio == null) return@post
+                try {
+                    audio.dispatchMediaKeyEvent(down)
+                } catch (ignored: Exception) {
+                    // No audio service, or the platform refuses the key: never crash the launcher.
+                    return@post
+                }
+                handler.postDelayed({
+                    try {
+                        audio.dispatchMediaKeyEvent(up)
+                    } catch (ignored: Exception) {
+                        // The player went away between the two events; nothing to do.
+                    }
+                }, AUTO_PLAY_KEY_UP_MS)
+            }
+        } catch (t: Throwable) {
+            false
+        }
+        return posted
+    }
+
+    private fun verifyAutoPlay(token: Int, pkg: String) {
         if (!autoPlayWanted(token, pkg)) return
+        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         if (audio.isMusicActive) {
             Log.i(TAG, "auto play: $pkg is playing")
+            return
+        }
+        val phase = playerPhase(pkg)
+        if (phase == PlayerPhase.PLAYING) {
+            // v4.18: the key was taken — the player is buffering, connecting or already playing
+            // without sound in the mixer yet. Sending another would land on a busy main thread.
+            Log.i(TAG, "auto play: $pkg took the key and is preparing; leaving it alone")
             return
         }
         if (autoPlaySendCount >= autoPlayMaxAttempts) {
@@ -1040,6 +1260,90 @@ class LauncherActivity : ScaledActivity() {
         }
         Log.i(TAG, "auto play: no sound yet, retrying in ${autoPlayRetryMs}ms")
         postAutoPlayStep(autoPlayRetryMs) { sendAutoPlayKey(token, pkg) }
+    }
+
+    /**
+     * v4.18: what the music app itself reports about its player.
+     *
+     * Two sources, best first:
+     *
+     *  1. **The app's `MediaSession` playback state** (`MediaSessionManager.getActiveSessions`).
+     *     That is the only way to see "the player took the key and is buffering": a streaming
+     *     player has no audio in the mixer until it has something to play, and its main thread is
+     *     exactly where the buffer preparations are running. The query needs MEDIA_CONTENT_CONTROL,
+     *     which the platform-signed SystemUID build holds (see the manifest); a build that may not
+     *     ask gets an exception and falls through.
+     *  2. **The audio mixer's own list** (`getActivePlaybackConfigurations`): a player that is
+     *     started for another app still means the unit is playing something, and a key sent into
+     *     that moment competes with it.
+     *
+     * Anything that cannot be read is [PlayerPhase.SILENT] with respect to sending: the auto-play
+     * request still works on a firmware that answers neither query, exactly as it did before.
+     */
+    private fun playerPhase(pkg: String): PlayerPhase {
+        val sessions = activeSessions()
+        if (sessions != null) {
+            val mine = sessions.filter { it.packageName == pkg }
+            if (mine.isNotEmpty()) {
+                var busy = false
+                var paused = false
+                for (controller in mine) {
+                    when (controller.playbackState?.state) {
+                        PlaybackState.STATE_PLAYING,
+                        PlaybackState.STATE_BUFFERING,
+                        PlaybackState.STATE_CONNECTING,
+                        PlaybackState.STATE_FAST_FORWARDING,
+                        PlaybackState.STATE_REWINDING -> busy = true
+
+                        PlaybackState.STATE_PAUSED,
+                        PlaybackState.STATE_STOPPED,
+                        PlaybackState.STATE_NONE -> paused = true
+                    }
+                }
+                if (busy) return PlayerPhase.PLAYING
+                if (paused) return PlayerPhase.PAUSED
+            }
+        }
+        return try {
+            val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val list = audio?.javaClass
+                ?.getMethod("getActivePlaybackConfigurations")
+                ?.invoke(audio) as? List<*>
+            // AudioPlaybackConfiguration is not in the public SDK of this compile target, so its
+            // PLAYER_STATE_STARTED (2) is read through the class itself.
+            val live = list?.any { configuration ->
+                if (configuration == null) return@any false
+                (configuration.javaClass.getMethod("getPlayerState").invoke(configuration) as? Int) ==
+                    PLAYER_STATE_STARTED
+            } == true
+            if (live) PlayerPhase.PLAYING else PlayerPhase.SILENT
+        } catch (t: Throwable) {
+            PlayerPhase.SILENT
+        }
+    }
+
+    /**
+     * The active `MediaSession`s, or null when this build may not ask (v4.18).
+     *
+     * `getActiveSessions` takes the component of a notification listener; this launcher has none,
+     * so its own components are offered and every refusal is swallowed — the caller only uses the
+     * answer when the platform really gave one.
+     */
+    private fun activeSessions(): List<android.media.session.MediaController>? {
+        val manager = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+            ?: return null
+        val components = arrayOf(
+            ComponentName(this, LauncherAccessibilityService::class.java),
+            ComponentName(this, LauncherActivity::class.java)
+        )
+        for (component in components) {
+            try {
+                return manager.getActiveSessions(component)
+            } catch (t: Throwable) {
+                // No MEDIA_CONTENT_CONTROL, or the component is not a notification listener.
+            }
+        }
+        return null
     }
 
     /**
@@ -1196,7 +1500,7 @@ class LauncherActivity : ScaledActivity() {
                 // user designated is started playing again if that left it paused. v4.14 keeps the
                 // app running across the change (move + resize instead of a restart), but an
                 // activity recreated by the configuration change can still come back paused.
-                onAppRestarted = { _, pkg -> scheduleAutoPlay(pkg) }
+                onAppRestarted = { side, pkg -> onPaneRelayout(side, pkg) }
             )
         } else {
             binding.leftSurface.visibility = View.GONE
@@ -1384,17 +1688,28 @@ class LauncherActivity : ScaledActivity() {
      */
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
-            applyImmersive()
-            // v4.8: a covering window that leaves without stopping this activity (an overlay, a
-            // dialog of the car's own UI) only hands the focus back — that is a return, too, and
-            // the panes are re-checked for it.
-            if (sessionStarted && engine?.inline == true) scheduleRestore()
-        }
+        if (!hasFocus) return
+        applyImmersive()
+        if (!sessionStarted || engine?.inline != true) return
+        val now = SystemClock.elapsedRealtime()
+        // A return that also resumed this screen (the camera, another app, the home key) has
+        // already asked for the full check in [onResume]; asking again here was one of the two
+        // repairs v4.8 ran for every single return.
+        if (now - lastResumeAt < FOCUS_AFTER_RESUME_MS) return
+        // v4.8: a covering window that leaves without stopping this activity (an overlay, a
+        // dialog of the car's own UI, the system's ANR dialog) only hands the focus back — that
+        // is still a return, and the panes are checked for it.
+        //
+        // v4.18: checked for what such a return can really have lost. The activity was not
+        // stopped, so the app on a pane cannot have been taken away; the surfaces can. A full
+        // look at both apps still follows a moment later inside the engine, so a pane that is
+        // genuinely empty is not left that way.
+        scheduleSurfaceCheck()
     }
 
     override fun onResume() {
         super.onResume()
+        lastResumeAt = SystemClock.elapsedRealtime()
         applyImmersive()
         // v4.13: coming back from the drawer, the settings screen or another window (the reverse
         // camera) leaves the mark where it was; only the clock's menu rule is re-evaluated.
@@ -1471,7 +1786,37 @@ class LauncherActivity : ScaledActivity() {
      * (`onWindowFocusChanged`). Whichever of them the unit delivers, the panes are re-checked.
      */
     private fun scheduleRestore(delayMs: Long = RESTORE_DELAY_MS) {
+        scheduleReturn(delayMs, full = true)
+    }
+
+    /**
+     * v4.18: the check for a return that only handed the window focus back — see
+     * [surfaceOnlyReturn].
+     */
+    private fun scheduleSurfaceCheck(delayMs: Long = RESTORE_DELAY_MS) {
+        scheduleReturn(delayMs, full = false)
+    }
+
+    /**
+     * Posts one return check, whichever path asked for it (v4.18).
+     *
+     * A real return reaches this from `onResume`, `onNewIntent` and `onWindowFocusChanged` in the
+     * same second. Until v4.17 each of them re-posted the runnable, so the panes were looked at
+     * once per path; now a check that was asked for a moment ago is not asked for again. The full
+     * check always wins over the surface-only one, so a real resume is never downgraded by the
+     * focus gain that follows it.
+     */
+    private fun scheduleReturn(delayMs: Long, full: Boolean) {
         if (!sessionStarted) return
+        val now = SystemClock.elapsedRealtime()
+        val since = now - lastReturnRequestAt
+        if (since < RETURN_MIN_GAP_MS) {
+            // One return, one check: another path of the same return is ignored, unless it is the
+            // full check that has to replace a surface-only one.
+            if (!(full && surfaceOnlyReturn)) return
+        }
+        lastReturnRequestAt = now
+        surfaceOnlyReturn = !full
         handler.removeCallbacks(restoreRunnable)
         handler.postDelayed(restoreRunnable, delayMs)
     }
@@ -1484,6 +1829,13 @@ class LauncherActivity : ScaledActivity() {
 
     override fun onDestroy() {
         cancelAutoPlay()
+        try {
+            keyThread?.quitSafely()
+        } catch (t: Throwable) {
+            // The thread was never started or is already gone.
+        }
+        keyThread = null
+        keyHandler = null
         handler.removeCallbacksAndMessages(null)
         hud?.release()
         hud = null
@@ -1691,25 +2043,46 @@ class LauncherActivity : ScaledActivity() {
         /** v4.13: token of "a menu is in front of the user" — the top HUD hides its clock for it. */
         private const val HUD_MENU = "menu"
         private const val RESTORE_DELAY_MS = 280L
+
+        /** v4.18: a focus gain this soon after a resume belongs to the same return. */
+        private const val FOCUS_AFTER_RESUME_MS = 500L
+
+        /** v4.18: one return asks for one check — see [scheduleReturn]. */
+        private const val RETURN_MIN_GAP_MS = 700L
+
         private const val SESSION_START_DELAY_MS = 140L
 
         /** v4.9 auto play: the key goes DOWN, UP 60 ms later, checked at 1.5 s. */
         private const val AUTO_PLAY_KEY_UP_MS = 60L
         private const val AUTO_PLAY_VERIFY_MS = 1_500L
 
-        /** v4.9: while the player stays silent, try again every 2 s; 1 key + 3 retries. */
-        private const val AUTO_PLAY_RETRY_MS = 2_000L
-        private const val MAX_AUTO_PLAY_ATTEMPTS = 4
+        /**
+         * v4.18: two keys per request at most, 5 s apart — and no key within 6 s of another one to
+         * the same app, whichever request it came from. A player that needs more than this is not
+         * helped by a key; it is being made slower by one.
+         */
+        private const val AUTO_PLAY_RETRY_MS = 5_000L
+        private const val MAX_AUTO_PLAY_ATTEMPTS = 2
+        private const val AUTO_PLAY_KEY_GAP_MS = 6_000L
 
         /**
-         * v4.17: a player that the boot itself is starting gets a wider berth — at most 3 keys,
-         * 3.5 s apart — so a still-loading app is not answered with an "응답 없음" dialog.
+         * v4.18: a player the boot itself is starting gets the same two keys, the same 5 s apart —
+         * the wider first wait is the one [Settings.COLD_START_MIN_AUTO_PLAY_DELAY_SEC] gives it.
          */
-        private const val AUTO_PLAY_COLD_RETRY_MS = 3_500L
-        private const val AUTO_PLAY_COLD_MAX_ATTEMPTS = 3
+        private const val AUTO_PLAY_COLD_RETRY_MS = 5_000L
+        private const val AUTO_PLAY_COLD_MAX_ATTEMPTS = 2
+
+        /** v4.18: an app the user just picked is given this long before its first key. */
+        private const val AUTO_PLAY_OPEN_MIN_DELAY_MS = 4_000L
+
+        /** v4.18: a pane that was only resized is checked late, and once — see [onPaneRelayout]. */
+        private const val AUTO_PLAY_RESIZE_DELAY_MS = 7_000L
 
         /** How long after the boot the music app still counts as cold-started (v4.17). */
         private const val COLD_START_WINDOW_MS = 12_000L
+
+        /** v4.18: `AudioPlaybackConfiguration.PLAYER_STATE_STARTED`. */
+        private const val PLAYER_STATE_STARTED = 2
 
         /** v4.9: data connection polling — once a second, 25 s at most. */
         private const val AUTO_PLAY_NETWORK_POLL_MS = 1_000L
