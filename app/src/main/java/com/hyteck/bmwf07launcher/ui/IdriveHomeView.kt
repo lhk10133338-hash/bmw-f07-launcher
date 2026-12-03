@@ -109,6 +109,22 @@ class IdriveHomeView @JvmOverloads constructor(
         private const val HUD_R = 2548f
         private const val HUD_B = 94f
 
+        /**
+         * The four columns of that card, fixed so a value never moves its neighbour:
+         * clock (`1480 … 1728`), gear box (`1742 … 1848`), SPEED (`1894 … 2044`), RPM
+         * (`2226 … 2380`). The gap from the speed unit to its gauge and from the rpm digits to
+         * their gauge is left empty on purpose (the user's 2026-12-04 report that `km/h` ran into
+         * the speed bar).
+         */
+        private const val CLOCK_RIGHT = 1712f
+        private const val CLOCK_ROOM = 210f
+        private const val SPEED_X = 1894f
+        private const val SPEED_GAUGE_L = 2058f
+        private const val SPEED_GAUGE_W = 126f
+        private const val RPM_X = 2226f
+        private const val RPM_GAUGE_L = 2386f
+        private const val RPM_GAUGE_W = 134f
+
         /** The `///M` mark on the telemetry card's top-right corner. */
         private const val M_LOGO_W = 112f
 
@@ -284,6 +300,27 @@ class IdriveHomeView @JvmOverloads constructor(
 
     fun setRailSelected(item: ModeRail.Item?) {
         rail.selected = item
+    }
+
+    /**
+     * The one-second light countdown only runs while this screen is the one being shown: the home
+     * layer stays attached (hidden) behind the split screen and the cluster, and a tick left
+     * running there would wake the CPU every second for a picture nobody sees.
+     */
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (changedView !== this) return
+        removeCallbacks(lightTick)
+        if (visibility == View.VISIBLE && navi.active && navi.light != null) {
+            postDelayed(lightTick, 1_000L)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(lightTick)
+        entranceAnim?.cancel()
+        entranceAnim = null
+        super.onDetachedFromWindow()
     }
 
     // ------------------------------------------------------------- measure/layout
@@ -536,21 +573,23 @@ class IdriveHomeView @JvmOverloads constructor(
         text.color = MUTED
         canvas.drawText(cell.label, l + 14f, t + 24f, text)
 
+        // v5.0 fix (2026-12-04): no DSEG7 here. A reading is a number with a unit, and DSEG7 has
+        // no `°`, `V`, `g` or `bar` — it drew `92°C / 6g / 14.2V` as `92°c / 6G / 14.2U`, and its
+        // `.` has no advance at all, so `1.2` came out as `12`. Numbers and units are Orbitron;
+        // the seven-segment face is kept for SPEED and RPM alone.
         val hasValue = cell.value != null
-        text.typeface = if (hasValue) dseg else orbitronBold
-        text.textSize = if (hasValue) 33f else 25f
-        text.textSkewX = if (hasValue) 0f else F1.SKEW
+        text.typeface = orbitronBold
+        text.textSize = if (hasValue) 32f else 24f
+        text.textSkewX = F1.SKEW
         text.letterSpacing = 0f
         text.color = if (hasValue) cell.color else DIM
         val shown = cell.value ?: "--"
         canvas.drawText(shown, l + 14f, t + 60f, text)
         val numberWidth = text.measureText(shown)
 
-        text.typeface = orbitronBold
         text.textSize = 13f
-        text.textSkewX = F1.SKEW
         text.color = if (hasValue) UNIT else DIM
-        canvas.drawText(cell.unit, l + 20f + numberWidth, t + 58f, text)
+        canvas.drawText(cell.unit, l + 19f + numberWidth, t + 58f, text)
     }
 
     private fun drawMediaCard(canvas: Canvas) {
@@ -692,12 +731,12 @@ class IdriveHomeView @JvmOverloads constructor(
         label(canvas, "ECON", COL_L + 22f, CARD_C_T + 30f)
         val econ = reading.econKmL?.let { "%.1f".format(it) }
         drawValue(canvas, econ, COL_L + 22f, CARD_C_T + 74f, 34f)
-        unit(canvas, "km/L", COL_L + 22f + digitsWidth(econ) + 9f, CARD_C_T + 72f)
+        unit(canvas, "km/L", COL_L + 22f + digitsWidth(econ, 34f) + 8f, CARD_C_T + 72f)
 
         label(canvas, "FUEL LEVEL", 395f, CARD_C_T + 30f)
         val fuel = reading.fuelPct?.toString()
         drawValue(canvas, fuel, 395f, CARD_C_T + 74f, 34f)
-        unit(canvas, "%", 395f + digitsWidth(fuel) + 9f, CARD_C_T + 72f)
+        unit(canvas, "%", 395f + digitsWidth(fuel, 34f) + 8f, CARD_C_T + 72f)
 
         label(canvas, "DRIVE MODE", 644f, CARD_C_T + 30f)
         val sport = reading.gear?.startsWith("S") == true
@@ -765,35 +804,45 @@ class IdriveHomeView @JvmOverloads constructor(
         text.letterSpacing = 0.02f
         text.textAlign = Paint.Align.RIGHT
         text.color = INK
+        // A 12-hour clock ("AM 12:59") is the widest this card ever holds; if it would reach the
+        // separator the clock is shrunk instead of overprinting it.
+        var clockSize = 46f
+        text.textSize = clockSize
+        while (clockSize > 30f && text.measureText(clockMain) > CLOCK_ROOM) {
+            clockSize -= 1f
+            text.textSize = clockSize
+        }
         val clockMetrics = text.fontMetrics
         val clockBaseline = (HUD_T + HUD_B) / 2f - (clockMetrics.ascent + clockMetrics.descent) / 2f
-        canvas.drawText(clockMain, 1712f, clockBaseline, text)
+        canvas.drawText(clockMain, CLOCK_RIGHT, clockBaseline, text)
 
         separator(canvas, 1728f, 22f, 82f)
         drawGearBox(canvas, 1742f, 18f, 92f, 58f)
         separator(canvas, 1880f, 22f, 82f)
 
-        // SPEED
+        // SPEED — the only DSEG7 run on this card, and only the digits themselves.
         text.typeface = orbitronBold
         text.textSize = 11.5f
         text.letterSpacing = 0.16f
         text.textAlign = Paint.Align.LEFT
+        text.textSkewX = F1.SKEW
         text.color = MUTED
-        canvas.drawText("SPEED", 1894f, 33f, text)
+        canvas.drawText("SPEED", SPEED_X, 33f, text)
         val speed = reading.speedKph
         val speedRatio = speed?.let { (it / 300f).coerceIn(0f, 1f) } ?: 0f
-        drawDigits(canvas, speed?.toString(), "888", 1894f, 80f, 38f, F1.gradient(speedRatio))
+        drawDigits(canvas, speed?.toString(), "888", SPEED_X, 80f, 38f, F1.gradient(speedRatio))
+
+        // v5.0 fix (2026-12-04): the unit used to be drawn right after `digitsWidth()`, and that
+        // call leaves the paint on DSEG7 at 38 px — so `km/h` came out as giant segment glyphs
+        // that ran into the gauge. The width is measured first, the unit's own paint set after.
+        val speedWidth = dsegWidth(speed?.toString() ?: "888", 38f)
         text.typeface = orbitronBold
-        text.textSize = 12f
+        text.textSize = 13f
         text.letterSpacing = 0f
-        text.color = MUTED
-        canvas.drawText(
-            "km/h",
-            1894f + digitsWidth(speed?.toString() ?: "888", 38f) + 7f,
-            78f,
-            text
-        )
-        drawGauge(canvas, 2048f, 26f, 140f, 46f, 22, speedRatio)
+        text.textSkewX = F1.SKEW
+        text.color = UNIT
+        canvas.drawText("km/h", SPEED_X + speedWidth + 7f, 79f, text)
+        drawGauge(canvas, SPEED_GAUGE_L, 26f, SPEED_GAUGE_W, 46f, 22, speedRatio)
 
         separator(canvas, 2212f, 22f, 82f)
 
@@ -801,12 +850,13 @@ class IdriveHomeView @JvmOverloads constructor(
         text.typeface = orbitronBold
         text.textSize = 11.5f
         text.letterSpacing = 0.16f
+        text.textSkewX = F1.SKEW
         text.color = MUTED
-        canvas.drawText("RPM", 2226f, 33f, text)
+        canvas.drawText("RPM", RPM_X, 33f, text)
         val rpm = reading.rpm
         val rpmRatio = rpm?.let { (it / 6500f).coerceIn(0f, 1f) } ?: 0f
-        drawDigits(canvas, rpm?.toString(), "8888", 2226f, 80f, 38f, F1.gradient(rpmRatio))
-        drawGauge(canvas, 2390f, 26f, 140f, 46f, 22, rpmRatio)
+        drawDigits(canvas, rpm?.toString(), "8888", RPM_X, 80f, 38f, F1.gradient(rpmRatio))
+        drawGauge(canvas, RPM_GAUGE_L, 26f, RPM_GAUGE_W, 46f, 22, rpmRatio)
     }
 
     // ------------------------------------------------------- turn-by-turn card
@@ -832,10 +882,13 @@ class IdriveHomeView @JvmOverloads constructor(
         val iconCx = TURN_L + 44f
         val iconCy = (TURN_T + TURN_B) / 2f
         val bitmap = navi.icon
-        if (bitmap != null) {
+        if (bitmap != null && !bitmap.isRecycled) {
             val side = 52f
             box.set(iconCx - side / 2f, iconCy - side / 2f, iconCx + side / 2f, iconCy + side / 2f)
-            canvas.drawBitmap(bitmap, null, box, bitmapPaint)
+            // The bitmap belongs to Naver Map's notification and the app may recycle it while the
+            // card still shows it; a recycled bitmap would throw inside onDraw, so the card falls
+            // back to its own arrow instead.
+            runCatching { canvas.drawBitmap(bitmap, null, box, bitmapPaint) }
         } else {
             drawTurnArrow(canvas, iconCx, iconCy, 25f, navi.turn)
         }
@@ -990,6 +1043,7 @@ class IdriveHomeView @JvmOverloads constructor(
         text.typeface = orbitronBold
         text.textSize = 10f
         text.letterSpacing = 0.16f
+        text.textSkewX = F1.SKEW
         text.textAlign = Paint.Align.CENTER
         text.color = MUTED
         val cx = left + (width + shift) / 2f
@@ -997,6 +1051,7 @@ class IdriveHomeView @JvmOverloads constructor(
         text.typeface = orbitronBold
         text.textSize = 28f
         text.letterSpacing = 0.04f
+        text.textSkewX = F1.SKEW
         text.color = when {
             gear == null -> DIM
             gear.startsWith("S") -> SPORT_INK
@@ -1091,10 +1146,11 @@ class IdriveHomeView @JvmOverloads constructor(
     }
 
     private fun drawValue(canvas: Canvas, shown: String?, x: Float, baseline: Float, size: Float) {
+        // Fuel and economy are decimals: DSEG7's `.` has no advance, so `14.8` would read `148`.
         val hasValue = shown != null
-        text.typeface = if (hasValue) dseg else orbitronBold
+        text.typeface = orbitronBold
         text.textSize = if (hasValue) size else size * 0.72f
-        text.textSkewX = if (hasValue) 0f else F1.SKEW
+        text.textSkewX = F1.SKEW
         text.letterSpacing = 0f
         text.textAlign = Paint.Align.LEFT
         text.color = if (hasValue) INK else DIM
@@ -1134,11 +1190,20 @@ class IdriveHomeView @JvmOverloads constructor(
         text.textSkewX = F1.SKEW
     }
 
-    private fun digitsWidth(shown: String?, size: Float = 54f): Float {
-        text.typeface = if (shown?.isNotEmpty() == true && shown.any { it.isDigit() }) dseg else orbitron
+    /** The width of a value drawn in Orbitron at [size] — the face every number but SPEED/RPM uses. */
+    private fun digitsWidth(shown: String?, size: Float): Float {
+        text.typeface = orbitronBold
         text.textSize = size
         text.letterSpacing = 0f
         return text.measureText(shown ?: "--")
+    }
+
+    /** The width of a run drawn in DSEG7 at [size] (the speed and rpm digits). */
+    private fun dsegWidth(shown: String, size: Float): Float {
+        text.typeface = dseg
+        text.textSize = size
+        text.letterSpacing = 0f
+        return text.measureText(shown)
     }
 
     private fun ellipsize(value: String, maxWidth: Float, paint: Paint): String {

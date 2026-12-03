@@ -193,7 +193,10 @@ class HudBarView @JvmOverloads constructor(
     private fun drawRuns(canvas: Canvas, runs: NumberRuns, center: Float, baseline: Float) {
         text.textAlign = Paint.Align.LEFT
         text.letterSpacing = 0f
-        text.typeface = if (runs.hasValue) dseg else orbitron
+        // v5.0 fix (2026-12-04): a cell value is a number with a unit (`14.2`, `1.2`, `92`). DSEG7
+        // has no advance on `.`, so `1.2` and `14.2` were drawn as `12` and `142`; the cells are
+        // Orbitron now. The segment face stays on SPEED and RPM, which are whole numbers.
+        text.typeface = orbitronBold
         text.textSize = if (runs.hasValue) valueSize else valueSize * 0.78f
         text.color = runs.color
         val numberWidth = text.measureText(runs.number)
@@ -204,7 +207,7 @@ class HudBarView @JvmOverloads constructor(
         val total = numberWidth + gap + unitWidth
         val left = center - total / 2f
 
-        text.typeface = if (runs.hasValue) dseg else orbitron
+        text.typeface = orbitronBold
         text.textSize = if (runs.hasValue) valueSize else valueSize * 0.78f
         text.color = runs.color
         canvas.drawText(runs.number, left, baseline, text)

@@ -16,7 +16,7 @@ import com.hyteck.bmwf07launcher.shizuku.ShizukuBridge
  *
  * The home screen's map is not a picture: Naver Map (`com.nhn.android.nmap`) runs on a virtual
  * display of its own, exactly the way a pane of the split screen runs its app, and the display is
- * drawn into a `TextureView` that sits in the home layout's map rectangle (x 876…2560 on the
+ * drawn into a `TextureView` that sits in the home layout's map rectangle (x 480…2560 on the
  * 2560×720 unit — the area the steering of 2026-12-04 reserved so that the car marker, the
  * turn-by-turn box at the map's top-left and the arrival bar at its bottom are never covered by
  * the QuickSelect cards, the top strip or the quick bar).
@@ -96,6 +96,10 @@ class HomeMapDisplay(
             return
         }
         wanted = true
+        // A new visit gets the full allowance of relaunches again (the counter used to be spent
+        // for the whole run of the app, so the third return could no longer reopen a map the user
+        // had closed).
+        relaunches = 0
         texture.surfaceTextureListener = listener
         val st = texture.surfaceTexture
         if (st != null && texture.width > 0 && texture.height > 0) {

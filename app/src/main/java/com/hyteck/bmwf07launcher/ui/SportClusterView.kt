@@ -69,8 +69,23 @@ class SportClusterView @JvmOverloads constructor(
         /** The Live Vehicle card in the middle. */
         private const val GEAR_L = 832f
         private const val GEAR_T = 92f
-        private const val GEAR_R = 1876f
+
+        /**
+         * v5.0 fix (2026-12-04): the card's right edge was at 1876, and with its lean that put the
+         * top-right corner at 1959 — under the hero `4200`. It ends at 1840 now, which leaves the
+         * rev counter a clear column of its own.
+         */
+        private const val GEAR_R = 1840f
         private const val GEAR_B = 590f
+
+        /**
+         * The rev counter's column: the hero number is centred at [RPM_HERO_X] and is sized to sit
+         * 30 px clear of the card on its left and [RPM_HERO_SIZE] never reaches the ribbon on its
+         * right (the ribbon's inner edge at the number's own height is ≈ 2200).
+         */
+        private const val RPM_HERO_X = 2070f
+        private const val RPM_HERO_Y = 300f
+        private const val RPM_HERO_SIZE = 84f
 
         /** The two cards under the gauges. */
         private const val TORQUE_L = 406f
@@ -238,6 +253,19 @@ class SportClusterView @JvmOverloads constructor(
 
     fun setRailSelected(item: ModeRail.Item?) {
         rail.selected = item
+    }
+
+    /** Stops every animation and frame clock this screen owns when it leaves the window. */
+    override fun onDetachedFromWindow() {
+        entranceAnim?.cancel()
+        entranceAnim = null
+        sweepAnim?.cancel()
+        sweepAnim = null
+        removeCallbacks(pulseClock)
+        pulseClockRunning = false
+        speedCeremony = -1f
+        rpmCeremony = -1f
+        super.onDetachedFromWindow()
     }
 
     /** The staggered card entrance (340 ms, `PathInterpolator(0.22, 1, 0.36, 1)`). */
@@ -424,6 +452,9 @@ class SportClusterView @JvmOverloads constructor(
             val top = (BAR_T + BAR_B) / 2f - h / 2f
             canvas.drawBitmap(bitmap, null, RectF(left, top, left + w, top + h), bitmapPaint)
         }
+        // The model line sits clear of the mark's own width instead of at a guess: the mark is
+        // three stripes and an M and is wider than it looks (v5.0 fix, the M and `BMW` touched).
+        val modelLeft = BAR_L + 22f + (mLogo?.let { 30f * it.width / it.height } ?: 0f) + 16f
 
         val barMid = (BAR_T + BAR_B) / 2f
         text.typeface = orbitronBold
@@ -433,10 +464,10 @@ class SportClusterView @JvmOverloads constructor(
         text.color = INK
         val metrics = text.fontMetrics
         val baseline = barMid - (metrics.ascent + metrics.descent) / 2f
-        canvas.drawText("BMW 530d GT", BAR_L + 118f, baseline, text)
+        canvas.drawText("BMW 530d GT", modelLeft, baseline, text)
         val first = text.measureText("BMW 530d GT")
         text.color = MUTED
-        canvas.drawText("  /  F07", BAR_L + 118f + first, baseline, text)
+        canvas.drawText("  /  F07", modelLeft + first, baseline, text)
 
         drawShiftLights(canvas, (BAR_L + BAR_R) / 2f, BAR_T + 18f)
 
@@ -522,7 +553,7 @@ class SportClusterView @JvmOverloads constructor(
             canvas,
             arrayOf(PointF(335f, 580f), PointF(145f, 345f), PointF(335f, 110f)),
             arrayOf(PointF(435f, 548f), PointF(305f, 345f), PointF(435f, 142f)),
-            ratio, SPEED_COLORS, SPEED_TICKS, SPEED_MAX, speedPulseAt
+            ratio, SPEED_COLORS, SPEED_TICKS, SPEED_MAX, speedPulseAt, 1f
         )
 
         text.typeface = orbitronBold
@@ -548,9 +579,9 @@ class SportClusterView @JvmOverloads constructor(
         val rpm = if (ceremony) (RPM_MAX * ratio).roundToInt() else reading.rpm
         drawRibbonGauge(
             canvas,
-            arrayOf(PointF(2225f, 580f), PointF(2415f, 345f), PointF(2225f, 110f)),
-            arrayOf(PointF(2125f, 548f), PointF(2255f, 345f), PointF(2125f, 142f)),
-            ratio, RPM_COLORS, RPM_TICKS, RPM_MAX, rpmPulseAt
+            arrayOf(PointF(2245f, 580f), PointF(2435f, 345f), PointF(2245f, 110f)),
+            arrayOf(PointF(2145f, 548f), PointF(2275f, 345f), PointF(2145f, 142f)),
+            ratio, RPM_COLORS, RPM_TICKS, RPM_MAX, rpmPulseAt, 1000f
         )
 
         text.typeface = orbitronBold
@@ -558,15 +589,15 @@ class SportClusterView @JvmOverloads constructor(
         text.letterSpacing = 0.20f
         text.textSkewX = F1.SKEW
         text.color = 0xFFFF6A5A.toInt()
-        F1.centeredText(canvas, text, "RPM", 2005f, 214f)
+        F1.centeredText(canvas, text, "RPM", RPM_HERO_X, 214f)
 
-        bigDigits(canvas, rpm, 1985f, 300f, 142f, 0xFFFF3A2E.toInt(), "8888")
+        bigDigits(canvas, rpm, RPM_HERO_X, RPM_HERO_Y, RPM_HERO_SIZE, 0xFFFF3A2E.toInt(), "8888")
         text.typeface = orbitronBold
         text.textSize = 20f
         text.letterSpacing = 0.10f
         text.textSkewX = F1.SKEW
         text.color = 0xFFB0554E.toInt()
-        F1.centeredText(canvas, text, "REDLINE 5.500", 2005f, 400f)
+        F1.centeredText(canvas, text, "REDLINE 5.500", RPM_HERO_X, 400f)
     }
 
     /** The big DSEG number with its ghost, centred on ([cx], [cy]). */
@@ -608,6 +639,9 @@ class SportClusterView @JvmOverloads constructor(
      * colour climbs the gauge at its own angle. A slanted laser needle sits on the reading, and
      * the tick numbers are placed inside the band by [valueToT] — the same linear mapping the
      * needle uses — so a number and the needle can never disagree.
+     *
+     * @param tickScale what one tick label counts: 1 km/h for SPEED, 1000 rpm for RPM (its labels
+     *   read `1 … 5.5`, while [maxValue] is the same 5500 the needle uses).
      */
     private fun drawRibbonGauge(
         canvas: Canvas,
@@ -617,7 +651,8 @@ class SportClusterView @JvmOverloads constructor(
         colors: IntArray,
         ticks: Array<String>,
         maxValue: Float,
-        pulses: LongArray
+        pulses: LongArray,
+        tickScale: Float
     ) {
         val whole = ribbonPath(out, inn, 0f, 1f)
         fill.shader = null
@@ -686,7 +721,10 @@ class SportClusterView @JvmOverloads constructor(
         text.textAlign = Paint.Align.CENTER
         text.color = 0xFFAAB3BF.toInt()
         for (label in ticks) {
-            val t = valueToT(label.toFloat(), maxValue)
+            // v5.0 fix (2026-12-04): the rev labels are written in thousands ("1" … "5.5"); before
+            // the scale was applied they were read as 1 … 5.5 rpm and all seven piled up at the
+            // bottom end of the band, so the rev counter showed no numbers at all.
+            val t = valueToT(label.toFloat() * tickScale, maxValue)
             val outer = pathPoint(out, t)
             val inner = pathPoint(inn, t)
             val tickFrom = lerp(outer, inner, 0.20f)
@@ -835,11 +873,14 @@ class SportClusterView @JvmOverloads constructor(
         F1.centeredText(canvas, text, "GEAR  /  ZF 8HP", centreX, GEAR_T + 40f)
 
         val gear = reading.gear
-        val gearSize = 104f
-        text.typeface = if (gear != null) dseg else orbitronBold
+        val gearSize = 96f
+        // v5.0 fix (2026-12-04): the gear is a letter and a number (`S5`, `D6`, `P`). DSEG7 has no
+        // `S` or `P`, so it drew `S5` as `55`; the gear is Orbitron bold italic like every other
+        // label on the cluster.
+        text.typeface = orbitronBold
         text.textSize = if (gear != null) gearSize else gearSize * 0.6f
-        text.letterSpacing = 0f
-        text.textSkewX = if (gear != null) 0f else F1.SKEW
+        text.letterSpacing = 0.02f
+        text.textSkewX = F1.SKEW
         text.color = when {
             gear == null -> DIM
             gear.startsWith("S") -> 0xFFFF5A2A.toInt()
@@ -927,21 +968,19 @@ class SportClusterView @JvmOverloads constructor(
         canvas.drawText(cell.label, l + 22f, t + 30f, text)
 
         val shown = cell.value
-        var size = 34f
-        if (shown != null) {
-            text.typeface = dseg
-            text.textSize = size
-            text.letterSpacing = 0f
-            val room = r - 190f - (l + 22f) - 12f
-            while (size > 20f && text.measureText(shown) > room) {
-                size -= 2f
-                text.textSize = size
-            }
-        }
-        text.typeface = if (shown != null) dseg else orbitronBold
-        text.textSize = if (shown != null) size else 26f
-        text.textSkewX = if (shown != null) 0f else F1.SKEW
+        // A reading is a number with its unit (`92°C`, `REGEN 22g`, `14.2 V`). DSEG7 cannot draw
+        // `°`, `V` or `g` and its `.` has no advance, so the cell is Orbitron and fitted to the
+        // room left of its bar instead (the user's 2026-12-04 report).
+        var size = 32f
+        text.typeface = orbitronBold
+        text.textSize = size
         text.letterSpacing = 0f
+        val room = r - 190f - (l + 22f) - 12f
+        while (size > 18f && text.measureText(shown ?: "--") > room) {
+            size -= 1f
+            text.textSize = size
+        }
+        text.textSkewX = F1.SKEW
         text.textAlign = Paint.Align.LEFT
         text.color = if (shown != null) cell.color else DIM
         canvas.drawText(shown ?: "--", l + 22f, t + 70f, text)
@@ -990,9 +1029,10 @@ class SportClusterView @JvmOverloads constructor(
         label(canvas, "POWER", TORQUE_L + 196f, TORQUE_T + 58f)
 
         val (torque, power) = torqueAndPower()
-        text.typeface = if (torque != null) dseg else orbitronBold
+        // The estimates are plain numbers with a unit: Orbitron, never the segment face.
+        text.typeface = orbitronBold
         text.textSize = if (torque != null) 38f else 28f
-        text.textSkewX = if (torque != null) 0f else F1.SKEW
+        text.textSkewX = F1.SKEW
         text.letterSpacing = 0f
         text.textAlign = Paint.Align.LEFT
         text.color = if (torque != null) INK else DIM
@@ -1004,9 +1044,9 @@ class SportClusterView @JvmOverloads constructor(
         text.color = MUTED
         canvas.drawText(" Nm", TORQUE_L + 28f + torqueWidth, TORQUE_T + 98f, text)
 
-        text.typeface = if (power != null) dseg else orbitronBold
+        text.typeface = orbitronBold
         text.textSize = if (power != null) 38f else 28f
-        text.textSkewX = if (power != null) 0f else F1.SKEW
+        text.textSkewX = F1.SKEW
         text.color = if (power != null) ACCENT else DIM
         canvas.drawText(power ?: "--", TORQUE_L + 196f, TORQUE_T + 100f, text)
         val powerWidth = text.measureText(power ?: "--")
@@ -1146,11 +1186,11 @@ class SportClusterView @JvmOverloads constructor(
         canvas.drawText(value, x, y, text)
     }
 
-    /** A card's number with its unit, both in the M face. */
+    /** A card's number with its unit — `1.2 bar`, `14.8 km/L` — both in the M face, no segments. */
     private fun value(canvas: Canvas, shown: String?, unit: String, x: Float, baseline: Float, color: Int) {
-        text.typeface = if (shown != null) dseg else orbitronBold
-        text.textSize = if (shown != null) 40f else 30f
-        text.textSkewX = if (shown != null) 0f else F1.SKEW
+        text.typeface = orbitronBold
+        text.textSize = if (shown != null) 38f else 28f
+        text.textSkewX = F1.SKEW
         text.letterSpacing = 0f
         text.textAlign = Paint.Align.LEFT
         text.color = if (shown != null) color else DIM
