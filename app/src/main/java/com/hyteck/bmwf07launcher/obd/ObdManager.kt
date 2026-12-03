@@ -76,6 +76,9 @@ class ObdManager private constructor(context: Context) {
     private var lastDpfTemp: Int? = null
     private var lastGear: String? = null
     private var lastGearSource: String? = null
+
+    /** When the transmission last answered — after a minute the estimate takes over again. */
+    private var lastGearEgsAt = 0L
     private var lastIdentity: String? = null
 
     /** The rotating index of the slow PIDs — see [pollExtra]. */
@@ -200,7 +203,16 @@ class ObdManager private constructor(context: Context) {
             }
 
             if (link != null && elm != null) {
-                if (!pollOnce()) {
+                // v4.21: one round now asks more questions than v4.20 did (eight values plus the
+                // BMW DIDs), so an unexpected throw from a half-dead adapter is caught here instead
+                // of taking the whole worker thread — and with it the HUD — down.
+                val alive = try {
+                    pollOnce()
+                } catch (t: Throwable) {
+                    ObdLog.add("폴링 예외 (${t.javaClass.simpleName}) — 링크를 닫습니다")
+                    false
+                }
+                if (!alive) {
                     closeLink("연결이 끊겨 다시 시도합니다")
                     nextAuto = SystemClock.elapsedRealtime() + backoff
                     backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
@@ -457,6 +469,7 @@ class ObdManager private constructor(context: Context) {
         if (raw in 1..8) {
             lastGear = "D$raw"
             lastGearSource = "EGS"
+            lastGearEgsAt = SystemClock.elapsedRealtime()
         }
     }
 
@@ -510,9 +523,23 @@ class ObdManager private constructor(context: Context) {
      * made there and the bar keeps whatever it last had.
      */
     private fun updateGearEstimate() {
-        if (lastGearSource == "EGS") return
+        val egsFresh = lastGearSource == "EGS" &&
+            SystemClock.elapsedRealtime() - lastGearEgsAt < GEAR_EGS_TTL_MS
+        if (egsFresh) return
+        if (lastGearSource == "EGS") {
+            // The transmission stopped answering: its last gear is not the current one any more.
+            lastGear = null
+            lastGearSource = null
+        }
         val rpm = lastRpm ?: return
         val speed = lastSpeed ?: return
+        if (speed < 1) {
+            // Standing still: no ratio to read, and a gear left over from the last drive would be
+            // a lie on the bar.
+            lastGear = null
+            lastGearSource = null
+            return
+        }
         if (speed < 20 || rpm < 700) return
         val observed = rpm / speed.toDouble()
         var best = -1
@@ -663,6 +690,9 @@ class ObdManager private constructor(context: Context) {
 
         /** How far `rpm / speed` may sit from a gear's expected figure and still count. */
         private const val GEAR_MATCH = 0.12
+
+        /** A gear the transmission reported is trusted for this long after its last answer. */
+        private const val GEAR_EGS_TTL_MS = 60_000L
 
         /** Roughly the 1.5–2 s cycle the launcher was asked for, adapter time included. */
         private const val POLL_GAP_MS = 350L
