@@ -725,6 +725,8 @@ object ObdNames {
             "fff0" -> 100
             "ffe0" -> 90
             "18f0" -> 80
+            // The V-Link profile some vLinker/Vgate firmwares publish instead of FFF0.
+            "e7810a71" -> 85
             "6e400001" -> 70
             else -> 0
         }
@@ -737,6 +739,7 @@ object ObdNames {
             "ffe1" -> 90
             "ffe2", "ffe3" -> 60
             "2af0", "2af1" -> 50
+            "e7810a71" -> 55
             else -> 10
         }
     }
