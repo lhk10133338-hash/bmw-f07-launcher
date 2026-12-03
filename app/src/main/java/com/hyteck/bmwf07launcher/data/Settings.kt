@@ -144,6 +144,37 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_DOCK_HIDDEN, false)
         set(value) = write { it.putBoolean(KEY_DOCK_HIDDEN, value) }
 
+    // ---------------------------------------------------------------- OBD (v4.20)
+
+    /**
+     * v4.20: connect the Vgate vLinker BM+ at start-up and keep polling while the launcher runs.
+     *
+     * On by default because the user asked for the upgrade to arrive ready to use; the switch in
+     * the settings screen turns the whole engine off, which also stops the retry loop.
+     */
+    var obdEnabled: Boolean
+        get() = prefs.getBoolean(KEY_OBD_ENABLED, true)
+        set(value) = write { it.putBoolean(KEY_OBD_ENABLED, value) }
+
+    /** v4.20: show the live voltage / coolant badge beside the top BMW mark. */
+    var obdHud: Boolean
+        get() = prefs.getBoolean(KEY_OBD_HUD, true)
+        set(value) = write { it.putBoolean(KEY_OBD_HUD, value) }
+
+    /** The adapter that last connected, so a reboot goes straight back to it. */
+    var obdAddress: String?
+        get() = prefs.getString(KEY_OBD_ADDRESS, null)
+        set(value) = putString(KEY_OBD_ADDRESS, value)
+
+    var obdAdapterName: String?
+        get() = prefs.getString(KEY_OBD_NAME, null)
+        set(value) = putString(KEY_OBD_NAME, value)
+
+    /** "BLE" or "Classic SPP" — which route worked last time. */
+    var obdTransport: String?
+        get() = prefs.getString(KEY_OBD_TRANSPORT, null)
+        set(value) = putString(KEY_OBD_TRANSPORT, value)
+
     var introEnabled: Boolean
         get() = prefs.getBoolean(KEY_INTRO, true)
         set(value) = write { it.putBoolean(KEY_INTRO, value) }
@@ -328,6 +359,11 @@ class Settings(context: Context) {
         private const val KEY_DOCK_LEFT = "dock_left"
         private const val KEY_DOCK_AUTO_HIDE = "dock_auto_hide"
         private const val KEY_DOCK_HIDDEN = "dock_hidden"
+        private const val KEY_OBD_ENABLED = "obd_enabled"
+        private const val KEY_OBD_HUD = "obd_hud_enabled"
+        private const val KEY_OBD_ADDRESS = "obd_adapter_address"
+        private const val KEY_OBD_NAME = "obd_adapter_name"
+        private const val KEY_OBD_TRANSPORT = "obd_transport"
         private const val KEY_INTRO = "intro_enabled"
         private const val KEY_INTRO_SKIP_RETURN = "intro_skip_return"
         private const val KEY_INTRO_URI = "intro_uri"

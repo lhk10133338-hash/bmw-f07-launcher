@@ -8,6 +8,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.view.View
 import android.provider.Settings as AndroidSettings
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -20,6 +23,9 @@ import com.hyteck.bmwf07launcher.data.AppRepository
 import com.hyteck.bmwf07launcher.data.Preset
 import com.hyteck.bmwf07launcher.data.Settings
 import com.hyteck.bmwf07launcher.engine.Privileges
+import com.hyteck.bmwf07launcher.obd.ObdLog
+import com.hyteck.bmwf07launcher.obd.ObdManager
+import com.hyteck.bmwf07launcher.obd.ObdStatus
 import com.hyteck.bmwf07launcher.util.ScaledActivity
 import com.hyteck.bmwf07launcher.databinding.ActivitySettingsBinding
 import com.hyteck.bmwf07launcher.databinding.ItemPresetEditBinding
@@ -96,6 +102,34 @@ class SettingsActivity : ScaledActivity() {
     /** Work to continue once a storage permission prompt has been answered (v4.3). */
     private var pendingAfterPermission: (() -> Unit)? = null
 
+    // ------------------------------------------------------------- OBD (v4.20)
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Work to continue once the Bluetooth permission prompt has been answered. */
+    private var pendingObdAction: (() -> Unit)? = null
+
+    private val obdPermission =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            val action = pendingObdAction
+            pendingObdAction = null
+            action?.invoke()
+        }
+
+    /** The engine posts on the main thread already; this only paints the row. */
+    private val obdListener: (ObdStatus) -> Unit = { status -> updateObdUi(status) }
+
+    /** Keeps the log box fresh while this screen is open (the engine writes off the UI thread). */
+    private val obdLogTick = object : Runnable {
+        override fun run() {
+            if (!::binding.isInitialized) return
+            val lines = ObdLog.snapshot().takeLast(LOG_LINES)
+            binding.tvObdLog.text = lines.joinToString("\n")
+            binding.obdLogScroll.post { binding.obdLogScroll.fullScroll(View.FOCUS_DOWN) }
+            mainHandler.postDelayed(this, LOG_TICK_MS)
+        }
+    }
+
     /** Set while the "모든 파일 접근" settings screen is in front, so its return opens the browser. */
     private var waitingStorageReturn = false
 
@@ -138,6 +172,7 @@ class SettingsActivity : ScaledActivity() {
         setupMusic()
         setupPresets()
         setupDock()
+        setupObd()
         setupPermissions()
 
         updateVideoName()
@@ -154,6 +189,12 @@ class SettingsActivity : ScaledActivity() {
         applyImmersive()
         ShizukuBridge.refresh()
         updateShizukuLabel()
+        if (::binding.isInitialized) {
+            ObdManager.get(this).addListener(obdListener)
+            updateObdUi(ObdManager.get(this).statusNow())
+            mainHandler.removeCallbacks(obdLogTick)
+            mainHandler.post(obdLogTick)
+        }
         // v4.3: back from the "모든 파일 접근" screen — open the browser the user was after.
         if (waitingStorageReturn) {
             waitingStorageReturn = false
@@ -163,7 +204,14 @@ class SettingsActivity : ScaledActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        mainHandler.removeCallbacks(obdLogTick)
+    }
+
     override fun onDestroy() {
+        ObdManager.get(this).removeListener(obdListener)
+        mainHandler.removeCallbacksAndMessages(null)
         hud?.release()
         hud = null
         ShizukuBridge.removeListener(shizukuStateListener)
@@ -836,6 +884,105 @@ class SettingsActivity : ScaledActivity() {
         }
     }
 
+    // --------------------------------------------------------------- OBD (v4.20)
+
+    /**
+     * The vLinker section: two switches, the four test buttons and the live log.
+     *
+     * The buttons go through [withObdPermissions] so an ordinary installation asks for
+     * BLUETOOTH_SCAN/CONNECT (or the pre-31 location permission) before touching the adapter; the
+     * SystemUID build holds them already and the callback runs at once.
+     */
+    private fun setupObd() {
+        val manager = ObdManager.get(this)
+
+        binding.switchObd.isChecked = settings.obdEnabled
+        binding.switchObd.setOnCheckedChangeListener { _, checked ->
+            settings.obdEnabled = checked
+            if (checked) {
+                ObdManager.get(this).requestAuto()
+            } else {
+                ObdManager.get(this).disconnect()
+                ObdManager.get(this).stop()
+            }
+            updateObdUi(ObdManager.get(this).statusNow())
+        }
+
+        binding.switchObdHud.isChecked = settings.obdHud
+        binding.switchObdHud.setOnCheckedChangeListener { _, checked ->
+            settings.obdHud = checked
+        }
+
+        binding.btnObdConnect.setOnClickListener {
+            withObdPermissions {
+                manager.requestAuto()
+                toast("vLinker를 BLE → Classic 순서로 찾습니다")
+            }
+        }
+        binding.btnObdBle.setOnClickListener {
+            withObdPermissions {
+                manager.requestBle()
+                toast("BLE로 vLinker에 연결합니다")
+            }
+        }
+        binding.btnObdPair.setOnClickListener {
+            withObdPermissions {
+                manager.requestClassic()
+                toast("PIN $PAIRING_PIN 로 페어링을 시도합니다")
+            }
+        }
+        binding.btnObdDisconnect.setOnClickListener {
+            manager.disconnect()
+            toast("OBD 연결을 해제했습니다")
+        }
+
+        updateObdUi(manager.statusNow())
+        binding.tvObdLog.text = ObdLog.snapshot().takeLast(LOG_LINES).joinToString("\n")
+    }
+
+    private fun updateObdUi(status: ObdStatus) {
+        if (!::binding.isInitialized) return
+        val name = settings.obdAdapterName
+        val address = settings.obdAddress
+        binding.tvObdAdapter.text = if (name == null && address == null) {
+            "어댑터: 아직 없음 (아래 버튼으로 찾아 주세요)"
+        } else {
+            "어댑터: ${name ?: "이름 없음"} (${address ?: "-"}) · 경로 ${settings.obdTransport ?: "-"}"
+        }
+        val lines = ArrayList<String>()
+        lines.add("상태: ${status.phaseLabel}")
+        status.transport?.let { lines.add("연결: $it · ${status.adapterName ?: "-"}") }
+        status.voltage?.let { lines.add("배터리: %.1fV".format(it)) }
+        status.coolant?.let { lines.add("냉각수: ${it}°C") }
+        status.rpm?.let { lines.add("RPM: $it") }
+        status.speed?.let { lines.add("차속: ${it} km/h") }
+        status.intakeKpa?.let { lines.add("흡기압: ${it} kPa") }
+        if (status.message.isNotBlank()) lines.add(status.message)
+        binding.tvObdStatus.text = lines.joinToString("\n")
+    }
+
+    /**
+     * Asks for what the platform requires for a scan on this release, then runs [then].
+     * A refused prompt still runs it — the engine reports the refusal in the log instead of
+     * silently doing nothing.
+     */
+    private fun withObdPermissions(then: () -> Unit) {
+        val needed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        val missing = needed.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            then()
+            return
+        }
+        pendingObdAction = then
+        obdPermission.launch(missing.toTypedArray())
+    }
+
     // ------------------------------------------------------------ permissions
 
     private fun setupPermissions() {
@@ -869,5 +1016,12 @@ class SettingsActivity : ScaledActivity() {
     private companion object {
         /** Request code of Shizuku's permission dialog. */
         const val REQUEST_SHIZUKU = 4201
+
+        /** Lines of OBD log kept on screen (the ring itself holds 120). */
+        const val LOG_LINES = 12
+        const val LOG_TICK_MS = 1_000L
+
+        /** The code printed on the vLinker BM+ start guide. */
+        const val PAIRING_PIN = ObdManager.PAIRING_PIN
     }
 }

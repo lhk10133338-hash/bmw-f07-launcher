@@ -33,6 +33,31 @@
         android:scaleType="fitCenter"
         android:src="@drawable/hud_top_bar" />
 
+    <!--
+        v4.20: the live OBD badge (battery voltage · coolant temperature), placed to the right of
+        the mark — the clock keeps the left side. It is empty and GONE until the adapter delivers a
+        value, so a launcher without OBD looks exactly like v4.19.
+    -->
+    <TextView
+        android:id="@+id/topHudObd"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center_vertical|start"
+        android:clickable="false"
+        android:focusable="false"
+        android:focusableInTouchMode="false"
+        android:fontFamily="@font/orbitron"
+        android:includeFontPadding="false"
+        android:importantForAccessibility="no"
+        android:shadowColor="#CC000000"
+        android:shadowDx="1"
+        android:shadowDy="1"
+        android:shadowRadius="4"
+        android:text=""
+        android:textColor="#FFFFFFFF"
+        android:textSize="17sp"
+        android:visibility="gone" />
+
     <TextView
         android:id="@+id/topHudClock"
         android:layout_width="wrap_content"

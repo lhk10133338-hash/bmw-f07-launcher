@@ -58,7 +58,8 @@ class TopHud private constructor(
     private val activity: Activity,
     private val root: View,
     private val mark: ImageView,
-    private val clock: TextView
+    private val clock: TextView,
+    private val obd: TextView
 ) {
 
     private val handler = Handler(Looper.getMainLooper())
@@ -73,6 +74,10 @@ class TopHud private constructor(
 
     /** The clock's own switch; the mark stays regardless of it. */
     private var clockWanted = true
+
+    /** v4.20: the last OBD values; null means nothing to show and the badge stays away. */
+    private var obdVoltage: Double? = null
+    private var obdCoolant: Int? = null
 
     private val tick = object : Runnable {
         override fun run() {
@@ -97,6 +102,21 @@ class TopHud private constructor(
         applyVisibility()
         // The clock may have been away across a minute boundary; show the right time at once.
         if (visible) renderClock()
+    }
+
+    /**
+     * v4.20: the live badge — `14.2V · 88°C`.
+     *
+     * Called on the main thread by the launcher whenever [com.hyteck.bmwf07launcher.obd.ObdManager]
+     * publishes a reading. Passing nulls (OBD off, the HUD switch off, the link dropped) hides the
+     * badge and leaves the v4.19 HUD exactly as it was.
+     */
+    fun setObd(voltage: Double?, coolant: Int?) {
+        if (obdVoltage == voltage && obdCoolant == coolant) return
+        obdVoltage = voltage
+        obdCoolant = coolant
+        renderObd()
+        applyVisibility()
     }
 
     fun release() {
@@ -145,7 +165,15 @@ class TopHud private constructor(
             markHeight * SHADOW_OFFSET_RATIO,
             CLOCK_SHADOW
         )
+        obd.setTextSize(TypedValue.COMPLEX_UNIT_PX, markHeight * OBD_RATIO)
+        obd.setShadowLayer(
+            markHeight * SHADOW_RATIO,
+            markHeight * SHADOW_OFFSET_RATIO,
+            markHeight * SHADOW_OFFSET_RATIO,
+            CLOCK_SHADOW
+        )
         placeClock()
+        placeObd()
     }
 
     /**
@@ -171,6 +199,22 @@ class TopHud private constructor(
             params.rightMargin = margin
             clock.layoutParams = params
         }
+        placeObd()
+    }
+
+    /** The OBD badge mirrors the clock on the mark's right side, at the same gap. */
+    private fun placeObd() {
+        val markWidth = mark.width.takeIf { it > 0 } ?: expectedMarkWidth()
+        val rootWidth = root.width.takeIf { it > 0 }
+            ?: activity.resources.displayMetrics.widthPixels
+        if (rootWidth <= 0 || markWidth <= 0 || markHeight <= 0) return
+        val params = obd.layoutParams as? FrameLayout.LayoutParams ?: return
+        val gap = (markHeight * CLOCK_GAP_RATIO).roundToInt()
+        val margin = (rootWidth + markWidth) / 2 + gap
+        if (params.leftMargin != margin) {
+            params.leftMargin = margin
+            obd.layoutParams = params
+        }
     }
 
     /** The width the mark will have once laid out: the drawable's own ratio at [markHeight]. */
@@ -184,7 +228,18 @@ class TopHud private constructor(
     private fun applyVisibility() {
         root.visibility = if (showing) View.VISIBLE else View.GONE
         clock.visibility = if (showing && clockWanted) View.VISIBLE else View.GONE
+        // The badge follows the clock: both are live information and both step aside for a menu.
+        val hasReading = obdVoltage != null || obdCoolant != null
+        obd.visibility = if (showing && clockWanted && hasReading) View.VISIBLE else View.GONE
         if (showing) placeClock()
+    }
+
+    private fun renderObd() {
+        val parts = ArrayList<String>(2)
+        obdVoltage?.let { parts.add("%.1fV".format(it)) }
+        obdCoolant?.let { parts.add("$it°C") }
+        // Orbitron has no U+00B7; a pipe is the separator the font actually draws.
+        obd.text = parts.joinToString(" | ")
     }
 
     private fun renderClock() {
@@ -200,6 +255,9 @@ class TopHud private constructor(
 
         /** 38 px of 720: Orbitron at 38 px has a 27 px cap height, as in the mockup. */
         private const val CLOCK_RATIO = 0.528f
+
+        /** 32 px of 720: a step under the clock, so the reading never competes with the time. */
+        private const val OBD_RATIO = 0.445f
 
         /** 24 px of 72 between the clock and the mark. */
         private const val CLOCK_GAP_RATIO = 0.33f
@@ -237,7 +295,8 @@ class TopHud private constructor(
                     activity,
                     view,
                     view.findViewById(R.id.topHudMark),
-                    view.findViewById(R.id.topHudClock)
+                    view.findViewById(R.id.topHudClock),
+                    view.findViewById(R.id.topHudObd)
                 ).also { it.install(showClock) }
             } catch (e: Exception) {
                 Log.w(TAG, "top HUD not shown", e)

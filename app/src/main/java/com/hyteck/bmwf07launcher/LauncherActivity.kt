@@ -44,6 +44,8 @@ import com.hyteck.bmwf07launcher.engine.Side
 import com.hyteck.bmwf07launcher.engine.SplitEngine
 import com.hyteck.bmwf07launcher.engine.SystemSplitEngine
 import com.hyteck.bmwf07launcher.engine.VirtualDisplayEngine
+import com.hyteck.bmwf07launcher.obd.ObdManager
+import com.hyteck.bmwf07launcher.obd.ObdStatus
 import com.hyteck.bmwf07launcher.service.LauncherAccessibilityService
 import com.hyteck.bmwf07launcher.shizuku.ShizukuBridge
 import com.hyteck.bmwf07launcher.touch.VirtualTouchRouter
@@ -255,6 +257,18 @@ class LauncherActivity : ScaledActivity() {
     private var hud: TopHud? = null
     private val hudClockOff = HashSet<String>()
 
+    /** v4.20: the OBD snapshot is already posted on the main thread by [ObdManager]. */
+    private val obdListener: (ObdStatus) -> Unit = { status -> onObdStatus(status) }
+
+    private fun onObdStatus(status: ObdStatus) {
+        if (!::settings.isInitialized) return
+        if (settings.obdHud && status.hasData) {
+            hud?.setObd(status.voltage, status.coolant)
+        } else {
+            hud?.setObd(null, null)
+        }
+    }
+
     private val dockHideRunnable = Runnable { setDockHidden(true, persist = false) }
 
     private val boundsRunnable = Runnable { applyBounds(commit = false) }
@@ -283,6 +297,13 @@ class LauncherActivity : ScaledActivity() {
         leftPanel = PanePanel(this, binding.leftOverlay)
         rightPanel = PanePanel(this, binding.rightOverlay)
         appliedUiScale = settings.uiScale
+
+        // v4.20: the vLinker session. It lives on its own thread inside ObdManager; this activity
+        // only receives immutable snapshots and paints the badge, so a missing adapter, a refused
+        // permission or a sleeping dongle can never touch the panes.
+        val obd = ObdManager.get(this)
+        obd.addListener(obdListener)
+        if (settings.obdEnabled) obd.start() else onObdStatus(obd.statusNow())
 
         ratio = settings.ratio
         binding.split.ratio = ratio
@@ -2027,6 +2048,8 @@ class LauncherActivity : ScaledActivity() {
         hud?.release()
         hud = null
         hudClockOff.clear()
+        ObdManager.get(this).removeListener(obdListener)
+        ObdManager.get(this).stop()
         ShizukuBridge.removeListener(shizukuStateListener)
         binding.introView.onFinished = null
         binding.introView.stop()

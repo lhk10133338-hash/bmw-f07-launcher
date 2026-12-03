@@ -93,6 +93,16 @@
     <string name="section_dock">독</string>
     <string name="section_permissions">권한 및 기본 런처</string>
 
+    <!-- OBD (v4.20) -->
+    <string name="section_obd">OBD 진단 (vLinker)</string>
+    <string name="switch_obd">시동 시 vLinker 자동 연결</string>
+    <string name="switch_obd_hud">상단 HUD에 전압 · 냉각수 표시</string>
+    <string name="obd_connect">vLinker 검색·연결</string>
+    <string name="obd_ble">BLE 연결</string>
+    <string name="obd_pair">PIN 1234 페어링</string>
+    <string name="obd_disconnect">연결 해제</string>
+    <string name="obd_hint">먼저 BLE(vLinker BM-IOS/BM+)를 시도하고, 안 되면 Classic(vLinker BM-Android)을 PIN 1234로 강제 페어링합니다. 이 올인원은 페어링 때 0000을 자동 입력하는 펌웨어라 PIN 1234 페어링 버튼이 그 우회입니다. 연결되면 전압·냉각수·RPM·차속을 1.5~2초마다 읽고, 위 로그에 모든 과정이 남습니다.</string>
+
     <string name="switch_remember_session">마지막 분할 상태 기억 (재부팅 후 복원)</string>
     <string name="switch_boot">부팅 시 자동 실행</string>
     <string name="switch_intro">시작할 때 부팅 로고 표시</string>

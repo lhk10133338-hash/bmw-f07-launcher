@@ -11,6 +11,52 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!--
+      v4.20: the Vgate vLinker BM+ diagnostic adapter.
+
+      Two routes are used (see obd/ObdLink.kt), so both generations of the permission model are
+      declared:
+
+        · Android 12+ (API 31+) — BLUETOOTH_SCAN / BLUETOOTH_CONNECT, requested at runtime when the
+          settings buttons are used. `neverForLocation` is set on SCAN because the adapter's
+          advertised name is all this app wants from a scan, never the phone's location.
+        · Android 8–11 (API 26–30) — the legacy BLUETOOTH / BLUETOOTH_ADMIN pair, plus
+          ACCESS_FINE_LOCATION, which the platform requires for a BLE scan on those releases.
+        · BLUETOOTH_PRIVILEGED — answers the system pairing dialog with PIN 1234 instead of the
+          head unit's hard-coded 0000 (obd/BluetoothPairing.kt). Signature permission: only the
+          platform-signed SystemUID build is granted it, and the classic route degrades to
+          "pairing failed" on an ordinary installation rather than crashing.
+    -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- The fine permission is only used for the pre-31 BLE scan, and the platform requires the
+         coarse one next to it (CoarseFineLocation). Neither is asked for on Android 12+. -->
+    <uses-permission
+        android:name="android.permission.ACCESS_COARSE_LOCATION"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_PRIVILEGED"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- The launcher runs on a unit without Bluetooth just as before: OBD stays off. -->
+    <uses-feature
+        android:name="android.hardware.bluetooth"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.bluetooth_le"
+        android:required="false" />
+
+    <!--
       v4.2: storage access for the boot video/picture picker. The document picker this app asks
       for first is missing on many head units (and the SystemUID build runs as UID system, which
       some firmware refuses to hand OPEN_DOCUMENT to), so the launcher lists the media itself from

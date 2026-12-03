@@ -1,4 +1,4 @@
-# BMW MN-Launcher 4.19
+# BMW MN-Launcher 4.20
 
 BMW F07 2016 530d xDrive 5GT + MEKEDE MN-L (Android 14, 2560×720 울트라와이드) 전용
 개인용 홈 런처입니다. Kotlin + Android SDK만 사용하며 네이티브 라이브러리(.so)가 없어
@@ -25,7 +25,87 @@ ARM64 실기기와 x86_64 에뮬레이터(LD플레이어 등) 모두에서 설�
 4.17은 **런처가 부팅되며 세션을 열 때마다 음악 앱에 "응답 없음 · 대기"(ANR) 창이 뜨던** 문제를 고친 버전입니다(아래 4.17 절).
 4.18은 **FLO가 소리를 내며 재생 중인데도 그 위에 "응답하지 않음"이 뜨던** 문제를, 음악 자동 재생 코드와 가상화면 엔진 전체를 다시 점검해 고친 버전입니다(아래 4.18 절).
 4.19는 그 FLO ANR이 실차에서 다시 나오자 **재생 신호를 보내는 방식 자체를 바꾼** 버전입니다 — 딜레이로 때를 맞추는 대신, 앱이 스스로 재생 세션을 올릴 때까지 기다렸다가 그 세션으로 직접 재생을 요청합니다(아래 4.19 절).
+4.20은 런처에 **Vgate vLinker BM+ 진단 어댑터 연동**을 더한 버전입니다 — BLE와 Classic 두 경로로 붙고, 상단 HUD에 배터리 전압·냉각수를 띄웁니다(아래 4.20 절).
 상단 바·하단 바를 없애고 **화면 전체를 두 개의 분할 창**, 왼쪽에 **56dp 슬림 독**만 남겼습니다.
+
+## 4.20 — vLinker BM+ 진단 연동: BLE로 먼저 붙고, 0000 펌웨어는 PIN 1234로 넘긴다
+
+사용자 요청(2026-12-03): v4.19가 실차에서 ANR 없이 도는 것을 확인하고 *"다음 단계인 Vgate vLinker BM+ 연동 업그레이드"* 를 맡겼다.
+어댑터는 이미 차에 꽂혀 있고, 올인원 블루투스 목록에는 `vLinker BM-Android`(Classic)와 `vLinker BM-IOS` / `vLinker BM+`(BLE)가 잡힌다.
+
+### 왜 그냥 페어링하면 안 되나
+
+vLinker BM+의 시작 안내서는 Android에게 **`vLinker BM-Android`를 PIN `1234`로 페어링**하라고 한다.
+그런데 이 올인원의 `BT1731` 블루투스 펌웨어는 페어링 창에 **무조건 `0000`을 자동 입력**한다.
+사용자가 BimmerLink로 시도했을 때 `vLinker BM-Android`가 페어링 도중 거절되며 목록에서 사라진 것이 그 결과다.
+
+그래서 v4.20은 **두 경로**를 모두 갖고, 자동 연결은 **페어링이 필요 없는 BLE를 먼저** 시도한다.
+
+| | 경로 A — BLE (먼저) | 경로 B — Classic SPP (폴백) |
+|---|---|---|
+| 대상 | `vLinker BM-IOS` / `vLinker BM+` | `vLinker BM-Android` |
+| 페어링 | **없음** (GATT 직결) | **PIN 1234** 강제 |
+| 붙는 방식 | 이름으로 스캔 → `connectGatt` → 서비스 탐색 → notify/write 선택 | `createBond` → `ACTION_PAIRING_REQUEST`를 priority 1000으로 받아 `setPin("1234")`+`setPairingConfirmation(true)`+`abortBroadcast` → RFCOMM |
+| 실패 시 | Classic으로 넘어감 | 오류를 로그에 남기고 5→10→20→30초 간격 재시도 |
+
+### BLE 특성 선택
+
+vLinker/Vgate 계열은 보통 `FFF0` 프로필(`FFF1` notify, `FFF2` write)을 쓰지만, 펌웨어에 따라 `FFE0`/`FFE1`, Nordic UART도 나온다.
+그래서 UUID를 고정하지 않고 **점수로 골라** 연결한다(선택한 서비스·특성 UUID는 설정 화면 로그에 그대로 남는다).
+CCCD(`2902`) 쓰기는 GATT 콜백(메인 스레드)이 아니라 `MN-OBD` 스레드에서 한다 — 콜백 안에서 자기 콜백을 기다리면 메인 스레드가 멈추기 때문이다.
+
+### 읽는 값과 주기
+
+`ATZ` → `ATE0` → `ATL0` → `ATS0` → `ATH0` → `ATSP0` 로 초기화하고 `ATI`로 어댑터를 확인한 뒤, 약 1.5~2초 주기로 아래를 번갈아 읽는다.
+
+| 명령 | 값 | 변환 |
+|---|---|---|
+| `ATRV` | 배터리 전압 | `12.6V` 그대로 |
+| `0105` | 냉각수 온도 | `A - 40` °C |
+| `010C` | 엔진 RPM | `((A×256)+B) / 4` |
+| `010D` | 차속 | `A` km/h |
+| `010B` | 흡기압(MAP) | `A` kPa |
+
+`NO DATA`·`?`·`STOPPED`·`UNABLE TO CONNECT`는 오류가 아니라 그 값만 건너뛴다(지난 값을 유지).
+쓰기가 연속 3회 실패하면 링크가 죽은 것으로 보고 닫은 뒤 재시도한다.
+
+### 상단 HUD
+
+OBD가 **실제로 연결되어 유효한 값이 들어올 때만** BMW 마크 **오른쪽**에 `14.2V | 88°C` 배지를 띄운다(왼쪽은 기존 Orbitron 시계).
+값이 없거나, 설정에서 HUD 표시를 끄거나, 연결이 끊기면 배지는 사라지고 **v4.19와 똑같은 화면**이 된다. 메뉴가 열려 시계가 숨을 때는 배지도 같이 숨는다.
+
+### 설정 화면
+
+`OBD 진단 (vLinker)` 절에 스위치 두 개(자동 연결 / HUD 표시), 버튼 네 개(`vLinker 검색·연결`, `BLE 연결`, `PIN 1234 페어링`, `연결 해제`), 저장된 어댑터 주소·경로, 실시간 상태(전압·냉각수·RPM·차속·흡기압), 그리고 **최근 로그 12줄**이 있다.
+실차에서 "왜 안 붙는지"를 사용자가 그 자리에서 보고 스크린샷으로 남길 수 있게 한 것이다. 같은 로그는 logcat 태그 `MNOBD`로도 나온다.
+
+### 스레드·ANR
+
+모든 블루투스 호출(스캔·페어링·GATT·소켓·AT 명령)은 `MN-OBD` 스레드 하나에서만 일어난다.
+`BluetoothGattCallback`은 플랫폼이 메인 스레드로 배달하므로, 그 안에서는 **바이트 큐 적재와 UUID 선택만** 하고 기다리지 않는다.
+가상화면·터치 라우팅·자동재생·HUD 코드는 손대지 않았다.
+
+### 바뀐 파일
+
+- `obd/ObdStatus.kt` (신규) — 상태 스냅샷·단계.
+- `obd/ObdLog.kt` (신규) — 120줄 링 버퍼 + logcat `MNOBD`.
+- `obd/ObdLink.kt` (신규) — `ObdLink`, `ClassicLink`(SPP + 채널1 폴백), `BleLink`(스캔·GATT·특성 선택), `ObdNames`.
+- `obd/BluetoothPairing.kt` (신규) — PIN 1234 강제 페어링 수신기, Classic 검색·페어링.
+- `obd/Elm327.kt` (신규) — AT 초기화, PID 파싱(공백/붙여쓰기 응답 모두).
+- `obd/ObdManager.kt` (신규) — `MN-OBD` 워커, 자동 재연결, 리스너.
+- `AndroidManifest.xml` — `BLUETOOTH(_ADMIN)`(≤30), `BLUETOOTH_SCAN`(`neverForLocation`), `BLUETOOTH_CONNECT`, `ACCESS_FINE_LOCATION`(≤30), `BLUETOOTH_PRIVILEGED`, `uses-feature` 2개.
+- `data/Settings.kt` — `obdEnabled`, `obdHud`, `obdAddress`, `obdAdapterName`, `obdTransport`.
+- `SettingsActivity.kt`, `res/layout/activity_settings.xml`, `res/values/strings.xml` — OBD 절·버튼·로그·권한 요청.
+- `ui/TopHud.kt`, `res/layout/view_top_hud.xml` — 전압·냉각수 배지.
+- `LauncherActivity.kt` — `ObdManager` 시작·리스너·HUD 반영, `onDestroy` 정리.
+- `app/build.gradle.kts` — `versionCode 29`, `versionName "4.20"`.
+
+### 실차 확인 포인트
+
+1. 설정 → `OBD 진단` → `vLinker 검색·연결` → 로그에 `BLE: 발견 vLinker …` → `GATT 연결됨` → `ATI → ELM327 …` 가 보이는지.
+2. BLE가 안 되면 `PIN 1234 페어링` → `페어링 요청 … variant=0 → PIN 1234` 와 `페어링 성공` 이 보이는지. 실패하면 로그가 `페어링 요청이 오지 않았습니다` 인지 `PIN이 거절되었습니다` 인지가 다음 수정의 단서다.
+3. 상단 HUD에 `12.4V · 8x°C` 가 뜨고, 시동을 걸면 전압이 13.8~14.4V로 올라가는지.
+4. 연결을 끊으면 배지가 사라지고 v4.19 화면으로 돌아오는지.
 
 ## 4.19 — 부팅 시간을 맞추는 대신, 앱이 준비되면 그 세션으로 재생
 
