@@ -95,6 +95,12 @@ class SportClusterView @JvmOverloads constructor(
 
         private const val SLANT = F1.SLANT
 
+        /**
+         * The one lean every card uses: 0.1667 of its own height (the small telemetry cards are
+         * 14 / 84 = 9.5°), so the big frame, the side cards and the cells are all parallel.
+         */
+        private const val SKEW_RATIO = 0.1667f
+
         /** Cards the entrance staggers. */
         private const val CARD_COUNT = 7
 
@@ -166,6 +172,11 @@ class SportClusterView @JvmOverloads constructor(
     private val orbitronBold: Typeface = Typeface.create(orbitron, Typeface.BOLD)
     private val dseg: Typeface =
         ResourcesCompat.getFont(context, R.font.dseg7_modern_bold_italic) ?: orbitron
+
+    /** The cardinal-stripe watermark behind the vehicle card (user's 2026-12-04 detail). */
+    private val centerStripe: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_center_stripe_bg)
+    }
 
     private val mLogo: Bitmap? by lazy {
         BitmapFactory.decodeResource(resources, R.drawable.hud_m_only)
@@ -359,7 +370,7 @@ class SportClusterView @JvmOverloads constructor(
     // ---------------------------------------------------------------- top bar
 
     private fun drawTopBar(canvas: Canvas) {
-        angledCard(canvas, BAR_L, BAR_T, BAR_R, BAR_B, 0x1FFFFFFF, 14f, 0xF00A0D13.toInt())
+        angledCard(canvas, BAR_L, BAR_T, BAR_R, BAR_B, 0x1FFFFFFF, 0xF00A0D13.toInt())
 
         mLogo?.let { bitmap ->
             val h = 30f
@@ -609,29 +620,37 @@ class SportClusterView @JvmOverloads constructor(
             canvas.drawText(label, labelAt.x, labelAt.y - (metrics.ascent + metrics.descent) / 2f, text)
         }
 
-        // The needle: slanted across the ribbon at the reading, glowing white-cyan.
+        // The needle: a lightsabre clipped to the ribbon, running from 3% to 72% of the band and
+        // exactly half the earlier thickness (the user's 2026-12-04 detail). The clip means the
+        // glow can never paint over the silver frame.
         if (ratio > 0.001f) {
             val outer = pathPoint(out, ratio)
-            val inner = lerp(outer, pathPoint(inn, ratio), 0.78f)
-            // The BMW M red laser (the user's 2026-12-04 request): a wide soft glow, a red beam
-            // and a near-white core, with a hot tip where it meets the frame.
-            stroke.color = 0x55FF2238
-            stroke.strokeWidth = 24f
-            canvas.drawLine(outer.x, outer.y, inner.x, inner.y, stroke)
-            stroke.color = 0xBBFF2238.toInt()
+            val inner = pathPoint(inn, ratio)
+            val from = lerp(outer, inner, 0.03f)
+            val to = lerp(outer, inner, 0.72f)
+            canvas.save()
+            canvas.clipPath(whole)
+            stroke.color = 0x44FF2238
+            stroke.strokeWidth = 26f
+            canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
+            stroke.color = 0x77FF2238
+            stroke.strokeWidth = 17f
+            canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
+            stroke.color = 0xCCFF2238.toInt()
             stroke.strokeWidth = 10f
-            canvas.drawLine(outer.x, outer.y, inner.x, inner.y, stroke)
+            canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
             stroke.color = 0xFFFF5566.toInt()
-            stroke.strokeWidth = 5f
-            canvas.drawLine(outer.x, outer.y, inner.x, inner.y, stroke)
-            stroke.color = 0xFFFFE8EA.toInt()
-            stroke.strokeWidth = 2f
-            canvas.drawLine(outer.x, outer.y, inner.x, inner.y, stroke)
+            stroke.strokeWidth = 6f
+            canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
+            stroke.color = 0xFFFFFFFF.toInt()
+            stroke.strokeWidth = 3f
+            canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
             fill.shader = null
-            fill.color = 0x66FF2238
-            canvas.drawCircle(outer.x, outer.y, 13f, fill)
+            fill.color = 0x88FF2238.toInt()
+            canvas.drawCircle(from.x, from.y, 12f, fill)
             fill.color = 0xFFFFE8EA.toInt()
-            canvas.drawCircle(outer.x, outer.y, 5f, fill)
+            canvas.drawCircle(from.x, from.y, 5f, fill)
+            canvas.restore()
         }
     }
 
@@ -695,7 +714,26 @@ class SportClusterView @JvmOverloads constructor(
      * choice of v7 over v9).
      */
     private fun drawVehicleCard(canvas: Canvas) {
-        angledCard(canvas, GEAR_L, GEAR_T, GEAR_R, GEAR_B, 0x553B6BC4, 22f, 0xF00A0E15.toInt())
+        angledCard(canvas, GEAR_L, GEAR_T, GEAR_R, GEAR_B, 0x553B6BC4, 0xF0090D14.toInt())
+
+        // The watermark sits inside the card's own shape, over the dark fill and under the text.
+        centerStripe?.let { bitmap ->
+            val skew = (GEAR_B - GEAR_T) * SKEW_RATIO
+            val cardShape = Path().apply {
+                moveTo(GEAR_L, GEAR_B)
+                lineTo(GEAR_R, GEAR_B)
+                lineTo(GEAR_R + skew, GEAR_T)
+                lineTo(GEAR_L + skew, GEAR_T)
+                close()
+            }
+            canvas.save()
+            canvas.clipPath(cardShape)
+            rect.set(GEAR_L, GEAR_T, GEAR_R + skew, GEAR_B)
+            bitmapPaint.alpha = 210
+            canvas.drawBitmap(bitmap, null, rect, bitmapPaint)
+            bitmapPaint.alpha = 255
+            canvas.restore()
+        }
 
         val centreX = (GEAR_L + GEAR_R) / 2f
         text.typeface = orbitronBold
@@ -775,7 +813,7 @@ class SportClusterView @JvmOverloads constructor(
 
     /** One telemetry cell: label, value and an eleven-segment bar on the right. */
     private fun drawTelemetry(canvas: Canvas, l: Float, t: Float, r: Float, b: Float, cell: Cell) {
-        val skew = 12f
+        val skew = (b - t) * SKEW_RATIO
         shape.reset()
         shape.moveTo(l, b)
         shape.lineTo(r, b)
@@ -854,7 +892,7 @@ class SportClusterView @JvmOverloads constructor(
     /** The left card: the estimate, shown as TORQUE (Nm) and POWER (HP). */
     private fun drawDisplaysCard(canvas: Canvas) {
         angledCard(
-            canvas, TORQUE_L, TORQUE_T, TORQUE_R, TORQUE_B, 0x553B6BC4, 16f, 0xF00A0E15.toInt()
+            canvas, TORQUE_L, TORQUE_T, TORQUE_R, TORQUE_B, 0x553B6BC4, 0xF00A0E15.toInt()
         )
         label(canvas, "SPORT DISPLAYS (EST.)", TORQUE_L + 26f, TORQUE_T + 32f)
         label(canvas, "TORQUE", TORQUE_L + 26f, TORQUE_T + 58f)
@@ -889,7 +927,7 @@ class SportClusterView @JvmOverloads constructor(
     }
 
     private fun drawEconomyCard(canvas: Canvas) {
-        angledCard(canvas, ECON_L, ECON_T, ECON_R, ECON_B, 0x55FF2D2D, 16f, 0xF00A0E15.toInt())
+        angledCard(canvas, ECON_L, ECON_T, ECON_R, ECON_B, 0x55FF2D2D, 0xF00A0E15.toInt())
         label(canvas, "BOOST", ECON_L + 26f, ECON_T + 34f)
         label(canvas, "ECONOMY", ECON_L + 200f, ECON_T + 34f)
 
@@ -900,7 +938,7 @@ class SportClusterView @JvmOverloads constructor(
     }
 
     private fun drawMediaBar(canvas: Canvas) {
-        angledCard(canvas, MEDIA_L, MEDIA_T, MEDIA_R, MEDIA_B, 0x1FFFFFFF, 14f, 0xF00A0D13.toInt())
+        angledCard(canvas, MEDIA_L, MEDIA_T, MEDIA_R, MEDIA_B, 0x1FFFFFFF, 0xF00A0D13.toInt())
 
         val snapshot = nowPlaying
         val hasSession = snapshot?.hasSession == true
@@ -951,7 +989,7 @@ class SportClusterView @JvmOverloads constructor(
         text.textSkewX = F1.SKEW
         for (chip in shortcuts) {
             val width = text.measureText(chip) + 44f
-            angledCard(canvas, x, MEDIA_T + 8f, x + width, MEDIA_B - 8f, 0x33FFFFFF, 10f, 0x00000000)
+            angledCard(canvas, x, MEDIA_T + 8f, x + width, MEDIA_B - 8f, 0x33FFFFFF, 0x00000000)
             text.textAlign = Paint.Align.LEFT
             text.color = 0xFFD6DEE8.toInt()
             F1.centeredText(canvas, text, chip, x + width / 2f, (MEDIA_T + MEDIA_B) / 2f)
@@ -988,9 +1026,9 @@ class SportClusterView @JvmOverloads constructor(
         r: Float,
         b: Float,
         edge: Int,
-        skew: Float,
         fillColor: Int
     ) {
+        val skew = (b - t) * SKEW_RATIO
         shape.reset()
         shape.moveTo(l, b)
         shape.lineTo(r, b)
