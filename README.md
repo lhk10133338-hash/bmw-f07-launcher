@@ -1,4 +1,4 @@
-# BMW MN-Launcher 4.18
+# BMW MN-Launcher 4.19
 
 BMW F07 2016 530d xDrive 5GT + MEKEDE MN-L (Android 14, 2560×720 울트라와이드) 전용
 개인용 홈 런처입니다. Kotlin + Android SDK만 사용하며 네이티브 라이브러리(.so)가 없어
@@ -24,7 +24,93 @@ ARM64 실기기와 x86_64 에뮬레이터(LD플레이어 등) 모두에서 설�
 4.16은 그 방식에서 **독의 프리셋을 한 번 눌렀을 때 비율만 바뀌고 앱이 안 바뀌던** 문제를 고친 버전입니다(아래 4.16 절).
 4.17은 **런처가 부팅되며 세션을 열 때마다 음악 앱에 "응답 없음 · 대기"(ANR) 창이 뜨던** 문제를 고친 버전입니다(아래 4.17 절).
 4.18은 **FLO가 소리를 내며 재생 중인데도 그 위에 "응답하지 않음"이 뜨던** 문제를, 음악 자동 재생 코드와 가상화면 엔진 전체를 다시 점검해 고친 버전입니다(아래 4.18 절).
+4.19는 그 FLO ANR이 실차에서 다시 나오자 **재생 신호를 보내는 방식 자체를 바꾼** 버전입니다 — 딜레이로 때를 맞추는 대신, 앱이 스스로 재생 세션을 올릴 때까지 기다렸다가 그 세션으로 직접 재생을 요청합니다(아래 4.19 절).
 상단 바·하단 바를 없애고 **화면 전체를 두 개의 분할 창**, 왼쪽에 **56dp 슬림 독**만 남겼습니다.
+
+## 4.19 — 부팅 시간을 맞추는 대신, 앱이 준비되면 그 세션으로 재생
+
+사용자 제보(2026-12-03): v4.18을 실차에 올린 뒤에도 **"FLO이(가) 응답하지 않음"** 이 다시 떴고,
+*"딜레이를 주는 건 부팅 시간이 그때그때 달라서 의미가 없는 것 같고, 다른 방식으로 재생 방식을 바꿔봐"*.
+
+### 왜 v4.18로도 안 됐나
+
+v4.18은 "이미 재생·버퍼링 중이면 키를 보내지 않는다"까지 갔지만, **보내는 신호 자체가 여전히 미디어 키**였습니다.
+`AudioManager.dispatchMediaKeyEvent(KEYCODE_MEDIA_PLAY)`는 시스템 전역 미디어 버튼으로 취급되어
+미디어 세션 서비스를 거쳐 **플레이어의 메인 스레드에서 키 이벤트로 처리**됩니다. 부팅 직후의 플레이어는 바로 그
+메인 스레드에서 스플래시·DB·스트림을 준비하고 있고, 거기에 키 이벤트가 들어가는 것이 ANR입니다.
+키를 몇 초 뒤에 보낼지로는 해결되지 않습니다 — 이 차의 부팅 시간은 주행마다 다릅니다(사용자 지적).
+
+### 새 방식
+
+이제 **때를 짐작하지 않고 앱을 지켜봅니다.**
+
+1. 음악 앱을 창에 올린 뒤 **1초 간격으로 최대 35초** 동안 `MediaSessionManager.getActiveSessions` 로
+   그 앱이 자기 `MediaSession`을 올렸는지 확인합니다. 세션이 없으면 **아무것도 보내지 않습니다** —
+   앱이 아직 준비 중이라는 뜻이고, 보낼 곳도 없다는 뜻입니다.
+2. 이미 **재생·버퍼링·접속·빨리감기·되감기** 중이거나, 오디오 믹서에 이미 시작된 플레이어가 있으면
+   **아무 신호도 보내지 않고 끝냅니다**.
+3. 세션이 있고 **PAUSED·STOPPED·NONE** 일 때만 `MediaController.transportControls.play()` 를 **1회** 호출합니다.
+   미디어 키가 아니라 앱 자기 세션으로 가는 바인더 요청 한 번입니다.
+4. 그 요청 뒤 **4초** 뒤에 한 번 더 확인해서, 그래도 멈춰 있으면 **1회만 더** 요청합니다(요청당 최대 2회).
+5. `getActiveSessions` 가 권한·리스너 제한으로 답하지 못하거나, 6초가 지나도 세션이 없으면
+   앱의 **`MediaBrowserService`** 에 붙어 세션 토큰을 받아 같은 방식으로 요청합니다(요청당 최대 2회 연결).
+6. **비율 변경·프리셋 재적용(리사이즈)은 신호를 전혀 보내지 않습니다.** v4.14부터 그때 앱은 꺼지지 않으므로,
+   재생 중이던 곡은 그대로이고 멈춰 있던 곡은 사용자가 멈춘 것입니다.
+
+| | v4.18 | v4.19 |
+|---|---|---|
+| 보내는 신호 | `dispatchMediaKeyEvent(KEYCODE_MEDIA_PLAY)` (미디어 키) | `MediaController.transportControls.play()` (앱 세션 직접) |
+| 보내는 때 | 설정한 딜레이 + 상태 확인 | **앱이 자기 세션을 올린 뒤** (1초 폴링, 최대 35초) |
+| 재생·버퍼링 중이면 | 키를 보내지 않음 | 그대로 (동일) |
+| 최대 횟수 | 2회 (5초 간격) | **2회 (4초 간격)** |
+| 리사이즈 시 | 7초 뒤 1회 (무음일 때) | **없음** |
+| 세션이 안 보이면 | — | `MediaBrowserService` 로 토큰 획득 시도 |
+| 실행 스레드 | `MN-MediaKey` | `MN-MediaCtl` (조회 포함 전부) |
+| 설정의 딜레이 | 0~15초 슬라이더 | **없음** (슬라이더 제거) |
+
+### 바뀐 파일
+
+- `LauncherActivity.kt` — 자동 재생 체인 전면 교체(`scheduleAutoPlay` → `pollAutoPlay` → `probePlayer` →
+  `sendTransportPlay` → `dispatchPlay` → `verifyAutoPlay`), `browseForPlayer`(MediaBrowser 경로),
+  `readPlayer`/`sessionsOf`/`mixerHasStartedPlayer`, 전용 스레드 `MN-MediaCtl`(`postToMediaThread`).
+  `onPaneRelayout` 은 로그만 남기고 아무 신호도 보내지 않습니다.
+- `AndroidManifest.xml` — `MediaBrowserService` 서비스 조회용 `<queries>` 추가.
+- `data/Settings.kt`, `res/layout/activity_settings.xml`, `res/values/strings.xml` — 자동 재생 딜레이 설정 제거
+  (남아 있는 저장값은 읽지 않습니다).
+
+### 함께 점검한 것 (전수)
+
+- `dispatchMediaKeyEvent`·`KEYCODE_MEDIA_*` 를 보내는 코드는 저장소에 **0건**입니다(주석 제외).
+- 메인 스레드에서 미디어 세션·플레이어 상태를 조회하던 코드도 0건 — 조회·요청은 모두 `MN-MediaCtl` 스레드입니다.
+- 가상화면(`VirtualDisplayEngine`), 터치(`SystemTouchInjector`·`VirtualTouchRouter`), `TaskMover`,
+  `WindowService` 는 v4.17·v4.18에서 손본 상태 그대로이며, 새로 앱의 메인 스레드를 건드리는 경로는
+  `MediaBrowserService` 연결(요청당 최대 2회, 6초 간격) 하나뿐입니다.
+- SplitEngine/가상화면·터치 라우팅·상단 HUD·프리셋·후진 복귀 코드는 건드리지 않았습니다.
+
+### 확인용 로그(`adb logcat -s MNLauncher | grep "auto play"`)
+
+```
+auto play: watching com.flo (reason=OPEN, waitNetwork=true)
+auto play: com.flo is already playing or preparing (session=true); not sending anything   ← 이미 재생 중
+# 또는
+auto play: asking com.flo to play (1/2, reason=OPEN)
+auto play: play via session for com.flo (state=2, sent=true)
+auto play: com.flo took the request and is playing or preparing
+# 세션이 끝까지 안 올라오면
+auto play: com.flo raised no MediaSession in 35012ms; leaving it alone
+```
+
+### 실차에서 확인할 것
+
+1. 부팅 후 FLO 창 위에 **"응답하지 않음"이 뜨지 않는지** (가장 중요).
+2. FLO가 예전처럼 **자동으로 재생되는지** — 세션이 늦게 올라오면 최대 35초까지 기다립니다.
+3. 이미 재생 중이던 곡을 **멈추거나 처음으로 되돌리지 않는지**.
+4. 비율 변경·프리셋 재적용 후 **재생이 그대로인지** (이제 신호를 보내지 않습니다).
+5. 설정의 **"데이터 연결된 뒤에 재생"** 스위치 동작 (딜레이 슬라이더는 없어졌습니다).
+
+### APK 파일명
+
+- `BMW-MN-Launcher-SystemUID_v4.19.apk` / `BMW-MN-Launcher-SystemUID.apk` — 실차용, AOSP `platform` 키 서명
 
 ## 4.18 — 재생 중인 FLO에 "응답하지 않음"이 뜨던 문제 (가상화면·자동재생 전수 점검)
 

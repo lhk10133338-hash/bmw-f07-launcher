@@ -8,8 +8,12 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
 import android.media.AudioManager
+import android.media.browse.MediaBrowser
+import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.service.media.MediaBrowserService
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -19,7 +23,6 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
@@ -121,95 +124,86 @@ class LauncherActivity : ScaledActivity() {
      */
     private var suppressAutoRestore = false
 
-    // ------------------------------------------------------- music auto play (v4.9)
+    // ------------------------------------------------------- music auto play (v4.19)
 
     /**
-     * v4.9: the PLAY key is no longer sent once, 1.5 s after the tap.
+     * v4.19: the request the auto-play chain is working on — see [scheduleAutoPlay].
      *
-     * On the car unit a music app is still starting at 1.5 s and its LTE link is often still
-     * negotiating, so the key was dropped and nothing played (user report of 2026-11-27). The
-     * chain below waits the delay chosen in the settings, optionally waits for a data connection,
-     * then keeps nudging the player until it reports itself playing.
+     * No media key is sent any more, and nothing waits for a fixed delay: the chain watches the
+     * music app until the app itself raises a `MediaSession`, then drives that session with
+     * `MediaController.transportControls.play()` — once, twice at most, and never into a player
+     * that is already playing or preparing.
      *
      * Every step carries the token of the request it belongs to: a newer request, a settings
-     * change or a pane that no longer holds the music app makes the remaining steps drop out, so
-     * a late step can never play something the user did not ask for.
+     * change or a pane that no longer holds the music app makes the remaining steps drop out, so a
+     * late step can never start something the user did not ask for. The media thread reads the
+     * token too ([dispatchPlay]), hence `@Volatile`.
      */
+    @Volatile
     private var autoPlayToken = 0
-    private var autoPlayNetworkWaitStart = 0L
-    private var autoPlaySendCount = 0
     private val autoPlaySteps = ArrayList<Runnable>()
 
-    /**
-     * v4.17: how long after the session starts the music app is still being cold-started.
-     *
-     * See [markColdStart]. While this is in the future, [scheduleAutoPlay] gives the player a
-     * longer first wait and only a few, widely spaced retries, because a key that arrives while
-     * the player is still loading its splash, its database and its media session is what the car
-     * unit answered with the system's ANR dialog ("음악앱이 자꾸 응답 없음 · 대기", 2026-12-01).
-     */
-    private var coldStartUntil = 0L
-
-    /** Per-request retry spacing and attempt limit, set by [scheduleAutoPlay] (v4.18). */
-    private var autoPlayRetryMs = AUTO_PLAY_RETRY_MS
-    private var autoPlayMaxAttempts = MAX_AUTO_PLAY_ATTEMPTS
-
-    /** Why the current auto-play request was made (v4.18) — see [AutoPlayReason]. */
+    /** Why the current request was made (v4.19) — see [AutoPlayReason]. */
     private var autoPlayReason = AutoPlayReason.OPEN
 
-    /** When the last PLAY key went out and to which app, so two requests cannot pile up (v4.18). */
-    private var lastKeyAt = 0L
-    private var lastKeyPkg: String? = null
+    /** When the current request started; the poll gives up [AUTO_PLAY_READY_TIMEOUT_MS] after it. */
+    private var autoPlayStartedAt = 0L
+
+    /** Play requests sent for the current request — [MAX_AUTO_PLAY_PLAYS] at most (v4.19). */
+    private var autoPlayPlayCount = 0
+
+    /** When a `MediaBrowser` connection was last tried, so a slow player is not bound again (v4.19). */
+    private var autoPlayBrowseAt = 0L
+
+    /** How many `MediaBrowser` connections this request may make — [MAX_AUTO_PLAY_BROWSES] (v4.19). */
+    private var autoPlayBrowseCount = 0
+
+    /** The `MediaBrowser` connection in flight, if any (v4.19 — see [browseForPlayer]). */
+    private var autoPlayBrowser: MediaBrowser? = null
 
     /**
-     * v4.18: the media key is dispatched from a thread of this launcher's own.
+     * v4.19: every query and every request of the auto-play chain runs on this thread of the
+     * launcher's own, never on the thread the screen is drawn and touched on.
      *
-     * `AudioManager.dispatchMediaKeyEvent` is a binder call into the media session service, which
-     * then hands the key to the player's session — and a player answers it on its **own** main
-     * thread. Sending it from the launcher's main thread put that call in the middle of the layout
-     * and display work this screen is doing (and, on a unit whose media service is slow to answer,
-     * in the middle of its input). A thread of its own keeps the launcher's main thread out of it
-     * entirely, and lets the key-up follow its 60 ms later without a posted step on the UI thread.
+     * `MediaSessionManager.getActiveSessions`, a controller's `playbackState` and
+     * `transportControls.play()` are binder calls into the media service and into the player's own
+     * process — and the player answers when its main thread gets to it, which is exactly the
+     * thread that is busy while it starts. The launcher's UI thread must not be the one waiting for
+     * that answer, and the launcher's layout work must not sit in front of the player's.
      */
-    private var keyThread: HandlerThread? = null
-    private var keyHandler: Handler? = null
-
-    /** The handler the media key is dispatched on, created on first use (v4.18). */
-    private fun mediaKeyHandler(): Handler? {
-        keyHandler?.let { return it }
-        return try {
-            val thread = HandlerThread("MN-MediaKey").apply { start() }
-            keyThread = thread
-            Handler(thread.looper).also { keyHandler = it }
-        } catch (t: Throwable) {
-            null
-        }
-    }
+    private var controlThread: HandlerThread? = null
+    private var controlHandler: Handler? = null
 
     /**
-     * What kind of moment started an auto-play request (v4.18).
+     * What kind of moment started an auto-play request (v4.19).
      *
      * - [OPEN] — the user picked the music app, or the session started with it: the app is being
-     *   brought up, so it may legitimately need one gentle nudge.
+     *   brought up, so it is watched until it is ready.
      * - [PRESET] — a dock preset put the app in its pane, the same thing as [OPEN].
      * - [RESIZE] — a pane's display was resized or replaced (a ratio change, a preset of the same
      *   apps). Since v4.14 the app is **not** restarted for this, so a player that was playing is
-     *   still playing; a key here is only for a player that the re-layout really left silent.
+     *   still playing and one that is paused was paused by the user: no signal is sent at all
+     *   (v4.19).
      */
     private enum class AutoPlayReason { OPEN, PRESET, RESIZE }
 
-    /** What the music app's own player says, when the platform is willing to tell (v4.18). */
-    private enum class PlayerPhase {
-        /** The app is playing, buffering or connecting: it has the key already. */
-        PLAYING,
-
-        /** The app has a session that is paused or stopped: it is alive and answering. */
-        PAUSED,
-
-        /** No session, nothing playing, or the platform will not say. */
-        SILENT
-    }
-
+    /**
+     * What the music app says about itself at one moment (v4.19) — see [readPlayer].
+     *
+     * @property session the app has raised a `MediaSession` the launcher may drive: it is up, and
+     *   a play request may be addressed to it.
+     * @property appPlaying that session is playing, buffering, connecting, fast-forwarding or
+     *   rewinding: it already took a signal, and gets none from here.
+     * @property mixerLive something in the audio mixer is started — not necessarily this app (a
+     *   navigation prompt, another player). No request is sent while that is so: a player that is
+     *   already making sound must never be toggled, and one that is silent while someone else
+     *   talks can be asked a moment later.
+     */
+    private data class PlayerProbe(
+        val session: Boolean,
+        val appPlaying: Boolean,
+        val mixerLive: Boolean
+    )
     private val restoreRunnable = Runnable {
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@Runnable
         if (suppressAutoRestore) return@Runnable
@@ -990,360 +984,554 @@ class LauncherActivity : ScaledActivity() {
     }
 
     /**
-     * Music players opened from a launcher often come up paused, so a media PLAY key is sent once
-     * the app has had time to show its player (see the user request of 2026-11-24).
+     * Starts the music app the user designated, without ever sending a media key (v4.19).
      *
-     * v4.9: how long that is, and whether to wait for data first, comes from the settings; the
-     * key is repeated while the player stays silent (see the user report of 2026-11-27).
+     * ## Why the key is gone
      *
-     * v4.17: the boot itself is not that moment. A player cold-started beside a navigation app is
-     * still loading when the user's delay (3 s by default) is up, and the four keys v4.9 sent 2 s
-     * apart went into a main thread that had not finished starting: the car unit answered with the
-     * system's ANR dialog ("음악앱이 자꾸 응답 없음 · 대기", 2026-12-01). A cold start now waits at
-     * least [Settings.COLD_START_MIN_AUTO_PLAY_DELAY_SEC] seconds (the user's own delay wins when
-     * it is longer), retries every [AUTO_PLAY_COLD_RETRY_MS] instead of every
-     * [AUTO_PLAY_RETRY_MS], and gives up after [AUTO_PLAY_COLD_MAX_ATTEMPTS] keys.
+     * Until v4.18 the player was started with
+     * `AudioManager.dispatchMediaKeyEvent(KEYCODE_MEDIA_PLAY)`. That call travels through the
+     * media session service as a system-wide media button (`ACTION_MEDIA_BUTTON`) and is delivered
+     * inside the player's **own main thread**, in the middle of whatever it is already doing. At
+     * the boot the player is loading its splash, its database and its stream at exactly that
+     * moment, and the unit answered with the system's ANR dialog over FLO (2026-12-01, 2026-12-02
+     * — the last time with FLO playing behind the dialog). No delay fixes that: the boot takes a
+     * different time every drive (2026-12-03, the user's own words: "딜레이를 주는 건 부팅 시간이
+     * 그때그때 달라서 의미가 없는 것 같고, 다른 방식으로 재생 방식을 바꿔봐"), so the moment the
+     * player is ready cannot be guessed at all.
      *
-     * v4.18: fewer, later, and only when the player is really silent.
+     * ## What replaces it
      *
-     * The car unit still got the ANR dialog on v4.17, with FLO's own screen fully drawn and its
-     * progress bar showing `||` — the player **was** playing — so the keys were not being dropped
-     * by a player that had not started: they were arriving at a player that was already busy. The
-     * whole check was `audio.isMusicActive`, and a streaming player has no audio in the mixer while
-     * it buffers or negotiates, so "silent" was read as "needs a key" and the key was sent again,
-     * into the same main thread that was preparing the stream:
+     * The launcher watches the player instead of guessing at it:
      *
-     *  - the request now asks [playerPhase] first — the app's MediaSession state, and the audio
-     *    mixer's player list — and **stops** when the app is playing, buffering or connecting;
-     *  - at most [MAX_AUTO_PLAY_ATTEMPTS] keys are sent (two), [AUTO_PLAY_RETRY_MS] apart, and no
-     *    key ever follows another to the same app within [AUTO_PLAY_KEY_GAP_MS], whatever started
-     *    it (a preset re-tap, a ratio change, the return path);
-     *  - a pane that was only **resized** ([AutoPlayReason.RESIZE], [onPaneRelayout]) is a special
-     *    case: since v4.14 the app is not restarted for a ratio change, so a player that was playing
-     *    is still playing and gets no key at all; only a pane that is completely silent gets one,
-     *    [AUTO_PLAY_RESIZE_DELAY_MS] later and once;
-     *  - the key itself leaves on [keyThread], not on this activity's main thread.
+     *  1. it **polls once a second, up to [AUTO_PLAY_READY_TIMEOUT_MS]**, asking
+     *     `MediaSessionManager.getActiveSessions` whether the app has raised a `MediaSession` of
+     *     its own ([probePlayer]). A player that has not come up yet is never touched — and that is
+     *     the whole point: the signal goes out only after the app itself says it is there;
+     *  2. the session is then driven **directly**, with `MediaController.transportControls.play()`
+     *     — one binder request to the app's own session, no key event, no broadcast, nothing the
+     *     system has to route ([sendTransportPlay]);
+     *  3. nothing is sent when the player is already playing, buffering or connecting, or when the
+     *     unit's audio mixer already has a player started ([PlayerProbe]): that player took the
+     *     signal already, and a second one would only toggle it;
+     *  4. after a request the app is looked at once more, [AUTO_PLAY_VERIFY_MS] later, and asked a
+     *     second time only when its session is still paused or stopped —
+     *     [MAX_AUTO_PLAY_PLAYS] requests per request, never more ([verifyAutoPlay]);
+     *  5. a pane that was only **resized** ([AutoPlayReason.RESIZE]) gets no signal at all
+     *     ([onPaneRelayout]).
+     *
+     * If `getActiveSessions` cannot be answered at all (no `MEDIA_CONTENT_CONTROL`, no
+     * notification listener), or a startable app has raised no session after
+     * [AUTO_PLAY_BROWSE_AFTER_MS], the app's `MediaBrowserService` is asked for its session token
+     * instead ([browseForPlayer]) — the other way a player publishes a `MediaSession`.
+     *
+     * The launcher's UI thread only schedules the next look; every query and every request runs on
+     * the media thread ([postToMediaThread]), so nothing here can hold up the launcher's own
+     * screen while a player is busy. Each step carries the token of the request it belongs to, so
+     * a request that was cancelled (another app, another preset, auto play turned off) is never
+     * carried out by a step that was already in flight.
      */
     private fun scheduleAutoPlay(pkg: String, reason: AutoPlayReason = AutoPlayReason.OPEN) {
         if (!settings.autoPlayMusic) {
             cancelAutoPlay()
             return
         }
-        val music = settings.musicPackage ?: return
-        if (music != pkg) return
+        if (settings.musicPackage != pkg) return
         cancelAutoPlay()
-        val token = autoPlayToken
-        autoPlaySendCount = 0
-        autoPlayNetworkWaitStart = 0L
         autoPlayReason = reason
-        val cold = isColdStart()
-        var delayMs = (if (cold) settings.autoPlayColdStartDelaySec else settings.autoPlayDelaySec)
-            .toLong() * 1_000L
-        when {
-            reason == AutoPlayReason.RESIZE -> {
-                delayMs = maxOf(delayMs, AUTO_PLAY_RESIZE_DELAY_MS)
-                autoPlayRetryMs = AUTO_PLAY_KEY_GAP_MS
-                autoPlayMaxAttempts = 1
-            }
-
-            cold -> {
-                autoPlayRetryMs = AUTO_PLAY_COLD_RETRY_MS
-                autoPlayMaxAttempts = AUTO_PLAY_COLD_MAX_ATTEMPTS
-            }
-
-            else -> {
-                delayMs = maxOf(delayMs, AUTO_PLAY_OPEN_MIN_DELAY_MS)
-                autoPlayRetryMs = AUTO_PLAY_RETRY_MS
-                autoPlayMaxAttempts = MAX_AUTO_PLAY_ATTEMPTS
-            }
+        if (reason == AutoPlayReason.RESIZE) {
+            // v4.19: since v4.14 a ratio change keeps the app running, so a player that was
+            // playing is still playing and one that is paused was paused by the user. A key used
+            // to be sent here "in case the re-layout left it paused"; that is exactly the kind of
+            // guess this version removed.
+            Log.i(TAG, "auto play: $pkg was only relaid out; no play signal is sent")
+            return
         }
+        autoPlayPlayCount = 0
+        autoPlayBrowseAt = 0L
+        autoPlayBrowseCount = 0
+        closeBrowser()
+        autoPlayStartedAt = SystemClock.elapsedRealtime()
+        val token = autoPlayToken
         Log.i(
             TAG,
-            "auto play: $pkg in ${delayMs}ms (reason=$reason, cold=$cold, " +
-                "retry=${autoPlayRetryMs}ms, max=$autoPlayMaxAttempts), " +
-                "waitNetwork=${settings.autoPlayWaitNetwork}"
+            "auto play: watching $pkg for its MediaSession (reason=$reason, " +
+                "waitNetwork=${settings.autoPlayWaitNetwork})"
         )
-        postAutoPlayStep(delayMs) { awaitNetworkOrPlay(token, pkg) }
+        postAutoPlayStep(AUTO_PLAY_POLL_MS) { pollAutoPlay(token, pkg) }
     }
 
     /**
-     * v4.18: a pane's display was resized or replaced, and its app may have been laid out again.
+     * v4.19: a pane's display was resized or replaced and its app may have been laid out again.
      *
-     * This replaces the v4.12 behaviour of "send a key, a player that the re-layout left paused
-     * picks up where it was". That reasoning belonged to v4.12, which ended and restarted the app
-     * for a ratio change; since v4.14 the app is moved and resized in place, so a player that was
-     * playing is still playing, and one that is paused is paused because the user paused it.
-     *
-     * So the check is made **now**, while the pane's app is being relaid out: if music is audible
-     * anywhere in the mixer, the player survived the relayout and is left completely alone. Only a
-     * silent unit gets a single, late nudge (and [sendAutoPlayKey] checks the app's own session
-     * once more before it sends).
+     * Nothing is sent, by design. A player whose activity was re-created by the configuration
+     * change keeps its `MediaSession` and its playback; one that was paused is paused because the
+     * user paused it. A signal here would be the launcher starting a song nobody asked for.
      */
     private fun onPaneRelayout(side: Side, pkg: String) {
         if (!settings.autoPlayMusic || settings.musicPackage != pkg) return
-        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        if (audio != null && audio.isMusicActive) {
-            Log.i(TAG, "auto play: $pkg still has sound after the relayout; not sending a key")
-            return
-        }
-        Log.i(TAG, "auto play: $pkg is silent after the relayout of $side; checking it once, late")
-        scheduleAutoPlay(pkg, AutoPlayReason.RESIZE)
+        Log.i(TAG, "auto play: $pkg was relaid out in $side; leaving playback alone (v4.19)")
     }
 
     /**
-     * v4.17: marks the moment the boot session started, so [scheduleAutoPlay] can tell a player
-     * that is being cold-started from one the user just picked on a running system.
+     * Drops every waiting auto-play step and the browser connection, if any (v4.19).
+     *
+     * The token moves on, so a step that is already running on the media thread — a probe on its
+     * way back to this thread, a play request — sees that it is no longer wanted and stops
+     * ([autoPlayWanted], [dispatchPlay]).
      */
-    private fun markColdStart() {
-        coldStartUntil = SystemClock.elapsedRealtime() + COLD_START_WINDOW_MS
-    }
-
-    /** True while this boot's cold start is still settling — see [coldStartUntil]. */
-    private fun isColdStart(): Boolean = SystemClock.elapsedRealtime() < coldStartUntil
-
-    /** Drops every waiting auto-play step; a step already running stops on its token. */
     private fun cancelAutoPlay() {
         autoPlayToken++
         for (step in autoPlaySteps) handler.removeCallbacks(step)
         autoPlaySteps.clear()
+        closeBrowser()
     }
 
+    /**
+     * Posts one step of the auto-play chain, remembered so [cancelAutoPlay] can drop it, and
+     * forgotten as soon as it runs.
+     */
     private fun postAutoPlayStep(delayMs: Long, step: () -> Unit) {
-        val runnable = Runnable(step)
+        val runnable = object : Runnable {
+            override fun run() {
+                autoPlaySteps.remove(this)
+                step()
+            }
+        }
         autoPlaySteps.add(runnable)
         handler.postDelayed(runnable, delayMs)
     }
 
     /**
-     * Waits for a working data connection when the user asked for it: polled once a second, at
-     * most 25 s, then the player is tried anyway (a local file plays without a network and a
-     * streaming player says so itself).
+     * v4.19: one look at the player, then either a request or the next look a second later.
      *
-     * v4.18: the app's own player is asked before the wait starts, so a player that is already
-     * buffering thanks to a key from an earlier request is not nudged again after the poll ends.
+     * The order of the questions is the whole mechanism:
+     *
+     *  1. is the app's own session playing or preparing? → done, nothing is sent;
+     *  2. has it raised a session? → the app is up, so one [sendTransportPlay] — unless something
+     *     else in the mixer is playing, in which case it is asked a second later instead. The
+     *     network wait only delays that request, it never replaces it;
+     *  3. not yet → look again in [AUTO_PLAY_POLL_MS], for at most
+     *     [AUTO_PLAY_READY_TIMEOUT_MS] from the request. Nothing is sent into an app that has not
+     *     said it is there.
      */
-    private fun awaitNetworkOrPlay(token: Int, pkg: String) {
+    private fun pollAutoPlay(token: Int, pkg: String) {
         if (!autoPlayWanted(token, pkg)) return
-        if (playerPhase(pkg) == PlayerPhase.PLAYING) {
-            Log.i(TAG, "auto play: $pkg is already playing or preparing; nothing to do")
-            return
-        }
-        if (!settings.autoPlayWaitNetwork || hasDataConnection()) {
-            sendAutoPlayKey(token, pkg)
-            return
-        }
-        val now = SystemClock.elapsedRealtime()
-        if (autoPlayNetworkWaitStart == 0L) autoPlayNetworkWaitStart = now
-        val waited = now - autoPlayNetworkWaitStart
-        if (waited >= AUTO_PLAY_NETWORK_TIMEOUT_MS) {
-            Log.w(TAG, "auto play: still offline after ${waited}ms, trying $pkg anyway")
-            sendAutoPlayKey(token, pkg)
-            return
-        }
-        postAutoPlayStep(AUTO_PLAY_NETWORK_POLL_MS) { awaitNetworkOrPlay(token, pkg) }
-    }
-
-    /**
-     * Sends one PLAY key, then checks 1.5 s later whether the player really started.
-     *
-     * v4.18: "silent in the mixer" is no longer taken for "needs a key". The app's own session is
-     * asked first ([playerPhase]); a player that is playing, buffering or connecting is left
-     * completely alone, and a player that has a paused session gets exactly one key, because it is
-     * alive and answering and a second one would only toggle it back.
-     */
-    private fun sendAutoPlayKey(token: Int, pkg: String) {
-        if (!autoPlayWanted(token, pkg)) return
-        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        if (audio.isMusicActive) {
-            // A second key would toggle the song the player is already playing.
-            Log.i(TAG, "auto play: music is already playing, leaving it alone")
-            return
-        }
-        val phase = playerPhase(pkg)
-        if (phase == PlayerPhase.PLAYING) {
-            Log.i(
-                TAG,
-                "auto play: $pkg is playing, buffering or connecting already; not sending a key"
-            )
-            return
-        }
-        if (autoPlayReason == AutoPlayReason.RESIZE && phase != PlayerPhase.SILENT) {
-            // v4.18: the pane was only resized and the app still has a session of its own — it is
-            // alive, answering, and paused because someone paused it. A ratio change must not
-            // start a song nobody asked to start.
-            Log.i(
-                TAG,
-                "auto play: $pkg kept its session (phase=$phase) across the relayout; " +
-                    "not sending a key"
-            )
-            return
-        }
-        val limit = if (phase == PlayerPhase.PAUSED) 1 else autoPlayMaxAttempts
-        if (autoPlaySendCount >= limit) {
-            Log.w(TAG, "auto play: no sound after $autoPlaySendCount keys, giving up")
-            return
-        }
-        // v4.18: two requests (a preset re-tap, a relayout, the return path) can fall on the same
-        // app in the same moment. The second key waits for the gap instead of following the first.
-        val now = SystemClock.elapsedRealtime()
-        val since = now - lastKeyAt
-        if (lastKeyPkg == pkg && lastKeyAt != 0L && since < AUTO_PLAY_KEY_GAP_MS) {
-            Log.i(TAG, "auto play: a key went to $pkg ${since}ms ago; waiting for the gap")
-            postAutoPlayStep(AUTO_PLAY_KEY_GAP_MS - since) { sendAutoPlayKey(token, pkg) }
-            return
-        }
-        autoPlaySendCount++
-        lastKeyAt = now
-        lastKeyPkg = pkg
-        Log.i(
-            TAG,
-            "auto play: sending PLAY ($autoPlaySendCount/$limit) for $pkg " +
-                "(reason=$autoPlayReason, phase=$phase)"
-        )
-        if (!dispatchPlayKey()) return
-        postAutoPlayStep(AUTO_PLAY_VERIFY_MS) { verifyAutoPlay(token, pkg) }
-    }
-
-    /**
-     * v4.18: puts the PLAY key on [keyThread] and its key-up there 60 ms later.
-     *
-     * Nothing of the launcher's own screen is touched: the launcher's main thread only gets the
-     * result flag. A platform that refuses the key (no audio service, the player gone between down
-     * and up) is swallowed here, as before.
-     */
-    private fun dispatchPlayKey(): Boolean {
-        val now = SystemClock.uptimeMillis()
-        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0)
-        val up = KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY, 0)
-        val posted = try {
-            val handler = mediaKeyHandler() ?: return false
-            handler.post {
-                val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                if (audio == null) return@post
-                try {
-                    audio.dispatchMediaKeyEvent(down)
-                } catch (ignored: Exception) {
-                    // No audio service, or the platform refuses the key: never crash the launcher.
-                    return@post
-                }
-                handler.postDelayed({
-                    try {
-                        audio.dispatchMediaKeyEvent(up)
-                    } catch (ignored: Exception) {
-                        // The player went away between the two events; nothing to do.
-                    }
-                }, AUTO_PLAY_KEY_UP_MS)
+        val waited = SystemClock.elapsedRealtime() - autoPlayStartedAt
+        probePlayer(pkg) { probe ->
+            if (!autoPlayWanted(token, pkg)) return@probePlayer
+            if (probe.appPlaying) {
+                Log.i(
+                    TAG,
+                    "auto play: $pkg is already playing or preparing; not sending anything"
+                )
+                return@probePlayer
             }
-        } catch (t: Throwable) {
-            false
+            val online = !settings.autoPlayWaitNetwork || hasDataConnection()
+            if (probe.session) {
+                if (!online && waited < AUTO_PLAY_READY_TIMEOUT_MS) {
+                    // The player is up but its stream has no link yet: the request would only be
+                    // answered with an error. Wait for the LTE link inside the same window.
+                    Log.i(TAG, "auto play: $pkg is ready but the unit is offline; waiting")
+                    postAutoPlayStep(AUTO_PLAY_POLL_MS) { pollAutoPlay(token, pkg) }
+                    return@probePlayer
+                }
+                if (probe.mixerLive) {
+                    // Something else on the unit has the audio right now (a navigation prompt,
+                    // another player). A request would be made while that is audible, so the
+                    // player is asked a moment later instead — and never at the deadline.
+                    if (waited < AUTO_PLAY_READY_TIMEOUT_MS) {
+                        Log.i(TAG, "auto play: $pkg is paused but the unit is playing something; waiting")
+                        postAutoPlayStep(AUTO_PLAY_POLL_MS) { pollAutoPlay(token, pkg) }
+                    } else {
+                        Log.i(
+                            TAG,
+                            "auto play: the unit is still playing something after ${waited}ms; " +
+                                "leaving $pkg alone"
+                        )
+                    }
+                    return@probePlayer
+                }
+                sendTransportPlay(token, pkg)
+                return@probePlayer
+            }
+            if (waited >= AUTO_PLAY_READY_TIMEOUT_MS) {
+                Log.w(
+                    TAG,
+                    "auto play: $pkg raised no MediaSession in ${waited}ms; leaving it alone"
+                )
+                return@probePlayer
+            }
+            // No session yet. A player that only ever publishes a browsable service (or a build
+            // that may not list sessions) is reached through its MediaBrowserService; that is
+            // tried once the session has had a fair chance to appear.
+            if (online && waited >= AUTO_PLAY_BROWSE_AFTER_MS) browseForPlayer(token, pkg)
+            postAutoPlayStep(AUTO_PLAY_POLL_MS) { pollAutoPlay(token, pkg) }
         }
-        return posted
-    }
-
-    private fun verifyAutoPlay(token: Int, pkg: String) {
-        if (!autoPlayWanted(token, pkg)) return
-        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        if (audio.isMusicActive) {
-            Log.i(TAG, "auto play: $pkg is playing")
-            return
-        }
-        val phase = playerPhase(pkg)
-        if (phase == PlayerPhase.PLAYING) {
-            // v4.18: the key was taken — the player is buffering, connecting or already playing
-            // without sound in the mixer yet. Sending another would land on a busy main thread.
-            Log.i(TAG, "auto play: $pkg took the key and is preparing; leaving it alone")
-            return
-        }
-        if (autoPlaySendCount >= autoPlayMaxAttempts) {
-            Log.w(TAG, "auto play: no sound after $autoPlaySendCount keys, giving up")
-            return
-        }
-        Log.i(TAG, "auto play: no sound yet, retrying in ${autoPlayRetryMs}ms")
-        postAutoPlayStep(autoPlayRetryMs) { sendAutoPlayKey(token, pkg) }
     }
 
     /**
-     * v4.18: what the music app itself reports about its player.
+     * v4.19: asks the app's own player what it is doing, on the media thread.
      *
-     * Two sources, best first:
-     *
-     *  1. **The app's `MediaSession` playback state** (`MediaSessionManager.getActiveSessions`).
-     *     That is the only way to see "the player took the key and is buffering": a streaming
-     *     player has no audio in the mixer until it has something to play, and its main thread is
-     *     exactly where the buffer preparations are running. The query needs MEDIA_CONTENT_CONTROL,
-     *     which the platform-signed SystemUID build holds (see the manifest); a build that may not
-     *     ask gets an exception and falls through.
-     *  2. **The audio mixer's own list** (`getActivePlaybackConfigurations`): a player that is
-     *     started for another app still means the unit is playing something, and a key sent into
-     *     that moment competes with it.
-     *
-     * Anything that cannot be read is [PlayerPhase.SILENT] with respect to sending: the auto-play
-     * request still works on a firmware that answers neither query, exactly as it did before.
+     * [readPlayer] is a few binder calls (`getActiveSessions`, each controller's `playbackState`,
+     * the mixer's player list); they run away from the launcher's UI thread and the answer comes
+     * back to it.
      */
-    private fun playerPhase(pkg: String): PlayerPhase {
-        val sessions = activeSessions()
-        if (sessions != null) {
-            val mine = sessions.filter { it.packageName == pkg }
-            if (mine.isNotEmpty()) {
-                var busy = false
-                var paused = false
-                for (controller in mine) {
-                    when (controller.playbackState?.state) {
-                        PlaybackState.STATE_PLAYING,
-                        PlaybackState.STATE_BUFFERING,
-                        PlaybackState.STATE_CONNECTING,
-                        PlaybackState.STATE_FAST_FORWARDING,
-                        PlaybackState.STATE_REWINDING -> busy = true
+    private fun probePlayer(pkg: String, onResult: (PlayerProbe) -> Unit) {
+        postToMediaThread {
+            val probe = readPlayer(pkg)
+            handler.post { onResult(probe) }
+        }
+    }
 
-                        PlaybackState.STATE_PAUSED,
-                        PlaybackState.STATE_STOPPED,
-                        PlaybackState.STATE_NONE -> paused = true
-                    }
-                }
-                if (busy) return PlayerPhase.PLAYING
-                if (paused) return PlayerPhase.PAUSED
+    /**
+     * v4.19: what the player says about itself right now — on the media thread.
+     *
+     * `session` is true when the app has a `MediaSession` the launcher may drive (playing,
+     * buffering, connecting, paused, stopped, or one that has not reported a state yet); `playing`
+     * is true when that session — or anything in the audio mixer — is really playing or preparing.
+     * A player that is playing is never sent anything, whatever its session says.
+     */
+    private fun readPlayer(pkg: String): PlayerProbe {
+        var session = false
+        var playing = false
+        for (controller in sessionsOf(pkg)) {
+            val state = try {
+                controller.playbackState?.state
+            } catch (t: Throwable) {
+                null
+            }
+            when {
+                state != null && state in PLAYING_STATES -> playing = true
+                // A live session is a player the launcher may ask to play: paused, stopped,
+                // "none", an error, or one that has not reported a state yet.
+                else -> session = true
             }
         }
-        return try {
-            val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            val list = audio?.javaClass
-                ?.getMethod("getActivePlaybackConfigurations")
-                ?.invoke(audio) as? List<*>
-            // AudioPlaybackConfiguration is not in the public SDK of this compile target, so its
-            // PLAYER_STATE_STARTED (2) is read through the class itself.
-            val live = list?.any { configuration ->
-                if (configuration == null) return@any false
-                (configuration.javaClass.getMethod("getPlayerState").invoke(configuration) as? Int) ==
-                    PLAYER_STATE_STARTED
-            } == true
-            if (live) PlayerPhase.PLAYING else PlayerPhase.SILENT
-        } catch (t: Throwable) {
-            PlayerPhase.SILENT
-        }
+        return PlayerProbe(session, playing, mixerHasStartedPlayer())
     }
 
     /**
-     * The active `MediaSession`s, or null when this build may not ask (v4.18).
+     * v4.19: the app's own `MediaSession`s, or an empty list when the platform will not say.
      *
-     * `getActiveSessions` takes the component of a notification listener; this launcher has none,
-     * so its own components are offered and every refusal is swallowed — the caller only uses the
-     * answer when the platform really gave one.
+     * `getActiveSessions` needs `MEDIA_CONTENT_CONTROL` or a notification listener; with the
+     * permission (the platform-signed SystemUID build holds it) the listener argument is ignored,
+     * so `null` is passed first. A build that may not ask gets a `SecurityException` and the
+     * components are tried as notification listeners instead; if every answer is refused the
+     * caller simply sees no session and the [browseForPlayer] path takes over.
      */
-    private fun activeSessions(): List<android.media.session.MediaController>? {
+    private fun sessionsOf(pkg: String): List<MediaController> {
         val manager = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
-            ?: return null
+            ?: return emptyList()
+        try {
+            return manager.getActiveSessions(null).filter { it.packageName == pkg }
+        } catch (t: Throwable) {
+            // No MEDIA_CONTENT_CONTROL: ask as a notification listener instead.
+        }
         val components = arrayOf(
             ComponentName(this, LauncherAccessibilityService::class.java),
             ComponentName(this, LauncherActivity::class.java)
         )
         for (component in components) {
             try {
-                return manager.getActiveSessions(component)
+                return manager.getActiveSessions(component).filter { it.packageName == pkg }
             } catch (t: Throwable) {
-                // No MEDIA_CONTENT_CONTROL, or the component is not a notification listener.
+                // This component is not a notification listener either.
             }
         }
-        return null
+        return emptyList()
+    }
+
+    /**
+     * v4.19: one play request through the app's own session.
+     *
+     * The session is resolved again on the media thread (the player may have come up or gone away
+     * since the poll) and played only when it is still there and not already playing
+     * ([dispatchPlay]). When there is no session to talk to, the app's `MediaBrowserService` is
+     * tried once ([browseForPlayer]) instead of falling back to a media key — a key is what this
+     * version removed.
+     */
+    private fun sendTransportPlay(token: Int, pkg: String) {
+        if (!autoPlayWanted(token, pkg)) return
+        if (autoPlayPlayCount >= MAX_AUTO_PLAY_PLAYS) {
+            Log.w(
+                TAG,
+                "auto play: $pkg still has not started after $autoPlayPlayCount requests; " +
+                    "leaving it to the user"
+            )
+            return
+        }
+        Log.i(
+            TAG,
+            "auto play: asking $pkg to play (${autoPlayPlayCount + 1}/$MAX_AUTO_PLAY_PLAYS, " +
+                "reason=$autoPlayReason)"
+        )
+        postToMediaThread {
+            val controller = sessionsOf(pkg).firstOrNull()
+            if (controller != null) {
+                dispatchPlay(token, pkg, controller, "session")
+                return@postToMediaThread
+            }
+            // No session to drive: the browsable service is the other way in (once the poll has
+            // given the session its chance). Played from the UI thread because a MediaBrowser
+            // connects through a service binding whose callbacks arrive there.
+            handler.post {
+                if (autoPlayWanted(token, pkg) && autoPlayPlayCount < MAX_AUTO_PLAY_PLAYS) {
+                    browseForPlayer(token, pkg)
+                }
+            }
+        }
+    }
+
+    /**
+     * v4.19: asks [controller] to play — on the media thread, and only when it has to.
+     *
+     * The state is read once more right before the request: a player that started on its own
+     * between the poll and this line (a user tap, a remembered queue) is left alone. `play()`
+     * itself is a single binder request into the app's session; the app's own main thread decides
+     * when to act on it, which is exactly what the old key could not promise. The retry budget is
+     * counted on the UI thread, together with the verification step.
+     */
+    private fun dispatchPlay(
+        token: Int,
+        pkg: String,
+        controller: MediaController,
+        source: String
+    ) {
+        if (token != autoPlayToken) return
+        val state = try {
+            controller.playbackState?.state
+        } catch (t: Throwable) {
+            null
+        }
+        if (state != null && state in PLAYING_STATES) {
+            Log.i(TAG, "auto play: $pkg is already $state ($source); no request sent")
+            return
+        }
+        val sent = try {
+            controller.transportControls.play()
+            true
+        } catch (t: Throwable) {
+            Log.w(
+                TAG,
+                "auto play: $pkg refused the request ($source): ${t.javaClass.simpleName}"
+            )
+            false
+        }
+        Log.i(TAG, "auto play: play via $source for $pkg (state=$state, sent=$sent)")
+        if (!sent) return
+        handler.post {
+            if (!autoPlayWanted(token, pkg)) return@post
+            autoPlayPlayCount++
+            postAutoPlayStep(AUTO_PLAY_VERIFY_MS) { verifyAutoPlay(token, pkg) }
+        }
+    }
+
+    /**
+     * v4.19: the other way to a player's session — its `MediaBrowserService`.
+     *
+     * A `MediaBrowser` binds to the service the app publishes for Android Auto and Wear, and the
+     * service hands back the token of the very `MediaSession` the player uses. That token is then
+     * driven exactly like one found through `getActiveSessions`.
+     *
+     * Only one connection is open at a time and a new one is attempted no sooner than
+     * [AUTO_PLAY_BROWSE_RETRY_MS], because a binding is a service start in the player's process —
+     * on a unit whose player is already loading, a storm of them is the last thing it needs.
+     */
+    private fun browseForPlayer(token: Int, pkg: String) {
+        if (!autoPlayWanted(token, pkg)) return
+        if (autoPlayBrowser != null) return
+        if (autoPlayBrowseCount >= MAX_AUTO_PLAY_BROWSES) return
+        val now = SystemClock.elapsedRealtime()
+        if (autoPlayBrowseAt != 0L && now - autoPlayBrowseAt < AUTO_PLAY_BROWSE_RETRY_MS) return
+        autoPlayBrowseAt = now
+        autoPlayBrowseCount++
+        val component = mediaBrowserComponent(pkg)
+        if (component == null) {
+            Log.i(TAG, "auto play: $pkg publishes no MediaBrowserService; only its session can start it")
+            return
+        }
+        Log.i(
+            TAG,
+            "auto play: asking ${component.flattenToShortString()} for $pkg's session"
+        )
+        val browser = MediaBrowser(
+            this,
+            component,
+            object : MediaBrowser.ConnectionCallback() {
+                override fun onConnected() {
+                    val sessionToken: MediaSession.Token? = try {
+                        autoPlayBrowser?.sessionToken
+                    } catch (t: Throwable) {
+                        null
+                    }
+                    if (sessionToken == null) {
+                        Log.w(
+                            TAG,
+                            "auto play: ${component.flattenToShortString()} connected " +
+                                "without a session token"
+                        )
+                        closeBrowser()
+                        return
+                    }
+                    val controller = MediaController(this@LauncherActivity, sessionToken)
+                    closeBrowser()
+                    postToMediaThread { dispatchPlay(token, pkg, controller, "browse") }
+                }
+
+                override fun onConnectionFailed() {
+                    Log.w(TAG, "auto play: ${component.flattenToShortString()} refused the connection")
+                    closeBrowser()
+                }
+
+                override fun onConnectionSuspended() {
+                    Log.w(TAG, "auto play: ${component.flattenToShortString()} suspended the connection")
+                    closeBrowser()
+                }
+            },
+            null
+        )
+        autoPlayBrowser = browser
+        try {
+            browser.connect()
+        } catch (t: Throwable) {
+            Log.w(
+                TAG,
+                "auto play: could not connect to ${component.flattenToShortString()}: " +
+                    t.javaClass.simpleName
+            )
+            closeBrowser()
+        }
+    }
+
+    /** The component through which [pkg] publishes its `MediaBrowserService`, if it has one. */
+    private fun mediaBrowserComponent(pkg: String): ComponentName? {
+        val intent = Intent(MediaBrowserService.SERVICE_INTERFACE).setPackage(pkg)
+        val services = try {
+            packageManager.queryIntentServices(intent, 0)
+        } catch (t: Throwable) {
+            return null
+        }
+        val service = services.firstOrNull()?.serviceInfo ?: return null
+        return ComponentName(service.packageName, service.name)
+    }
+
+    /** Drops the open `MediaBrowser`, if any (v4.19). */
+    private fun closeBrowser() {
+        val browser = autoPlayBrowser ?: return
+        autoPlayBrowser = null
+        try {
+            browser.disconnect()
+        } catch (t: Throwable) {
+            // Already gone; nothing to release.
+        }
+    }
+
+    /**
+     * v4.19: one look [AUTO_PLAY_VERIFY_MS] after a play request.
+     *
+     * Started, buffering or preparing → done. Still paused or stopped, and the request budget is
+     * not spent → exactly one more request ([MAX_AUTO_PLAY_PLAYS] in all). Anything else (the app
+     * went away, no session left) ends the chain: a player that is not there cannot be asked.
+     */
+    private fun verifyAutoPlay(token: Int, pkg: String) {
+        if (!autoPlayWanted(token, pkg)) return
+        probePlayer(pkg) { probe ->
+            if (!autoPlayWanted(token, pkg)) return@probePlayer
+            if (probe.appPlaying) {
+                Log.i(TAG, "auto play: $pkg took the request and is playing or preparing")
+                return@probePlayer
+            }
+            if (!probe.session) {
+                Log.i(TAG, "auto play: $pkg has no session any more; nothing more to ask")
+                return@probePlayer
+            }
+            if (probe.mixerLive) {
+                // The player is paused but the unit is playing something else; a second request
+                // here would only be made over someone else's sound.
+                Log.i(TAG, "auto play: $pkg is paused, but the unit is playing something; leaving it")
+                return@probePlayer
+            }
+            if (autoPlayPlayCount >= MAX_AUTO_PLAY_PLAYS) {
+                Log.w(
+                    TAG,
+                    "auto play: $pkg is still paused after $autoPlayPlayCount requests; " +
+                        "leaving it to the user"
+                )
+                return@probePlayer
+            }
+            Log.i(TAG, "auto play: $pkg is still paused after the request; asking once more")
+            sendTransportPlay(token, pkg)
+        }
+    }
+
+    /**
+     * v4.19: true when the audio mixer already has a player started — anything at all, not only
+     * the music app.
+     *
+     * `isMusicActive` answers the usual case; the mixer's own player list catches a stream that is
+     * open but not audible in the music stream (a ducked or rerouted player), the same query v4.18
+     * added. `AudioPlaybackConfiguration` is not in the public SDK of this compile target, so its
+     * `PLAYER_STATE_STARTED` (2) is read through the class itself.
+     */
+    private fun mixerHasStartedPlayer(): Boolean {
+        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        try {
+            if (audio.isMusicActive) return true
+            val list = audio.javaClass
+                .getMethod("getActivePlaybackConfigurations")
+                .invoke(audio) as? List<*>
+            return list?.any { configuration ->
+                if (configuration == null) return@any false
+                (configuration.javaClass.getMethod("getPlayerState").invoke(configuration) as? Int) ==
+                    PLAYER_STATE_STARTED
+            } == true
+        } catch (t: Throwable) {
+            return false
+        }
+    }
+
+    /**
+     * v4.19: runs [work] on the launcher's media thread.
+     *
+     * Everything the auto-play chain asks of the platform — the session list, a controller's
+     * state, the play request, a `MediaBrowser` connection — is a binder call into the media
+     * service, the audio service or the player's own process. None of it is done on the thread
+     * this launcher's screen is drawn and touched on: a slow or busy player must never be able to
+     * hold up the launcher, and the launcher's own layout work must never sit in front of the
+     * player's answer.
+     */
+    private fun postToMediaThread(work: () -> Unit) {
+        val handler = mediaControlHandler()
+        if (handler == null) {
+            // The thread could not be started (never seen on a device): the request still has to
+            // be made, so it is made here and the failure is logged.
+            Log.w(TAG, "auto play: no media thread; running the media work on the UI thread")
+            try {
+                work()
+            } catch (t: Throwable) {
+                Log.w(TAG, "auto play: media work failed: ${t.javaClass.simpleName}")
+            }
+            return
+        }
+        handler.post {
+            try {
+                work()
+            } catch (t: Throwable) {
+                Log.w(TAG, "auto play: media work failed: ${t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** The media thread's handler, created on first use (v4.19). */
+    private fun mediaControlHandler(): Handler? {
+        controlHandler?.let { return it }
+        return try {
+            val thread = HandlerThread("MN-MediaCtl").apply { start() }
+            controlThread = thread
+            Handler(thread.looper).also { controlHandler = it }
+        } catch (t: Throwable) {
+            null
+        }
     }
 
     /**
@@ -1597,7 +1785,6 @@ class LauncherActivity : ScaledActivity() {
     private fun startSession() {
         if (sessionStarted) return
         sessionStarted = true
-        markColdStart()
         if (settings.rememberSession) {
             if (leftPkg == null) leftPkg = repo.installedOrNull(settings.sessionLeft)
             if (rightPkg == null) rightPkg = repo.installedOrNull(settings.sessionRight)
@@ -1628,7 +1815,6 @@ class LauncherActivity : ScaledActivity() {
         val coldStart = !sessionStarted
         if (coldStart) {
             sessionStarted = true
-            markColdStart()
             // v4.11: a launcher that was killed while the app drawer was open comes back from the
             // drawer's intent alone. The pane the drawer did not name comes back from the
             // remembered session instead of staying empty for the rest of the drive.
@@ -1829,13 +2015,14 @@ class LauncherActivity : ScaledActivity() {
 
     override fun onDestroy() {
         cancelAutoPlay()
+        closeBrowser()
         try {
-            keyThread?.quitSafely()
+            controlThread?.quitSafely()
         } catch (t: Throwable) {
             // The thread was never started or is already gone.
         }
-        keyThread = null
-        keyHandler = null
+        controlThread = null
+        controlHandler = null
         handler.removeCallbacksAndMessages(null)
         hud?.release()
         hud = null
@@ -2052,41 +2239,43 @@ class LauncherActivity : ScaledActivity() {
 
         private const val SESSION_START_DELAY_MS = 140L
 
-        /** v4.9 auto play: the key goes DOWN, UP 60 ms later, checked at 1.5 s. */
-        private const val AUTO_PLAY_KEY_UP_MS = 60L
-        private const val AUTO_PLAY_VERIFY_MS = 1_500L
+        /**
+         * v4.19 auto play: the player is watched, not timed.
+         *
+         * One look a second, for at most 35 s from the moment the app was given to its pane — a
+         * boot on this unit is different every drive, so there is no delay to pick. The watch ends
+         * as soon as the app has raised a `MediaSession`: that is the moment it is really up, and
+         * the only moment a play request cannot land in the middle of its start.
+         */
+        private const val AUTO_PLAY_POLL_MS = 1_000L
+        private const val AUTO_PLAY_READY_TIMEOUT_MS = 35_000L
+
+        /** v4.19: a request that the session has not answered gets this long before a second one. */
+        private const val AUTO_PLAY_VERIFY_MS = 4_000L
+
+        /** v4.19: two play requests per pane at most — a third is a player being made slower. */
+        private const val MAX_AUTO_PLAY_PLAYS = 2
 
         /**
-         * v4.18: two keys per request at most, 5 s apart — and no key within 6 s of another one to
-         * the same app, whichever request it came from. A player that needs more than this is not
-         * helped by a key; it is being made slower by one.
+         * v4.19: how long a player that raises no session is given before its
+         * `MediaBrowserService` is asked for a token, the least time between two such bindings, and
+         * how many bindings one request may make (a binding is a service start in the player).
          */
-        private const val AUTO_PLAY_RETRY_MS = 5_000L
-        private const val MAX_AUTO_PLAY_ATTEMPTS = 2
-        private const val AUTO_PLAY_KEY_GAP_MS = 6_000L
+        private const val AUTO_PLAY_BROWSE_AFTER_MS = 6_000L
+        private const val AUTO_PLAY_BROWSE_RETRY_MS = 6_000L
+        private const val MAX_AUTO_PLAY_BROWSES = 2
 
-        /**
-         * v4.18: a player the boot itself is starting gets the same two keys, the same 5 s apart —
-         * the wider first wait is the one [Settings.COLD_START_MIN_AUTO_PLAY_DELAY_SEC] gives it.
-         */
-        private const val AUTO_PLAY_COLD_RETRY_MS = 5_000L
-        private const val AUTO_PLAY_COLD_MAX_ATTEMPTS = 2
-
-        /** v4.18: an app the user just picked is given this long before its first key. */
-        private const val AUTO_PLAY_OPEN_MIN_DELAY_MS = 4_000L
-
-        /** v4.18: a pane that was only resized is checked late, and once — see [onPaneRelayout]. */
-        private const val AUTO_PLAY_RESIZE_DELAY_MS = 7_000L
-
-        /** How long after the boot the music app still counts as cold-started (v4.17). */
-        private const val COLD_START_WINDOW_MS = 12_000L
+        /** v4.19: playback states that mean the player is already on its way (`PlaybackState`). */
+        private val PLAYING_STATES = intArrayOf(
+            PlaybackState.STATE_PLAYING,
+            PlaybackState.STATE_BUFFERING,
+            PlaybackState.STATE_CONNECTING,
+            PlaybackState.STATE_FAST_FORWARDING,
+            PlaybackState.STATE_REWINDING
+        )
 
         /** v4.18: `AudioPlaybackConfiguration.PLAYER_STATE_STARTED`. */
         private const val PLAYER_STATE_STARTED = 2
-
-        /** v4.9: data connection polling — once a second, 25 s at most. */
-        private const val AUTO_PLAY_NETWORK_POLL_MS = 1_000L
-        private const val AUTO_PLAY_NETWORK_TIMEOUT_MS = 25_000L
 
         /** A picture intro stays about this long unless it is touched (v3.2). */
         private const val INTRO_IMAGE_MS = 2500L

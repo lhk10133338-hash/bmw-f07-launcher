@@ -655,35 +655,8 @@ class SettingsActivity : ScaledActivity() {
             settings.autoPlayMusic = checked
             updateAutoPlayControlsEnabled()
         }
-        binding.autoPlayDelaySeek.max = Settings.MAX_AUTO_PLAY_DELAY_SEC
-        binding.autoPlayDelaySeek.progress = settings.autoPlayDelaySec
-        binding.autoPlayDelayValue.text =
-            getString(R.string.auto_play_delay_value, settings.autoPlayDelaySec)
-        binding.autoPlayDelaySeek.setOnSeekBarChangeListener(
-            object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(
-                    seekBar: SeekBar?,
-                    progress: Int,
-                    fromUser: Boolean
-                ) {
-                    val seconds = progress.coerceIn(
-                        Settings.MIN_AUTO_PLAY_DELAY_SEC,
-                        Settings.MAX_AUTO_PLAY_DELAY_SEC
-                    )
-                    binding.autoPlayDelayValue.text =
-                        getString(R.string.auto_play_delay_value, seconds)
-                    if (fromUser) settings.autoPlayDelaySec = seconds
-                }
-
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                    // no-op
-                }
-
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                    // no-op
-                }
-            }
-        )
+        // v4.19: no delay slider any more — the player is watched until it is ready, so there is
+        // no second for the user to pick (see LauncherActivity.scheduleAutoPlay).
         binding.switchAutoPlayNetwork.isChecked = settings.autoPlayWaitNetwork
         binding.switchAutoPlayNetwork.setOnCheckedChangeListener { _, checked ->
             settings.autoPlayWaitNetwork = checked
@@ -711,14 +684,12 @@ class SettingsActivity : ScaledActivity() {
     }
 
     /**
-     * v4.9: the delay slider and the network switch only matter while auto play is on; they are
-     * greyed out otherwise so the screen still says which settings are in force.
+     * v4.19: the delay slider is gone with the PLAY key (see LauncherActivity.scheduleAutoPlay);
+     * the network switch still only matters while auto play is on, and is greyed out otherwise.
      */
     private fun updateAutoPlayControlsEnabled() {
         val enabled = settings.autoPlayMusic
-        binding.tvAutoPlayDelayTitle.isEnabled = enabled
-        binding.autoPlayDelaySeek.isEnabled = enabled
-        binding.autoPlayDelayValue.isEnabled = enabled
+        binding.tvAutoPlayModeNote.isEnabled = enabled
         binding.switchAutoPlayNetwork.isEnabled = enabled
     }
 

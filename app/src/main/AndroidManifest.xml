@@ -69,6 +69,14 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!--
+          v4.19: when the music app raises no MediaSession the auto-play chain asks its
+          MediaBrowserService for the session token instead (see LauncherActivity.browseForPlayer).
+          The service has to be visible to this app to be found at all.
+        -->
+        <intent>
+            <action android:name="android.media.browse.MediaBrowserService" />
+        </intent>
     </queries>
 
     <application

@@ -89,36 +89,18 @@ class Settings(context: Context) {
         set(value) = write { it.putBoolean(KEY_AUTO_PLAY, value) }
 
     /**
-     * v4.9: seconds to wait after the music app is opened before the first PLAY key.
+     * v4.19: the PLAY delay is gone with the PLAY key (see LauncherActivity.scheduleAutoPlay).
      *
-     * A fixed 1.5 s was too early on the car unit: the app is still starting and the key is
-     * dropped. The user picks anything from 0 to 15 s; 3 s is the default.
+     * Until v4.18 the launcher waited a chosen number of seconds and then sent a media key, twice
+     * at most. The car unit showed the system's ANR dialog over FLO anyway, while FLO was playing:
+     * a boot takes a different time every drive, so there was never a delay that fitted it. The
+     * player is now watched until it raises its own `MediaSession` and driven through that, so no
+     * delay is asked for any more. `music_auto_play_delay` may still sit in an installed unit's
+     * preferences; it is simply not read.
      */
-    var autoPlayDelaySec: Int
-        get() = prefs.getInt(KEY_AUTO_PLAY_DELAY, DEFAULT_AUTO_PLAY_DELAY_SEC)
-            .coerceIn(MIN_AUTO_PLAY_DELAY_SEC, MAX_AUTO_PLAY_DELAY_SEC)
-        set(value) = write {
-            it.putInt(
-                KEY_AUTO_PLAY_DELAY,
-                value.coerceIn(MIN_AUTO_PLAY_DELAY_SEC, MAX_AUTO_PLAY_DELAY_SEC)
-            )
-        }
 
     /**
-     * v4.17: the wait used when the music app is being started by the boot itself.
-     *
-     * A player opened on a running system shows its player within the delay the user chose, but a
-     * player that is cold-started next to a navigation app on this unit is still loading its
-     * splash, its database and its session when that delay is up. The car unit answered the PLAY
-     * keys of v4.16 with the system's ANR dialog ("응답 없음 · 대기", 2026-12-01), so a cold start
-     * waits at least [COLD_START_MIN_AUTO_PLAY_DELAY_SEC] seconds first. A longer delay the user
-     * picked is kept as it is.
-     */
-    val autoPlayColdStartDelaySec: Int
-        get() = maxOf(autoPlayDelaySec, COLD_START_MIN_AUTO_PLAY_DELAY_SEC)
-
-    /**
-     * v4.9: hold the PLAY key back until a data connection exists. The unit's LTE link is
+     * v4.9: hold the play request back until a data connection exists. The unit's LTE link is
      * usually up a few seconds after boot, and streaming players refuse to start without it.
      */
     var autoPlayWaitNetwork: Boolean
@@ -319,18 +301,8 @@ class Settings(context: Context) {
         /** 완전블랙 (테두리): `#000000` with a 1dp seam between the panes. */
         const val THEME_BLACK_LINE = 1
 
-        /** v4.9 auto-play delay bounds, in seconds. */
-        const val MIN_AUTO_PLAY_DELAY_SEC = 0
-        const val MAX_AUTO_PLAY_DELAY_SEC = 15
-        const val DEFAULT_AUTO_PLAY_DELAY_SEC = 3
-
-        /**
-         * v4.17: the shortest first wait a cold-started player gets before its first PLAY key.
-         * See [Settings.autoPlayColdStartDelaySec].
-         */
-        const val COLD_START_MIN_AUTO_PLAY_DELAY_SEC = 6
-
         const val MAX_PRESETS = 12
+
         const val MIN_DPI = 120
         const val MAX_DPI = 360
 
@@ -352,7 +324,6 @@ class Settings(context: Context) {
         private const val KEY_UI_SCALE = "ui_scale"
         private const val KEY_MUSIC_PACKAGE = "music_package"
         private const val KEY_AUTO_PLAY = "music_auto_play"
-        private const val KEY_AUTO_PLAY_DELAY = "music_auto_play_delay"
         private const val KEY_AUTO_PLAY_WAIT_NETWORK = "music_auto_play_wait_network"
         private const val KEY_DOCK_LEFT = "dock_left"
         private const val KEY_DOCK_AUTO_HIDE = "dock_auto_hide"
