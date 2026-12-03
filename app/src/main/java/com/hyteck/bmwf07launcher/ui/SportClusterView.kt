@@ -484,12 +484,24 @@ class SportClusterView @JvmOverloads constructor(
                 else -> 0xFF37C8FF.toInt()
             }
             if (lit) {
-                // A blurred copy behind the sliver is the bloom.
-                fill.color = color
+                // Three layers make the LED look lit: a wide halo that spills out of the capsule,
+                // a strong glow around the sliver, and a bright near-white core.
+                fill.color = color and 0x3FFFFFFF
+                fill.maskFilter = BlurMaskFilter(12f, BlurMaskFilter.Blur.NORMAL)
+                rect.set(x - 7f, top - 7f, x + cellW + 7f, top + height + 7f)
+                canvas.drawRect(rect, fill)
+                fill.color = color and 0xAAFFFFFF.toInt()
                 fill.maskFilter = BlurMaskFilter(5f, BlurMaskFilter.Blur.NORMAL)
-                canvas.drawRoundRect(x - 1f, top - 2f, x + cellW + 1f, top + height + 2f, 3f, 3f, fill)
+                rect.set(x - 2f, top - 2f, x + cellW + 2f, top + height + 2f)
+                canvas.drawRect(rect, fill)
                 fill.maskFilter = null
+                fill.color = color
                 canvas.drawRoundRect(x, top, x + cellW, top + height, 2.5f, 2.5f, fill)
+                fill.color = F1.blend(color, 0xFFFFFFFF.toInt(), 0.55f)
+                canvas.drawRoundRect(
+                    x + cellW * 0.22f, top + height * 0.22f,
+                    x + cellW * 0.78f, top + height * 0.78f, 2f, 2f, fill
+                )
             } else {
                 fill.color = 0xFF2D3748.toInt()
                 canvas.drawRoundRect(x, top, x + cellW, top + height, 2.5f, 2.5f, fill)
@@ -695,17 +707,17 @@ class SportClusterView @JvmOverloads constructor(
             val outer = pathPoint(out, ratio)
             val inner = pathPoint(inn, ratio)
             val from = lerp(outer, inner, 0.02f)
-            val to = lerp(outer, inner, 0.76f)
+            val to = lerp(outer, inner, 0.80f)
             canvas.save()
             canvas.clipPath(whole)
 
             // 1) the wide red neon halo, blooming outwards
-            blade(canvas, from, to, 0x55FF2238, 34f, 17f)
+            blade(canvas, from, to, 0x55FF2238, 30f, 15f)
             // 2) the red-coral light inside it
-            blade(canvas, from, to, 0x8CFF5566.toInt(), 18f, 9f)
+            blade(canvas, from, to, 0x8CFF5566.toInt(), 14f, 7f)
             // 3) the white core — thin, nearly opaque, only a touch of blur, so the red never
             //    swallows it
-            blade(canvas, from, to, 0xEBFFFFFF.toInt(), 5f, 1.8f)
+            blade(canvas, from, to, 0xF0FFFFFF.toInt(), 6f, 1.8f)
 
             stroke.shader = null
             stroke.maskFilter = null
