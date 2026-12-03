@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
@@ -15,6 +16,7 @@ import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.MotionEvent
+import android.view.View
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import androidx.core.content.res.ResourcesCompat
@@ -107,7 +109,7 @@ class SportClusterView @JvmOverloads constructor(
         /** A tick's pulse: 260 ms, 1.0 → 1.38 → 1.0 (the user's 2026-12-04 request). */
         private const val PULSE_MS = 260L
 
-        private const val SHIFT_COUNT = 12
+        private const val SHIFT_COUNT = 30
 
         private const val SPEED_MAX = 260f
         private val SPEED_TICKS = arrayOf("0", "30", "60", "90", "120", "160", "200", "260")
@@ -137,7 +139,14 @@ class SportClusterView @JvmOverloads constructor(
     private var entrance = 1f
     private var entranceAnim: ValueAnimator? = null
 
-    private var sweep = 1f
+    /**
+     * The gauge ceremony (the user's 2026-12-04 final): on entering the cluster both needles run
+     * from 0 to the **full scale** and then settle on the real reading — so these hold the gauge
+     * position (0..1 of its scale) while the ceremony runs, and are negative when the gauges
+     * simply follow the car.
+     */
+    private var speedCeremony = -1f
+    private var rpmCeremony = -1f
     private var sweepAnim: ValueAnimator? = null
 
     /**
@@ -198,6 +207,10 @@ class SportClusterView @JvmOverloads constructor(
 
     init {
         setWillNotDraw(false)
+        // The needle's glow uses a BlurMaskFilter, which a hardware canvas silently ignores; the
+        // cluster is a mostly static screen (it repaints on a reading, a tick pulse or a 340/450 ms
+        // animation), so drawing it in software is cheap and the glow is real on the unit.
+        setLayerType(LAYER_TYPE_SOFTWARE, null)
         setBackgroundColor(0xFF05070A.toInt())
         rail.selected = ModeRail.Item.CAR
         rail.onPick = { item -> onRailPick?.invoke(item) }
@@ -243,22 +256,52 @@ class SportClusterView @JvmOverloads constructor(
         }
     }
 
-    /** The gauge ceremony (450 ms): both boomerangs climb from 0 to the reading. */
+    /**
+     * The needle ceremony (the user's 2026-12-04 final): 950 ms, each gauge climbing from 0 to its
+     * full scale (260 km/h, 5.5 ×1000 rpm) in the first 55% and sinking back onto the real reading
+     * — 0 when the car is standing — in the rest. The two gauges run together, so it reads as one
+     * sweep across the cluster.
+     */
     fun playGauges() {
         sweepAnim?.cancel()
-        sweep = 0f
-        shownSpeedT = 0f
-        shownRpmT = 0f
+        val speedTarget = ((reading.speedKph ?: 0) / SPEED_MAX).coerceIn(0f, 1f)
+        val rpmTarget = ((reading.rpm ?: 0) / RPM_MAX).coerceIn(0f, 1f)
+        speedCeremony = 0f
+        rpmCeremony = 0f
         invalidate()
-        sweepAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 450L
-            interpolator = PathInterpolator(0.2f, 0.9f, 0.3f, 1f)
+        sweepAnim = ValueAnimator.ofPropertyValuesHolder(
+            named("speed", keyframes(speedTarget)),
+            named("rpm", keyframes(rpmTarget))
+        ).apply {
+            duration = 950L
             addUpdateListener {
-                sweep = it.animatedValue as Float
+                speedCeremony = it.getAnimatedValue("speed") as Float
+                rpmCeremony = it.getAnimatedValue("rpm") as Float
                 invalidate()
             }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    speedCeremony = -1f
+                    rpmCeremony = -1f
+                    invalidate()
+                }
+            })
             start()
         }
+    }
+
+    private fun named(name: String, holder: android.animation.PropertyValuesHolder) = holder.also {
+        it.propertyName = name
+    }
+
+    /** 0 → full scale (at 55% of the run) → [target]. */
+    private fun keyframes(target: Float): android.animation.PropertyValuesHolder {
+        val keys = arrayOf(
+            android.animation.Keyframe.ofFloat(0f, 0f),
+            android.animation.Keyframe.ofFloat(0.55f, 1f),
+            android.animation.Keyframe.ofFloat(1f, target)
+        )
+        return android.animation.PropertyValuesHolder.ofKeyframe("value", *keys)
     }
 
     private inline fun staggered(canvas: Canvas, index: Int, draw: () -> Unit) {
@@ -273,14 +316,16 @@ class SportClusterView @JvmOverloads constructor(
     /** Records every tick the needle has just passed, and starts the frame clock if needed. */
     private fun updateCrossings() {
         val now = SystemClock.elapsedRealtime()
-        val speedT = ((reading.speedKph ?: 0) * sweep / SPEED_MAX).coerceIn(0f, 1f)
+        val speedT = if (speedCeremony >= 0f) speedCeremony
+        else ((reading.speedKph ?: 0) / SPEED_MAX).coerceIn(0f, 1f)
         for (index in SPEED_TICKS.indices) {
             val tick = SPEED_TICKS[index].toFloat() / SPEED_MAX
             if (shownSpeedT < tick && speedT >= tick) speedPulseAt[index] = now
         }
         shownSpeedT = speedT
 
-        val rpmT = ((reading.rpm ?: 0) * sweep / RPM_MAX).coerceIn(0f, 1f)
+        val rpmT = if (rpmCeremony >= 0f) rpmCeremony
+        else ((reading.rpm ?: 0) / RPM_MAX).coerceIn(0f, 1f)
         for (index in RPM_TICKS.indices) {
             val tick = RPM_TICKS[index].toFloat() / RPM_MAX
             if (shownRpmT < tick && rpmT >= tick) rpmPulseAt[index] = now
@@ -403,44 +448,64 @@ class SportClusterView @JvmOverloads constructor(
         canvas.drawText(clockMain, BAR_R - 24f, baseline, text)
     }
 
+    /**
+     * The shift lights (the user's 2026-12-04 final): one slim dark-metal capsule with fourteen
+     * LED slivers — fifteen on each side of its centre, inside a ~860 px capsule. They light from the outside in as the revs
+     * climb: the outer pair is cyan blue, the middle amber and the pair at the centre red, each
+     * with a soft neon bloom. Nothing here is a fat block any more.
+     */
     private fun drawShiftLights(canvas: Canvas, cx: Float, top: Float) {
-        val cellW = 15f
-        val gap = 6f
-        val height = 20f
-        val shift = height * SLANT
-        val groupGap = 26f
-        val group = SHIFT_COUNT / 2
-        val groupWidth = group * cellW + (group - 1) * gap
-        val left = cx - groupWidth - groupGap / 2f
-        val rpm = reading.rpm
-        val ratio = ((rpm?.let { (it / RPM_MAX).coerceIn(0f, 1f) } ?: 0f) * sweep)
-        val litEach = (ratio * group).roundToInt().coerceIn(0, group)
+        // Thirty slivers across ~860 px (the user's 2026-12-04 final).
+        val gap = 5f
+        val height = 14f
+        val cellW = (860f - gap * (SHIFT_COUNT - 1)) / SHIFT_COUNT
+        val total = SHIFT_COUNT * cellW + (SHIFT_COUNT - 1) * gap
+        val left = cx - total / 2f
+        val capsulePad = 7f
+        rect.set(left - capsulePad, top - 4f, left + total + capsulePad, top + height + 4f)
         fill.shader = null
+        fill.color = 0xFF0A0E15.toInt()
+        canvas.drawRoundRect(rect, 9f, 9f, fill)
+        stroke.color = 0x33FFFFFF
+        stroke.strokeWidth = 1f
+        canvas.drawRoundRect(rect, 9f, 9f, stroke)
+
+        val rpm = reading.rpm
+        val ratio = rpm?.let { (it / RPM_MAX).coerceIn(0f, 1f) } ?: 0f
+        val half = SHIFT_COUNT / 2f
         for (index in 0 until SHIFT_COUNT) {
-            val inGroup = index % group
-            val groupIndex = index / group
-            val x = left + groupIndex * (groupWidth + groupGap) + inGroup * (cellW + gap)
-            shape.reset()
-            shape.moveTo(x, top + height)
-            shape.lineTo(x + cellW, top + height)
-            shape.lineTo(x + cellW + shift, top)
-            shape.lineTo(x + shift, top)
-            shape.close()
-            fill.color = when {
-                inGroup >= litEach -> 0xFF1E222A.toInt()
-                inGroup >= group - 2 -> 0xFFFF2D2D.toInt()
-                else -> F1.gradient(inGroup / (group - 1f))
+            val x = left + index * (cellW + gap)
+            // 0 at the centre, 1 at the outer end of either half.
+            val distance = kotlin.math.abs(index + 0.5f - half) / half
+            val lit = distance >= 1f - ratio
+            val color = when {
+                distance < 0.25f -> 0xFFFF2D2D.toInt()
+                distance < 0.62f -> 0xFFFFB03A.toInt()
+                else -> 0xFF37C8FF.toInt()
             }
-            canvas.drawPath(shape, fill)
+            if (lit) {
+                // A blurred copy behind the sliver is the bloom.
+                fill.color = color
+                fill.maskFilter = BlurMaskFilter(5f, BlurMaskFilter.Blur.NORMAL)
+                canvas.drawRoundRect(x - 1f, top - 2f, x + cellW + 1f, top + height + 2f, 3f, 3f, fill)
+                fill.maskFilter = null
+                canvas.drawRoundRect(x, top, x + cellW, top + height, 2.5f, 2.5f, fill)
+            } else {
+                fill.color = 0xFF2D3748.toInt()
+                canvas.drawRoundRect(x, top, x + cellW, top + height, 2.5f, 2.5f, fill)
+            }
         }
+        fill.maskFilter = null
     }
 
     // ------------------------------------------------------------- the gauges
 
     private fun drawSpeedSide(canvas: Canvas) {
         updateCrossings()
-        val speed = reading.speedKph?.let { (it * sweep).roundToInt() }
-        val ratio = speed?.let { (it / SPEED_MAX).coerceIn(0f, 1f) } ?: 0f
+        val ceremony = speedCeremony >= 0f
+        val ratio = if (ceremony) speedCeremony else
+            ((reading.speedKph ?: 0) / SPEED_MAX).coerceIn(0f, 1f)
+        val speed = if (ceremony) (SPEED_MAX * ratio).roundToInt() else reading.speedKph
         drawRibbonGauge(
             canvas,
             arrayOf(PointF(335f, 580f), PointF(145f, 345f), PointF(335f, 110f)),
@@ -465,8 +530,10 @@ class SportClusterView @JvmOverloads constructor(
     }
 
     private fun drawRpmSide(canvas: Canvas) {
-        val rpm = reading.rpm?.let { (it * sweep).roundToInt() }
-        val ratio = rpm?.let { (it / RPM_MAX).coerceIn(0f, 1f) } ?: 0f
+        val ceremony = rpmCeremony >= 0f
+        val ratio = if (ceremony) rpmCeremony else
+            ((reading.rpm ?: 0) / RPM_MAX).coerceIn(0f, 1f)
+        val rpm = if (ceremony) (RPM_MAX * ratio).roundToInt() else reading.rpm
         drawRibbonGauge(
             canvas,
             arrayOf(PointF(2225f, 580f), PointF(2415f, 345f), PointF(2225f, 110f)),
@@ -620,38 +687,50 @@ class SportClusterView @JvmOverloads constructor(
             canvas.drawText(label, labelAt.x, labelAt.y - (metrics.ascent + metrics.descent) / 2f, text)
         }
 
-        // The needle: a lightsabre clipped to the ribbon, running from 3% to 72% of the band and
-        // exactly half the earlier thickness (the user's 2026-12-04 detail). The clip means the
-        // glow can never paint over the silver frame.
+        // The needle: a soft neon blade clipped to the ribbon, from 3% to 72% of the band. Each
+        // layer fades out towards the inner end (a LinearGradient from bright to fully
+        // transparent) and is blurred, so it glows instead of being a hard painted line
+        // (the user's 2026-12-04 detail).
         if (ratio > 0.001f) {
             val outer = pathPoint(out, ratio)
             val inner = pathPoint(inn, ratio)
-            val from = lerp(outer, inner, 0.03f)
-            val to = lerp(outer, inner, 0.72f)
+            val from = lerp(outer, inner, 0.02f)
+            val to = lerp(outer, inner, 0.76f)
             canvas.save()
             canvas.clipPath(whole)
-            stroke.color = 0x44FF2238
-            stroke.strokeWidth = 26f
-            canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
-            stroke.color = 0x77FF2238
-            stroke.strokeWidth = 17f
-            canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
-            stroke.color = 0xCCFF2238.toInt()
-            stroke.strokeWidth = 10f
-            canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
-            stroke.color = 0xFFFF5566.toInt()
-            stroke.strokeWidth = 6f
-            canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
-            stroke.color = 0xFFFFFFFF.toInt()
-            stroke.strokeWidth = 3f
-            canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
+
+            // 1) the wide red neon halo, blooming outwards
+            blade(canvas, from, to, 0x55FF2238, 34f, 17f)
+            // 2) the red-coral light inside it
+            blade(canvas, from, to, 0x8CFF5566.toInt(), 18f, 9f)
+            // 3) the white core — thin, nearly opaque, only a touch of blur, so the red never
+            //    swallows it
+            blade(canvas, from, to, 0xEBFFFFFF.toInt(), 5f, 1.8f)
+
+            stroke.shader = null
+            stroke.maskFilter = null
             fill.shader = null
-            fill.color = 0x88FF2238.toInt()
-            canvas.drawCircle(from.x, from.y, 12f, fill)
-            fill.color = 0xFFFFE8EA.toInt()
-            canvas.drawCircle(from.x, from.y, 5f, fill)
+            fill.color = 0x33FF2238
+            canvas.drawCircle(from.x, from.y, 10f, fill)
             canvas.restore()
         }
+    }
+
+    /**
+     * One layer of the needle: a line from [from] to [to] in [color], fading to nothing at the
+     * inner end and softened by a blur of [blur] px.
+     */
+    private fun blade(canvas: Canvas, from: PointF, to: PointF, color: Int, width: Float, blur: Float) {
+        val faded = color and 0x00FFFFFF
+        stroke.shader = LinearGradient(
+            from.x, from.y, to.x, to.y,
+            intArrayOf(color, faded), null, Shader.TileMode.CLAMP
+        )
+        stroke.strokeWidth = width
+        stroke.maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
+        canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
+        stroke.maskFilter = null
+        stroke.shader = null
     }
 
     /** Linear value → position on the gauge (0..1); the ticks and the needle share it. */
@@ -872,7 +951,7 @@ class SportClusterView @JvmOverloads constructor(
         val pitch = width / segments
         val segW = pitch * 0.72f
         val shift = height * SLANT
-        val lit = (ratio * segments * sweep).roundToInt().coerceIn(0, segments)
+        val lit = (ratio * segments).roundToInt().coerceIn(0, segments)
         fill.shader = null
         for (index in 0 until segments) {
             val x = left + index * pitch
@@ -1012,7 +1091,7 @@ class SportClusterView @JvmOverloads constructor(
             rpm <= 3000 -> 560f
             else -> (560f - (rpm - 3000) * 0.09f).coerceAtLeast(180f)
         }
-        val sweptNm = (nm * sweep).roundToInt()
+        val sweptNm = nm.roundToInt()
         val hp = (sweptNm * rpm / 7127f).roundToInt()
         return "$sweptNm" to "$hp"
     }

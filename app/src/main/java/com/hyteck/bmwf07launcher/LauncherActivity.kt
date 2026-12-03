@@ -380,8 +380,7 @@ class LauncherActivity : ScaledActivity() {
                 beam,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(10),
-                    Gravity.TOP
+                    ViewGroup.LayoutParams.MATCH_PARENT
                 )
             )
         }
@@ -619,7 +618,7 @@ class LauncherActivity : ScaledActivity() {
             .translationX(0f)
             .scaleX(1f)
             .scaleY(1f)
-            .setDuration(300L)
+            .setDuration(MODE_FADE_MS)
             .setInterpolator(crossfade)
             .start()
 
@@ -627,7 +626,7 @@ class LauncherActivity : ScaledActivity() {
             view.animate().cancel()
             view.animate()
                 .alpha(0f)
-                .setDuration(220L)
+                .setDuration(MODE_FADE_MS - 100L)
                 .setInterpolator(crossfade)
                 .withEndAction {
                     if (view !== incomingFor(mode)) {
@@ -2656,6 +2655,9 @@ class LauncherActivity : ScaledActivity() {
 
         /** v5.0: how often the two new screens re-read the clock (same pace as [TopHud]). */
         private const val MODE_CLOCK_MS = 5_000L
+
+        /** v5.0: the screen-change fade and slide — 0.8 s, with the M light crossing it. */
+        private const val MODE_FADE_MS = 800L
 
         /**
          * v4.19 auto play: the player is watched, not timed.

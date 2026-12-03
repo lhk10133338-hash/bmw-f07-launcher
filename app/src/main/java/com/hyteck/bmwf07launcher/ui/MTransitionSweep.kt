@@ -7,17 +7,21 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Shader
 import android.view.View
 import android.view.animation.PathInterpolator
 
 /**
- * v5.0 — the BMW M light that runs along the top edge when the screen changes (2026-12-04).
+ * v5.0 — the BMW M light that runs across the screen when it changes (2026-12-04).
  *
- * A thin beam of the three M colours (cyan → dark blue → red) sweeps from the left edge to the
- * right in about 300 ms as the outgoing screen gives way to the incoming one. It is a purely
- * decorative overlay: not clickable, not focusable, and it draws nothing at all between
- * transitions, so it costs the launcher one empty `onDraw` and no touch.
+ * Three thick bands in the M colours (cyan blue, dark blue, red), lying at the ///M logo's own
+ * ~30° (`skew = height × 0.57`), sweep from the left edge to the right in
+ * 800 ms as the outgoing screen gives way to the incoming one. Each band fades to nothing at
+ * both ends, so it reads as neon light passing over the glass rather than as painted stripes.
+ *
+ * It is a purely decorative overlay: not clickable, not focusable, and it draws nothing at all
+ * between transitions.
  */
 class MTransitionSweep(context: Context) : View(context) {
 
@@ -26,24 +30,27 @@ class MTransitionSweep(context: Context) : View(context) {
     private var animator: ValueAnimator? = null
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val beam = 620f
+    private val path = Path()
+
+    private val bandWidth = 96f
+    private val bandGap = 16f
+    private val travel = 640f
 
     init {
         setWillNotDraw(false)
         isClickable = false
         isFocusable = false
         isFocusableInTouchMode = false
-        alpha = 0f
+        alpha = 1f
     }
 
-    /** Runs the beam once. Safe to call while one is already running. */
+    /** Runs the sweep once. Safe to call while one is already running. */
     fun play() {
         animator?.cancel()
         progress = 0f
-        alpha = 1f
         invalidate()
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 320L
+            duration = 800L
             interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
             addUpdateListener {
                 progress = it.animatedValue as Float
@@ -52,7 +59,6 @@ class MTransitionSweep(context: Context) : View(context) {
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
                     progress = -1f
-                    alpha = 0f
                     invalidate()
                 }
             })
@@ -61,22 +67,36 @@ class MTransitionSweep(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (progress < 0f || width < 8) return
+        if (progress < 0f || width < 8 || height < 8) return
         val w = width.toFloat()
-        val height = height.toFloat()
-        val head = -beam + progress * (w + beam * 2f)
-        val stops = intArrayOf(
-            0x0000A0C8,
-            0xFF00A0C8.toInt(),
-            0xFF16588E.toInt(),
-            0xFFE4002B.toInt(),
-            0x00E4002B
-        )
-        paint.shader = LinearGradient(
-            head - beam, 0f, head, 0f,
-            stops, null, Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(0f, 0f, w, height, paint)
-        paint.shader = null
+        val h = height.toFloat()
+        val slant = h * LEAN
+        val total = bandWidth * 3 + bandGap * 2
+        val head = -travel - total + progress * (w + travel * 2f + total)
+
+        val colors = intArrayOf(0xFF00A0C8.toInt(), 0xFF16588E.toInt(), 0xFFE4002B.toInt())
+        for (index in colors.indices) {
+            val left = head + index * (bandWidth + bandGap)
+            path.reset()
+            path.moveTo(left, h)
+            path.lineTo(left + bandWidth, h)
+            path.lineTo(left + bandWidth + slant, 0f)
+            path.lineTo(left + slant, 0f)
+            path.close()
+            val base = colors[index]
+            paint.shader = LinearGradient(
+                left, 0f, left + bandWidth + slant, 0f,
+                intArrayOf(base and 0x00FFFFFF, base or 0x55000000, base and 0x00FFFFFF),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawPath(path, paint)
+            paint.shader = null
+        }
+    }
+
+    private companion object {
+        /** The ///M logo's own lean: about 30°, i.e. 0.57 of the height. */
+        const val LEAN = 0.57f
     }
 }
