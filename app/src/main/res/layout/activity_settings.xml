@@ -56,6 +56,72 @@
                 style="@style/SettingsSection"
                 android:text="@string/section_start" />
 
+            <!-- v5.0: which of the three screens the launcher opens with. -->
+            <TextView
+                style="@style/SettingsSection"
+                android:text="@string/section_mode" />
+
+            <RadioGroup
+                android:id="@+id/modeGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <RadioButton
+                    android:id="@+id/rbModeIdrive"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/mode_idrive"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <RadioButton
+                    android:id="@+id/rbModeSplit"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/mode_split"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <RadioButton
+                    android:id="@+id/rbModeSport"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/mode_sport"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+            </RadioGroup>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/mode_hint"
+                android:textColor="@color/text_secondary"
+                android:textSize="10sp" />
+
+            <!-- v5.0: the notification listener that feeds the home screen's turn-by-turn card.
+                 SystemUID builds are already on the list; every other build needs this once. -->
+            <TextView
+                style="@style/SettingsSection"
+                android:text="@string/section_navi" />
+
+            <TextView
+                android:id="@+id/naviAccessStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/navi_access_off"
+                android:textColor="@color/text_secondary"
+                android:textSize="10sp" />
+
+            <TextView
+                android:id="@+id/btnNaviAccess"
+                style="@style/SettingsButton"
+                android:layout_marginTop="6dp"
+                android:text="@string/navi_access_open" />
+
             <androidx.appcompat.widget.SwitchCompat
                 android:id="@+id/switchRememberSession"
                 android:layout_width="match_parent"
@@ -657,7 +723,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="18dp"
-                android:text="BMW MN-Launcher v4.0 · 2560×720 / Android 14"
+                android:text="BMW MN-Launcher v5.0 · 2560×720 / Android 14"
                 android:textColor="#FF4A4A4A"
                 android:textSize="10sp" />
         </LinearLayout>

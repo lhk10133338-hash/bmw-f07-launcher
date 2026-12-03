@@ -1,4 +1,4 @@
-# BMW MN-Launcher 4.21
+# BMW MN-Launcher 5.0
 
 BMW F07 2016 530d xDrive 5GT + MEKEDE MN-L (Android 14, 2560×720 울트라와이드) 전용
 개인용 홈 런처입니다. Kotlin + Android SDK만 사용하며 네이티브 라이브러리(.so)가 없어
@@ -28,6 +28,71 @@ ARM64 실기기와 x86_64 에뮬레이터(LD플레이어 등) 모두에서 설�
 4.20은 런처에 **Vgate vLinker BM+ 진단 어댑터 연동**을 더한 버전입니다 — BLE와 Classic 두 경로로 붙고, 상단 HUD에 배터리 전압·냉각수를 띄웁니다(아래 4.20 절).
 4.21은 상단 HUD를 사용자가 확정한 **F1 스타일 바로 다시 그린** 버전입니다 — 8칸 계기(전압·냉각수·엔진오일·미션오일·부스트·DPF·연비·연료), BMW M 배지, 기어, 속도·RPM 7세그먼트와 네온 게이지, 그리고 BMW UDS로 읽는 미션·DPF 값까지 한 줄에 들어갑니다(아래 4.21 절).
 상단 바·하단 바를 없애고 **화면 전체를 두 개의 분할 창**, 왼쪽에 **56dp 슬림 독**만 남겼습니다.
+
+## 5.0 — 세 화면: iDrive 8.5 홈 · M Sport 클러스터 · v4.21 분할
+
+사용자 요청(2026-12-03~04): iDrive 8.5 Zero-Layer 홈(네이버 지도 배경)과 M View 클러스터를 더하고,
+기존 v4.21 분할 화면을 그대로 남긴 채 **레일·독 버튼 하나로 세 화면을 오가게** 한다.
+`versionCode 31`, `versionName 5.0`(실차용 `5.0-systemuid`). v4.21은 `v4.21` 태그로 보존했다.
+
+### 1) 세 화면
+
+| 모드 | 내용 |
+|---|---|
+| `IDRIVE_HOME` (기본 시작) | 네이버 지도 가상 디스플레이(`x 480…2560`, 전체 높이) + 좌측 스크림 페이드, 좌측 QuickSelect 카드 3장(OBD 6칸·미디어·주행), 우측 상단 시계/GEAR/SPEED/RPM 카드, 상단 중앙 턴바이턴 카드, 하단 퀵바 5개 |
+| `SPORT_CLUSTER` | 좌 `SPEED` 리본 게이지(`0~260`)·우 `RPM` 리본 게이지(`0~5.5`)·중앙 `GEAR / ZF 8HP` + 2×3 텔레메트리 카드·좌하 `TORQUE/POWER`·우하 `BOOST/ECONOMY`·하단 미디어 바 |
+| `SPLIT` | v4.21 그대로(상단 F1 바 + 독 + 좌우 분할). 독 위에 `iD`·`M` 버튼만 추가 |
+
+시작 화면은 설정 > 시작 화면에서 고른다. 레일(홈·분할·내비·카·앱·설정)은 폭 104px, 라벨은 굵은
+Orbitron + `textSkewX -0.15`로 실차에서 한눈에 읽히게 했고, 아이콘·라벨은 `FontMetrics`로 슬롯
+정중앙에 놓는다.
+
+### 2) 홈 화면
+
+* 지도는 **진짜 앱**이다: `HomeMapDisplay`가 분할 화면과 같은 `DisplayHost`(platform/Shizuku/local)로
+  `TRUSTED` 가상 디스플레이를 만들어 `TextureView`에 그린다. 새 Surface = 새 디스플레이(v4.5 규칙).
+* 지도 왼쪽은 `#FF0A0E16 → 투명` 가로 그라데이션 스크림으로 카드 뒤에서 사라진다(`x 480…920`).
+* 상단 위젯 우측 상단의 `///M` 마크는 `hud_m_only.png` — 사용자의 `hud_top_bar.png`에서 **원형 마크와
+  `BMW Motorsport` 글자만 빼고** 삼색 사선 + M 레터링만 크롭하고 검정 배경만 투명화한 것이다.
+* 턴바이턴: `NavigationListenerService`가 `com.nhn.android.nmap`의 진행 중 알림(extras + RemoteViews
+  `setText`)에서 거리·안내문·방향·신호등 남은 초를 읽어 `NaviState`로 발행하고, 홈의 상단 중앙 카드가
+  안내 중일 때만 표시한다. 신호등은 1초 카운트다운(`lightAt` + `elapsedRealtime`).
+  SystemUID 빌드는 시작 시 `enabled_notification_listeners`에 스스로 등록을 시도하고, 안 되면 설정의
+  버튼으로 시스템 목록을 연다.
+* 미디어 카드는 `MediaSessionManager`의 실제 세션(앨범아트·곡·진행바·`<<`/`||`/`>>`)을 `MN-Media`
+  스레드에서 1초마다 읽는다.
+
+### 3) M 클러스터
+
+* **리본 게이지**: 칸칸이 막대가 아니라 바깥/안쪽 두 폴리라인(`out`, `inn`)으로 만든 연속 띠다.
+  바깥 실버 프레임 + 끝단 윙 라인만 그리고, 내부는 띠 축을 따라 시안→블루→퍼플→레드(SPEED),
+  시안→블루→앰버→레드(RPM) 그라데이션이 채워지며 안쪽으로 `alpha = 215·(1-w)^1.65`로 녹아든다.
+  현재 값에는 **비스듬한 BMW M 레드 레이저 바늘**(글로우 + 코어 + 팁 핫스팟)이 선다.
+  눈금 숫자는 띠 안쪽(`w ≈ 0.42`)에 있고, 바늘과 같은 `value/max` 선형 보간을 쓴다.
+  눈금을 지나칠 때마다 260ms 동안 그 숫자가 **1.0× → 1.75× → 1.0×** 로 커졌다 돌아오며 네온 색으로
+  번쩍인다(스윕 세레모니 중에도, 주행 중에도).
+* 중앙: `GEAR / ZF 8HP` + 2열×3행 각진 카드(`COOLANT TEMP`·`DPF STATUS`·`ENGINE OIL`·`BATTERY`·
+  `ATF (8HP)`·`FUEL LEVEL`) + 11칸 세그먼트. 차량 사진은 넣지 않는다(사용자가 v7 레이아웃 선택).
+* 좌하 카드에 `TORQUE`(Nm)·`POWER`(HP) — 530d 토크 곡선(1,500~3,000rpm 560Nm)에서 추정하고
+  `hp = Nm×rpm/7127`로 서로 어긋나지 않게 계산한다. 우하 카드는 `BOOST`·`ECONOMY`.
+* 상단 M View 바: `hud_m_only.png` + `BMW 530d GT / F07` + 12칸 시프트 라이트 + 시계.
+
+### 4) 전환 연출
+
+`HOME ↔ CAR` 전환은 320ms `PathInterpolator(0.22, 1, 0.36, 1)` 크로스페이드 + 슬라이드/스케일,
+상단에 **M 3색 광선**(`MTransitionSweep`)이 스쳐 지나가고, 카드는 340ms 스태거로 밀려 들어온다.
+클러스터에 들어갈 때는 게이지가 0에서 현재 값까지 450ms 스윕한다. **분할 화면은 크로스페이드만**
+한다(살아 있는 가상 디스플레이의 Surface를 움직이면 v4.5 규칙에 걸린다). 나갈 때 `INVISIBLE`로만
+두고 detached 하지 않는다.
+
+### 5) 미리보기 렌더
+
+`app/src/test/.../PreviewRenderTest.kt`가 Robolectric(네이티브 Skia) 위에서 두 화면을 실제
+2560×720으로 그리고 `build/previews/`에 PNG로 남긴다 — 코드와 같은 경로로 그린 그림이다.
+
+    gradle testSystemuidDebugUnitTest --tests '*PreviewRenderTest*'
+
+이 작업 환경에는 에뮬레이터/시스템 이미지가 없어, 화면 렌더는 이 방식으로 확인한다.
 
 ## 4.21 — F1 스타일 상단 HUD: 8칸 계기 · 기어 · 속도/RPM 게이지
 

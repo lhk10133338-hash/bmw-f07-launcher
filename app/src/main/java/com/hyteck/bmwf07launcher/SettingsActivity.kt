@@ -21,6 +21,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import com.hyteck.bmwf07launcher.data.AppRepository
 import com.hyteck.bmwf07launcher.data.Preset
+import com.hyteck.bmwf07launcher.data.LauncherMode
 import com.hyteck.bmwf07launcher.data.Settings
 import com.hyteck.bmwf07launcher.engine.Privileges
 import com.hyteck.bmwf07launcher.obd.ObdLog
@@ -30,6 +31,7 @@ import com.hyteck.bmwf07launcher.util.ScaledActivity
 import com.hyteck.bmwf07launcher.databinding.ActivitySettingsBinding
 import com.hyteck.bmwf07launcher.databinding.ItemPresetEditBinding
 import com.hyteck.bmwf07launcher.service.LauncherAccessibilityService
+import com.hyteck.bmwf07launcher.service.NotificationAccess
 import com.hyteck.bmwf07launcher.shizuku.ShizukuBridge
 import com.hyteck.bmwf07launcher.ui.AppPickerDialog
 import com.hyteck.bmwf07launcher.ui.HudReading
@@ -165,6 +167,8 @@ class SettingsActivity : ScaledActivity() {
         binding.btnBack.setOnClickListener { finish() }
 
         setupStart()
+        setupMode()
+        setupNaviAccess()
         setupTheme()
         setupEngine()
         setupShizuku()
@@ -271,6 +275,51 @@ class SettingsActivity : ScaledActivity() {
             settings.introBuiltin = true
             updateVideoName()
             toast("내장 M 인트로를 부팅 로고로 사용합니다")
+        }
+    }
+
+    /**
+     * v5.0 — the screen the launcher opens with: iDrive home (default), the v4.21 split screen, or
+     * the M Sport cluster. Written to [Settings.startMode]; the running screen is not changed here,
+     * it is the choice for the next start.
+     */
+    /**
+     * v5.0 — the notification listener behind the home screen's turn-by-turn card.
+     *
+     * The status line says whether Naver Map's notifications may be read; the button opens the
+     * system list where the driver turns it on. On the platform-signed SystemUID build the
+     * launcher already put itself on that list at start-up, so the line reports it as allowed and
+     * the button is only a way back if the firmware reset it.
+     */
+    private fun setupNaviAccess() {
+        fun refresh() {
+            val on = NotificationAccess.isEnabled(this)
+            binding.naviAccessStatus.setText(
+                if (on) R.string.navi_access_on else R.string.navi_access_off
+            )
+            binding.btnNaviAccess.isEnabled = !on
+            binding.btnNaviAccess.alpha = if (on) 0.45f else 1f
+        }
+        refresh()
+        binding.btnNaviAccess.setOnClickListener {
+            if (!NotificationAccess.tryEnableSilently(this)) {
+                NotificationAccess.openSettings(this)
+            }
+            binding.root.postDelayed({ refresh() }, 600L)
+        }
+    }
+
+    private fun setupMode() {
+        val mode = LauncherMode.of(settings.startMode)
+        binding.rbModeIdrive.isChecked = mode == LauncherMode.IDRIVE_HOME
+        binding.rbModeSplit.isChecked = mode == LauncherMode.SPLIT
+        binding.rbModeSport.isChecked = mode == LauncherMode.SPORT
+        binding.modeGroup.setOnCheckedChangeListener { _, checkedId ->
+            settings.startMode = when (checkedId) {
+                R.id.rbModeSplit -> Settings.MODE_SPLIT
+                R.id.rbModeSport -> Settings.MODE_SPORT
+                else -> Settings.MODE_IDRIVE_HOME
+            }
         }
     }
 

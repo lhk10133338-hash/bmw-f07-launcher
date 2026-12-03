@@ -175,6 +175,19 @@ class Settings(context: Context) {
         get() = prefs.getString(KEY_OBD_TRANSPORT, null)
         set(value) = putString(KEY_OBD_TRANSPORT, value)
 
+    /**
+     * v5.0: the screen the launcher opens with, and returns to after the app drawer or the
+     * settings — `idrive` (the iDrive 8.5 home, the default the user asked for), `split` (the
+     * v4.21 split screen) or `sport` (the M Sport cluster).
+     *
+     * The rail and the dock's `iD`/`M` buttons switch the running screen; this value is only the
+     * start choice, so switching to the cluster for a moment does not change where the launcher
+     * comes up next time.
+     */
+    var startMode: String
+        get() = prefs.getString(KEY_START_MODE, MODE_IDRIVE_HOME) ?: MODE_IDRIVE_HOME
+        set(value) = putString(KEY_START_MODE, value)
+
     var introEnabled: Boolean
         get() = prefs.getBoolean(KEY_INTRO, true)
         set(value) = write { it.putBoolean(KEY_INTRO, value) }
@@ -326,6 +339,11 @@ class Settings(context: Context) {
         const val ENGINE_SYSTEM = "system"
         const val ENGINE_VIRTUAL = "virtual"
 
+        /** v5.0 start screens — the values of [com.hyteck.bmwf07launcher.data.LauncherMode]. */
+        const val MODE_SPLIT = "split"
+        const val MODE_IDRIVE_HOME = "idrive"
+        const val MODE_SPORT = "sport"
+
         /** 완전블랙: pure `#000000`, rectangular panes, no seam. */
         const val THEME_BLACK = 0
 
@@ -347,6 +365,7 @@ class Settings(context: Context) {
 
         private const val PREFS_NAME = "bmw_launcher_settings"
         private const val KEY_ENGINE = "engine"
+        private const val KEY_START_MODE = "start_mode"
         private const val KEY_ENGINE_MIGRATED_V3 = "engine_migrated_v3"
         private const val KEY_ENGINE_MIGRATED_V4 = "engine_migrated_v4"
         private const val KEY_RATIO = "ratio"

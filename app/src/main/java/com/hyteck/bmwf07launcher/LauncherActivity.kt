@@ -23,8 +23,11 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.PathInterpolator
+import android.widget.FrameLayout
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -34,8 +37,15 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import com.hyteck.bmwf07launcher.data.AppInfo
 import com.hyteck.bmwf07launcher.data.AppRepository
+import com.hyteck.bmwf07launcher.data.LauncherMode
 import com.hyteck.bmwf07launcher.data.Preset
 import com.hyteck.bmwf07launcher.data.Settings
+import com.hyteck.bmwf07launcher.engine.HomeMapDisplay
+import com.hyteck.bmwf07launcher.navi.NaviState
+import com.hyteck.bmwf07launcher.service.NotificationAccess
+import com.hyteck.bmwf07launcher.media.NowPlaying
+import com.hyteck.bmwf07launcher.ui.MTransitionSweep
+import com.hyteck.bmwf07launcher.ui.ModeRail
 import com.hyteck.bmwf07launcher.util.ScaledActivity
 import com.hyteck.bmwf07launcher.databinding.ActivityLauncherBinding
 import com.hyteck.bmwf07launcher.databinding.DockPresetBinding
@@ -58,6 +68,9 @@ import com.hyteck.bmwf07launcher.util.applyImmersive
 import com.hyteck.bmwf07launcher.util.dp
 import com.hyteck.bmwf07launcher.util.setOnLongPressAction
 import com.hyteck.bmwf07launcher.util.toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * CarCar-Launcher style home screen:
@@ -209,6 +222,9 @@ class LauncherActivity : ScaledActivity() {
         val mixerLive: Boolean
     )
     private val restoreRunnable = Runnable {
+        // v5.0: a return from the settings / drawer only restores the panes while the split
+        // screen is the screen in front; the home and the cluster bring it back themselves.
+        if (mode != LauncherMode.SPLIT) return@Runnable
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@Runnable
         if (suppressAutoRestore) return@Runnable
         if (!sessionStarted) return@Runnable
@@ -262,12 +278,47 @@ class LauncherActivity : ScaledActivity() {
     /** v4.20: the OBD snapshot is already posted on the main thread by [ObdManager]. */
     private val obdListener: (ObdStatus) -> Unit = { status -> onObdStatus(status) }
 
+    // ------------------------------------------------------------ modes (v5.0)
+
+    /**
+     * v5.0: the screen the launcher is showing right now — the v4.21 split, the iDrive 8.5 home or
+     * the M Sport cluster. [Settings.startMode] chooses which one it opens with; the rail and the
+     * dock's `iD`/`M` buttons change it while running.
+     */
+    private var mode: LauncherMode = LauncherMode.IDRIVE_HOME
+
+    /** The live Naver Map on the home screen; null until the home screen first comes up. */
+    private var mapDisplay: HomeMapDisplay? = null
+
+    /** The real `MediaSession` behind the home screen's media card and the cluster's media bar. */
+    private var nowPlaying: NowPlaying? = null
+
+    /** The M beam that runs along the top edge whenever the screen changes (v5.0). */
+    private lateinit var sweep: MTransitionSweep
+
+    /** `AM 1:03` for the two v5.0 screens (the split screen keeps [TopHud]'s own clock). */
+    private val modeClockFormat = SimpleDateFormat("a h:mm", Locale.US)
+
+    private val modeClockTick = object : Runnable {
+        override fun run() {
+            updateModeClocks()
+            handler.postDelayed(this, MODE_CLOCK_MS)
+        }
+    }
+
     private fun onObdStatus(status: ObdStatus) {
         if (!::settings.isInitialized) return
         // v4.21: the whole F1 bar is fed from one snapshot. Without a reading — OBD off, the HUD
         // switch off, the dongle unplugged — the bar is handed an empty reading and draws its own
         // `--` values, so the layout is the same in every state.
-        hud?.setReading(if (settings.obdHud) status.toHudReading() else HudReading())
+        val reading = if (settings.obdHud) status.toHudReading() else HudReading()
+        hud?.setReading(reading)
+        if (::binding.isInitialized) {
+            // v5.0: one reading, three screens — the same immutable snapshot (v4.21's single
+            // MN-OBD poll) paints the split bar, the home cards and the cluster.
+            binding.homeLayer.setReading(reading)
+            binding.sportLayer.setReading(reading)
+        }
     }
 
     private val dockHideRunnable = Runnable { setDockHidden(true, persist = false) }
@@ -319,8 +370,32 @@ class LauncherActivity : ScaledActivity() {
         updateEmptyStates()
         setDockHidden(settings.dockHidden, persist = false)
 
+        // v5.0: which of the three screens this drive starts on. The split screen's apps are
+        // only started when it is really shown (see startSessionIfSplit) — a boot that opens on
+        // the iDrive home must not also cold-start a navigation app and a player behind it.
+        mode = LauncherMode.of(settings.startMode)
+        setupModeScreens()
+        sweep = MTransitionSweep(this).also { beam ->
+            binding.root.addView(
+                beam,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(10),
+                    Gravity.TOP
+                )
+            )
+        }
+        applyModeVisibility(mode, animate = false)
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                // v5.0: the cluster steps back to the home screen; the home is a home screen
+                // and stays (a car launcher does not leave the screen on back).
+                if (mode == LauncherMode.SPORT) {
+                    setMode(LauncherMode.IDRIVE_HOME)
+                    return
+                }
+                if (mode != LauncherMode.SPLIT) return
                 if (leftPanel.isOpen || rightPanel.isOpen) {
                     closePanePanels()
                     return
@@ -337,11 +412,315 @@ class LauncherActivity : ScaledActivity() {
             if (settings.introEnabled && savedInstanceState == null) {
                 playIntro()
             } else {
-                startSession()
+                startSessionIfSplit()
             }
         }
         if (!introShowing) showHud()
         scheduleDockHide()
+    }
+
+    // ---------------------------------------------------------------- modes (v5.0)
+
+    /**
+     * Wires the two new screens and the media watcher once, on the activity's own thread.
+     *
+     * Nothing here touches a virtual display: the split screen's engine is built as before, and
+     * the home screen's map display is only made when the home screen is really shown.
+     */
+    private fun setupModeScreens() {
+        val home = binding.homeLayer
+        home.onRailPick = { item -> onRailPick(item) }
+        home.onQuickLaunch = { quick -> onQuickLaunch(quick) }
+        home.onDriveMode = { setMode(LauncherMode.SPORT) }
+        home.onMediaToggle = { nowPlaying?.toggle() }
+        home.onMediaNext = { nowPlaying?.next() }
+        home.onMediaPrevious = { nowPlaying?.previous() }
+        home.onOpenPlayer = { openPlayer() }
+
+        val sport = binding.sportLayer
+        sport.onRailPick = { item -> onRailPick(item) }
+
+        nowPlaying = NowPlaying(this).also { source ->
+            source.onChanged = { snapshot ->
+                binding.homeLayer.setNowPlaying(snapshot)
+                binding.sportLayer.setNowPlaying(snapshot)
+            }
+        }
+
+        home.setReading(HudReading())
+        sport.setReading(HudReading())
+        updateModeClocks()
+
+        // v5.0: Naver Map's navigation notification is parsed by NavigationListenerService and
+        // published here; the home screen's top-centre card is the only reader.
+        NaviState.observe { state -> binding.homeLayer.setNaviState(state) }
+
+        // v5.0: on the platform-signed build the launcher may put its own listener on the enabled
+        // list; elsewhere the settings screen opens the system list once.
+        Thread {
+            runCatching { NotificationAccess.tryEnableSilently(this) }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun onRailPick(item: ModeRail.Item) {
+        when (item) {
+            ModeRail.Item.HOME -> setMode(LauncherMode.IDRIVE_HOME)
+            ModeRail.Item.SPLIT -> setMode(LauncherMode.SPLIT)
+            ModeRail.Item.NAVI -> {
+                // The live map is the home screen's own rectangle; "NAVI" brings it forward
+                // rather than starting a second Naver Map, which would speak twice.
+                setMode(LauncherMode.IDRIVE_HOME)
+                handler.postDelayed({ mapDisplay?.ensureRunning() }, 350L)
+            }
+            ModeRail.Item.CAR -> setMode(LauncherMode.SPORT)
+            ModeRail.Item.APPS -> openDrawer()
+            ModeRail.Item.SET -> openSettings()
+        }
+    }
+
+    private fun onQuickLaunch(quick: com.hyteck.bmwf07launcher.ui.IdriveHomeView.Quick) {
+        if (quick == com.hyteck.bmwf07launcher.ui.IdriveHomeView.Quick.NAVER) {
+            val display = mapDisplay
+            if (display == null) {
+                toast(getString(R.string.mode_navi_missing))
+            } else {
+                display.ensureRunning()
+            }
+            return
+        }
+        val pkg = resolveChip(quick.key)
+        if (pkg == null) {
+            toast("${quick.label} — ${getString(R.string.app_missing)}")
+            return
+        }
+        val intent = repo.launchIntent(pkg) ?: return
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            toast("${quick.label} — ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** The five quick-bar entries; `bimmerlink` and `dashboard` are found by name. */
+    private fun resolveChip(key: String): String? = when (key) {
+        "nmap" -> repo.resolveKey("nmap")?.packageName
+        "flo" -> repo.resolveKey("flo")?.packageName
+        "youtube" -> repo.resolveKey("revanced")?.packageName
+        "bimmerlink" -> apps.firstOrNull {
+            it.packageName.contains("bimmerlink", true) || it.label.contains("bimmerlink", true)
+        }?.packageName
+        "dashboard" -> apps.firstOrNull {
+            it.packageName.contains("dashboard", true) || it.label.contains("dashboard", true) ||
+                it.label.contains("대시보드") || it.packageName.contains("cardash", true)
+        }?.packageName
+        else -> null
+    }
+
+    private fun openPlayer() {
+        val pkg = nowPlaying?.current()?.packageName?.takeIf { it.isNotBlank() }
+            ?: settings.musicPackage
+            ?: return
+        val intent = repo.launchIntent(pkg) ?: return
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(intent) }
+    }
+
+    /**
+     * Shows one of the three screens (v5.0).
+     *
+     * Leaving the split screen freezes both panes instead of letting them draw behind an invisible
+     * layer; leaving the home screen releases the map's display, because a second Naver Map would
+     * be started in a split pane on the next switch and both would speak (the user's report of
+     * 2026-11-27). Coming back rebuilds each of them on its own terms.
+     */
+    private fun setMode(next: LauncherMode, initial: Boolean = false) {
+        val previous = mode
+        if (next == previous && !initial) return
+        mode = next
+
+        if (previous == LauncherMode.SPLIT && next != LauncherMode.SPLIT) suspendSplitPanes()
+        if (previous == LauncherMode.IDRIVE_HOME && next != LauncherMode.IDRIVE_HOME) {
+            mapDisplay?.stop()
+            nowPlaying?.stop()
+            handler.removeCallbacks(modeClockTick)
+        }
+        if (previous == LauncherMode.SPORT && next != LauncherMode.SPORT) {
+            handler.removeCallbacks(modeClockTick)
+        }
+
+        applyModeVisibility(next)
+
+        when (next) {
+            LauncherMode.SPLIT -> enterSplit()
+            LauncherMode.IDRIVE_HOME -> enterHome()
+            LauncherMode.SPORT -> enterSport()
+        }
+        Log.i(TAG, "mode ${previous.stored} -> ${next.stored}")
+    }
+
+    /**
+     * Brings one screen in front of the others.
+     *
+     * v5.0 transition (the user's 2026-12-04 request): the M beam sweeps the top edge, the
+     * incoming screen arrives with a 300 ms `PathInterpolator(0.22, 1, 0.36, 1)` fade and a short
+     * slide, and the outgoing one crossfades away. The **split screen only ever crossfades** — it
+     * is two live virtual displays in `TextureView`s, and this unit's SurfaceFlinger draws only on
+     * the surface a display was created against (v4.5), so it is never translated or scaled; its
+     * panes are frozen first by [suspendSplitPanes]. Nothing is detached: the split layer stays
+     * `INVISIBLE` (not `GONE`) while another screen is in front, so its surfaces survive the
+     * switch.
+     */
+    private fun applyModeVisibility(next: LauncherMode, animate: Boolean = true) {
+        binding.dockEdge.visibility =
+            if (next == LauncherMode.SPLIT && dockHidden) View.VISIBLE else View.GONE
+        binding.homeLayer.setRailSelected(
+            if (next == LauncherMode.IDRIVE_HOME) ModeRail.Item.HOME else null
+        )
+        binding.sportLayer.setRailSelected(
+            if (next == LauncherMode.SPORT) ModeRail.Item.CAR else null
+        )
+
+        val incoming: View = when (next) {
+            LauncherMode.SPLIT -> binding.splitLayer
+            LauncherMode.IDRIVE_HOME -> binding.homeLayer
+            LauncherMode.SPORT -> binding.sportLayer
+        }
+        val layers = listOf(binding.splitLayer, binding.homeLayer, binding.sportLayer)
+        val outgoing = layers.filter { it !== incoming && it.visibility == View.VISIBLE }
+
+        val crossfade = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+        if (!animate) {
+            layers.forEach {
+                it.animate().cancel()
+                it.alpha = 1f
+                it.translationX = 0f
+                it.scaleX = 1f
+                it.scaleY = 1f
+            }
+            binding.splitLayer.visibility =
+                if (next == LauncherMode.SPLIT) View.VISIBLE else View.INVISIBLE
+            binding.homeLayer.visibility =
+                if (next == LauncherMode.IDRIVE_HOME) View.VISIBLE else View.GONE
+            binding.sportLayer.visibility =
+                if (next == LauncherMode.SPORT) View.VISIBLE else View.GONE
+            return
+        }
+
+        incoming.animate().cancel()
+        incoming.visibility = View.VISIBLE
+        incoming.alpha = 0f
+        val slide = if (incoming === binding.splitLayer) 0f else 46f
+        incoming.translationX = slide
+        incoming.scaleX = if (slide == 0f) 1f else 0.988f
+        incoming.scaleY = incoming.scaleX
+        incoming.animate()
+            .alpha(1f)
+            .translationX(0f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(300L)
+            .setInterpolator(crossfade)
+            .start()
+
+        outgoing.forEach { view ->
+            view.animate().cancel()
+            view.animate()
+                .alpha(0f)
+                .setDuration(220L)
+                .setInterpolator(crossfade)
+                .withEndAction {
+                    if (view !== incomingFor(mode)) {
+                        // `INVISIBLE`, not `GONE`, for the split screen: a detached `TextureView`
+                        // loses its surface (v4.5). The home and the cluster can go.
+                        view.visibility =
+                            if (view === binding.splitLayer) View.INVISIBLE else View.GONE
+                    }
+                    view.alpha = 1f
+                    view.translationX = 0f
+                    view.scaleX = 1f
+                    view.scaleY = 1f
+                }
+                .start()
+        }
+
+        sweep.play()
+    }
+
+    private fun incomingFor(target: LauncherMode): View = when (target) {
+        LauncherMode.SPLIT -> binding.splitLayer
+        LauncherMode.IDRIVE_HOME -> binding.homeLayer
+        LauncherMode.SPORT -> binding.sportLayer
+    }
+
+    private fun suspendSplitPanes() {
+        if (leftPanel.isOpen || rightPanel.isOpen) closePanePanels()
+        handler.removeCallbacks(restoreRunnable)
+        engine?.setPaneVisible(Side.LEFT, false)
+        engine?.setPaneVisible(Side.RIGHT, false)
+    }
+
+    private fun enterSplit() {
+        engine?.setPaneVisible(Side.LEFT, true)
+        engine?.setPaneVisible(Side.RIGHT, true)
+        showHud()
+        if (!sessionStarted) {
+            // First visit to the split screen this run: the panes come up now, not at the boot.
+            restoreSession()
+            updateEmptyStates()
+            startSession()
+            scheduleBounds(commit = true)
+        } else {
+            scheduleRestore()
+            scheduleBounds(commit = true)
+        }
+        scheduleDockHide()
+    }
+
+    private fun enterHome() {
+        val home = binding.homeLayer
+        home.setRailSelected(ModeRail.Item.HOME)
+        home.playEntrance()
+        updateModeClocks()
+        nowPlaying?.start()
+        home.setNowPlaying(nowPlaying?.current())
+        home.post {
+            if (mode != LauncherMode.IDRIVE_HOME || isFinishing || isDestroyed) return@post
+            val display = mapDisplay ?: HomeMapDisplay(
+                this,
+                home.mapTexture,
+                { displayId, event -> touchRouter.handle(displayId, event) },
+                { state, note -> home.setMapNote(note) },
+                { home.setMapLive(true) }
+            ).also { mapDisplay = it }
+            display.start()
+        }
+        handler.removeCallbacks(modeClockTick)
+        handler.postDelayed(modeClockTick, MODE_CLOCK_MS)
+    }
+
+    private fun enterSport() {
+        binding.sportLayer.setRailSelected(ModeRail.Item.CAR)
+        binding.sportLayer.playEntrance()
+        binding.sportLayer.playGauges()
+        updateModeClocks()
+        nowPlaying?.start()
+        binding.sportLayer.setNowPlaying(nowPlaying?.current())
+        handler.removeCallbacks(modeClockTick)
+        handler.postDelayed(modeClockTick, MODE_CLOCK_MS)
+    }
+
+    /** The split screen's apps start only when the split screen is really shown (v5.0). */
+    private fun startSessionIfSplit() {
+        if (mode != LauncherMode.SPLIT) return
+        startSession()
+    }
+
+    private fun updateModeClocks() {
+        if (!::binding.isInitialized) return
+        val clock = modeClockFormat.format(Date())
+        binding.homeLayer.setClock(clock)
+        binding.sportLayer.setClock(clock)
     }
 
     // ------------------------------------------------------------------ dock
@@ -373,6 +752,9 @@ class LauncherActivity : ScaledActivity() {
         binding.dockSave.setOnClickListener { saveCurrentPreset() }
         binding.dockHide.setOnClickListener { setDockHidden(true, persist = true) }
         binding.dockEdge.setOnClickListener { setDockHidden(false, persist = true) }
+        // v5.0: one touch out of the split screen into either new screen.
+        binding.dockModeHome.setOnClickListener { setMode(LauncherMode.IDRIVE_HOME) }
+        binding.dockModeSport.setOnClickListener { setMode(LauncherMode.SPORT) }
     }
 
     /**
@@ -1849,6 +2231,9 @@ class LauncherActivity : ScaledActivity() {
         if (repo.installedOrNull(pkg) == null) {
             toast(getString(R.string.app_missing))
         } else {
+            // v5.0: an app addressed to a pane (the app drawer's pick) means the split screen is
+            // the one that has to be in front.
+            if (mode != LauncherMode.SPLIT) setMode(LauncherMode.SPLIT)
             applySide(side, pkg)
         }
         intent.removeExtra(EXTRA_PACKAGE)
@@ -2038,6 +2423,12 @@ class LauncherActivity : ScaledActivity() {
     override fun onDestroy() {
         cancelAutoPlay()
         closeBrowser()
+        handler.removeCallbacks(modeClockTick)
+        NaviState.observe(null)
+        mapDisplay?.release()
+        mapDisplay = null
+        nowPlaying?.release()
+        nowPlaying = null
         try {
             controlThread?.quitSafely()
         } catch (t: Throwable) {
@@ -2239,7 +2630,7 @@ class LauncherActivity : ScaledActivity() {
                 binding.introLayer.alpha = 1f
                 if (!isFinishing && !isDestroyed) {
                     showHud()
-                    startSession()
+                    startSessionIfSplit()
                     scheduleBounds(commit = true)
                 }
             }
@@ -2262,6 +2653,9 @@ class LauncherActivity : ScaledActivity() {
         private const val RETURN_MIN_GAP_MS = 700L
 
         private const val SESSION_START_DELAY_MS = 140L
+
+        /** v5.0: how often the two new screens re-read the clock (same pace as [TopHud]). */
+        private const val MODE_CLOCK_MS = 5_000L
 
         /**
          * v4.19 auto play: the player is watched, not timed.

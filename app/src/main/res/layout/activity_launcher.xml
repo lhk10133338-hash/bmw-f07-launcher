@@ -9,6 +9,16 @@
          HudBarView here and gives this slot the bar's height). Everything below — the slim dock
          and the two panes — is laid out under it, so not one pixel of a pane can sit behind the
          bar. The bar itself takes no touch; the panes' own routes are unaffected. -->
+    <!-- v5.0: the three screens are layers of the same window. `splitLayer` is the v4.21 screen
+         exactly as it was (nothing inside it changed); `homeLayer` and `sportLayer` are the two
+         new screens. Only one of them is VISIBLE at a time; a layer that is left keeps its views
+         (and, for the split screen, its virtual displays frozen) so coming back does not have to
+         build anything again. -->
+    <FrameLayout
+        android:id="@+id/splitLayer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
     <LinearLayout
         android:id="@+id/column"
         android:layout_width="match_parent"
@@ -40,6 +50,47 @@
             android:background="@drawable/bg_dock"
             android:gravity="center_horizontal"
             android:orientation="vertical">
+
+            <!-- v5.0: one-touch mode switch out of the split screen. `iD` opens the iDrive 8.5
+                 home, `M` the M Sport cluster; the rail inside those two screens brings the
+                 split back. Kept at the top of the dock so a preset tile never moves. -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/dockModeHome"
+                    android:layout_width="44dp"
+                    android:layout_height="24dp"
+                    android:layout_gravity="center_horizontal"
+                    android:background="@drawable/bg_dock_button"
+                    android:clickable="true"
+                    android:contentDescription="@string/mode_idrive"
+                    android:focusable="false"
+                    android:focusableInTouchMode="false"
+                    android:gravity="center"
+                    android:text="iD"
+                    android:textColor="#FF9BC9E4"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/dockModeSport"
+                    android:layout_width="44dp"
+                    android:layout_height="24dp"
+                    android:layout_gravity="center_horizontal"
+                    android:layout_marginTop="2dp"
+                    android:background="@drawable/bg_dock_button"
+                    android:clickable="true"
+                    android:contentDescription="@string/mode_sport"
+                    android:focusable="false"
+                    android:focusableInTouchMode="false"
+                    android:gravity="center"
+                    android:text="M"
+                    android:textColor="#FFFF9A5C"
+                    android:textSize="11sp" />
+            </LinearLayout>
 
             <ScrollView
                 android:id="@+id/presetScroll"
@@ -318,6 +369,24 @@
     </LinearLayout>
 
     </LinearLayout>
+
+    </FrameLayout>
+
+    <!-- v5.0: BMW iDrive 8.5 zero-layer home. The live map is a TextureView this view owns; the
+         rectangle it is laid out in (x 876…2560, below the 96 px clock/speed strip) is where its
+         virtual display is created, so nothing of the launcher covers the map. -->
+    <com.hyteck.bmwf07launcher.ui.IdriveHomeView
+        android:id="@+id/homeLayer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
+    <!-- v5.0: M Sport cluster. -->
+    <com.hyteck.bmwf07launcher.ui.SportClusterView
+        android:id="@+id/sportLayer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
 
     <!-- Edge handle: only while the dock is hidden. -->
     <FrameLayout

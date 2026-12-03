@@ -195,6 +195,23 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
         </service>
+
+        <!--
+          v5.0: Naver Map's navigation notification, read for the home screen's turn-by-turn card
+          (service/NavigationListenerService.kt). The platform only binds this service once the
+          driver has allowed notification access; the SystemUID build writes that grant itself at
+          start-up where the firmware allows it, and the settings screen opens the system list with
+          one button otherwise.
+        -->
+        <service
+            android:name=".service.NavigationListenerService"
+            android:exported="true"
+            android:label="@string/navi_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

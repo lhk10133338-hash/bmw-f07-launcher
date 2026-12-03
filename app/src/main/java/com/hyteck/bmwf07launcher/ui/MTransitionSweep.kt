@@ -1,0 +1,82 @@
+package com.hyteck.bmwf07launcher.ui
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
+import android.view.View
+import android.view.animation.PathInterpolator
+
+/**
+ * v5.0 — the BMW M light that runs along the top edge when the screen changes (2026-12-04).
+ *
+ * A thin beam of the three M colours (cyan → dark blue → red) sweeps from the left edge to the
+ * right in about 300 ms as the outgoing screen gives way to the incoming one. It is a purely
+ * decorative overlay: not clickable, not focusable, and it draws nothing at all between
+ * transitions, so it costs the launcher one empty `onDraw` and no touch.
+ */
+class MTransitionSweep(context: Context) : View(context) {
+
+    /** 0 while idle; 0..1 while the beam travels. */
+    private var progress = -1f
+    private var animator: ValueAnimator? = null
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val beam = 620f
+
+    init {
+        setWillNotDraw(false)
+        isClickable = false
+        isFocusable = false
+        isFocusableInTouchMode = false
+        alpha = 0f
+    }
+
+    /** Runs the beam once. Safe to call while one is already running. */
+    fun play() {
+        animator?.cancel()
+        progress = 0f
+        alpha = 1f
+        invalidate()
+        animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 320L
+            interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            addUpdateListener {
+                progress = it.animatedValue as Float
+                invalidate()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    progress = -1f
+                    alpha = 0f
+                    invalidate()
+                }
+            })
+            start()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (progress < 0f || width < 8) return
+        val w = width.toFloat()
+        val height = height.toFloat()
+        val head = -beam + progress * (w + beam * 2f)
+        val stops = intArrayOf(
+            0x0000A0C8,
+            0xFF00A0C8.toInt(),
+            0xFF16588E.toInt(),
+            0xFFE4002B.toInt(),
+            0x00E4002B
+        )
+        paint.shader = LinearGradient(
+            head - beam, 0f, head, 0f,
+            stops, null, Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, w, height, paint)
+        paint.shader = null
+    }
+}

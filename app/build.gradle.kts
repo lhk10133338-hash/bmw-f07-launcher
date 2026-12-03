@@ -25,8 +25,8 @@ android {
         applicationId = "com.hyteck.bmwf07launcher"
         minSdk = 26
         targetSdk = 34
-        versionCode = 30
-        versionName = "4.21"
+        versionCode = 31
+        versionName = "5.0"
     }
 
     /**
@@ -85,6 +85,31 @@ android {
         aidl = true
     }
 
+    tasks.withType<Test>().configureEach {
+        // The Robolectric runtime jar (android-all-instrumented) is fetched into the build
+        // directory; the default location resolves to an unwritable "?" path here.
+        systemProperty(
+            "robolectric.dependency.dir",
+            layout.buildDirectory.dir("robolectric").get().asFile.absolutePath
+        )
+        // /tmp on this machine is a 128 MB tmpfs, which is too small for the native runtime
+        // extraction; keep the test's temp files beside the build output instead.
+        systemProperty(
+            "java.io.tmpdir",
+            layout.buildDirectory.dir("test-tmp").get().asFile.absolutePath
+        )
+        val tmp = layout.buildDirectory.dir("test-tmp").get().asFile
+        doFirst { tmp.mkdirs() }
+        maxHeapSize = "2g"
+    }
+
+    testOptions {
+        // The 2560×720 previews are rendered by real Android code (Robolectric's native
+        // graphics, i.e. the framework's own Skia canvas) against the app's resources and fonts,
+        // so a preview and the car screen are drawn by the same code path.
+        unitTests.isIncludeAndroidResources = true
+    }
+
     lint {
         abortOnError = true
         checkReleaseBuilds = false
@@ -103,6 +128,14 @@ dependencies {
     // it can hand touches to the two virtual displays (a normal app cannot).
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+
+    // Preview renderer (see app/src/test/.../PreviewRenderTest.kt). Test scope only — nothing of
+    // this reaches the APK.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
+    // The native Skia runtime, pinned so the JVM test can draw real pixels.
+    testRuntimeOnly("org.robolectric:nativeruntime-dist-compat:1.0.16")
 }
 
 /**
