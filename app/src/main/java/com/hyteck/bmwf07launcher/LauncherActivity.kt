@@ -49,9 +49,11 @@ import com.hyteck.bmwf07launcher.obd.ObdStatus
 import com.hyteck.bmwf07launcher.service.LauncherAccessibilityService
 import com.hyteck.bmwf07launcher.shizuku.ShizukuBridge
 import com.hyteck.bmwf07launcher.touch.VirtualTouchRouter
+import com.hyteck.bmwf07launcher.ui.HudReading
 import com.hyteck.bmwf07launcher.ui.PanePanel
 import com.hyteck.bmwf07launcher.ui.RatioMenu
 import com.hyteck.bmwf07launcher.ui.TopHud
+import com.hyteck.bmwf07launcher.ui.toHudReading
 import com.hyteck.bmwf07launcher.util.applyImmersive
 import com.hyteck.bmwf07launcher.util.dp
 import com.hyteck.bmwf07launcher.util.setOnLongPressAction
@@ -262,11 +264,10 @@ class LauncherActivity : ScaledActivity() {
 
     private fun onObdStatus(status: ObdStatus) {
         if (!::settings.isInitialized) return
-        if (settings.obdHud && status.hasData) {
-            hud?.setObd(status.voltage, status.coolant)
-        } else {
-            hud?.setObd(null, null)
-        }
+        // v4.21: the whole F1 bar is fed from one snapshot. Without a reading — OBD off, the HUD
+        // switch off, the dongle unplugged — the bar is handed an empty reading and draws its own
+        // `--` values, so the layout is the same in every state.
+        hud?.setReading(if (settings.obdHud) status.toHudReading() else HudReading())
     }
 
     private val dockHideRunnable = Runnable { setDockHidden(true, persist = false) }

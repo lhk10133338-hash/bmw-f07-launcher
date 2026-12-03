@@ -67,7 +67,19 @@ class ObdManager private constructor(context: Context) {
     private var lastRpm: Int? = null
     private var lastSpeed: Int? = null
     private var lastIntake: Int? = null
+    private var lastBaro: Int? = null
+    private var lastOil: Int? = null
+    private var lastAtf: Int? = null
+    private var lastFuel: Int? = null
+    private var lastFuelFlow: Double? = null
+    private var lastDpfGrams: Int? = null
+    private var lastDpfTemp: Int? = null
+    private var lastGear: String? = null
+    private var lastGearSource: String? = null
     private var lastIdentity: String? = null
+
+    /** The rotating index of the slow PIDs — see [pollExtra]. */
+    private var extraIndex = 0
 
     /** Last time listeners were told anything; a quiet value is re-sent every few seconds. */
     @Volatile
@@ -328,29 +340,15 @@ class ObdManager private constructor(context: Context) {
         settings.obdAddress = candidate.deviceAddress
         settings.obdAdapterName = candidate.deviceName
         settings.obdTransport = transportLabel
-        publish(
-            ObdStatus(
-                phase = ObdPhase.READY,
-                transport = transportLabel,
-                adapterName = candidate.deviceName,
-                adapterAddress = candidate.deviceAddress,
-                voltage = battery,
-                coolant = lastCoolant,
-                rpm = lastRpm,
-                speed = lastSpeed,
-                intakeKpa = lastIntake,
-                identity = identity.ifBlank { null },
-                message = "연결됨 · ${identity.ifBlank { transportLabel }}"
-            )
-        )
         ObdLog.add("연결 완료 · $transportLabel · ${identity.ifBlank { "ELM327" }}")
         pollOnce()
         return true
     }
 
     /**
-     * One polling round. Returns false when the link itself is gone; a `NO DATA` PID is not a
-     * failure and simply keeps the previous value.
+     * One polling round: the three values a driver watches are read every cycle, and two of the
+     * slower ones are read from a rotating list ([pollExtra]). Returns false when the link itself
+     * is gone; a `NO DATA` PID is not a failure and simply keeps the previous value.
      */
     private fun pollOnce(): Boolean {
         val session = elm ?: return false
@@ -364,35 +362,175 @@ class ObdManager private constructor(context: Context) {
         if (rpm != null) lastRpm = rpm
         val speed = session.speed()
         if (speed != null) lastSpeed = speed
-        val coolant = session.coolant()
-        if (coolant != null) lastCoolant = coolant
-        val intake = session.intakeKpa()
-        if (intake != null) lastIntake = intake
+
+        // v4.21: two slow values per round, so the extended block (which needs a few tries before
+        // a car answers) never crowds out the speed and the revs.
+        pollExtra(session)
+        pollExtra(session)
+
+        updateGearEstimate()
 
         if (session.writeFailures >= failuresBefore + 3) {
             ObdLog.add("연속 쓰기 실패 — 링크를 닫습니다")
             return false
         }
 
-        publish(
-            ObdStatus(
-                phase = ObdPhase.READY,
-                transport = status.transport,
-                adapterName = status.adapterName,
-                adapterAddress = status.adapterAddress,
-                voltage = lastVoltage,
-                coolant = lastCoolant,
-                rpm = lastRpm,
-                speed = lastSpeed,
-                intakeKpa = lastIntake,
-                identity = lastIdentity,
-                message = status.message,
-                updatedAt = SystemClock.elapsedRealtime()
-            )
-        )
+        publish(buildStatus())
         quietSleep(POLL_GAP_MS)
         return true
     }
+
+    /** The complete reading as it stands now — the values are carried across a quiet cycle. */
+    private fun buildStatus(): ObdStatus {
+        val baro = lastBaro
+        val boost = if (lastIntake != null && baro != null) {
+            (((lastIntake!! - baro) / 1000.0) * 10).toInt() / 10.0
+        } else {
+            null
+        }
+        val econ = if (lastSpeed != null && lastSpeed!! >= 5 && lastFuelFlow != null &&
+            lastFuelFlow!! > 0.1
+        ) {
+            val value = lastSpeed!! / lastFuelFlow!!
+            if (value in 0.5..40.0) ((value * 10).toInt() / 10.0) else null
+        } else {
+            null
+        }
+        val regen = lastDpfTemp?.let { it >= DPF_REGEN_C } ?: (lastDpfGrams?.let { it >= DPF_SOOT_REGEN_G } ?: false)
+        return ObdStatus(
+            phase = ObdPhase.READY,
+            transport = status.transport,
+            adapterName = status.adapterName,
+            adapterAddress = status.adapterAddress,
+            voltage = lastVoltage,
+            coolant = lastCoolant,
+            oil = lastOil,
+            atf = lastAtf,
+            boostBar = boost,
+            fuelPct = lastFuel,
+            econKmL = econ,
+            dpfGrams = lastDpfGrams,
+            dpfTempC = lastDpfTemp,
+            dpfRegen = regen,
+            gear = lastGear,
+            gearSource = lastGearSource,
+            rpm = lastRpm,
+            speed = lastSpeed,
+            intakeKpa = lastIntake,
+            identity = lastIdentity,
+            message = status.message,
+            updatedAt = SystemClock.elapsedRealtime()
+        )
+    }
+
+    /**
+     * The slower values, two per round. A full turn of the list takes about five seconds — fast
+     * enough for a boost figure or a gear, slow enough that the adapter is never flooded.
+     */
+    private fun pollExtra(session: Elm327) {
+        when (extraIndex % EXTRA_SLOTS) {
+            0 -> session.coolant()?.let { lastCoolant = it }
+            1 -> session.oilTemp()?.let { lastOil = it }
+            2 -> session.intakeKpa()?.let { lastIntake = it }
+            3 -> session.fuelLevel()?.let { lastFuel = it }
+            4 -> readGear(session)
+            5 -> readFuelFlow(session)
+            6 -> readAtf(session)
+            7 -> session.intakeKpa()?.let { lastIntake = it }
+            8 -> readDpf(session)
+            9 -> session.baroKpa()?.let { lastBaro = it }
+        }
+        extraIndex++
+    }
+
+    /**
+     * BMW UDS `22 5881` — the gear the transmission reports.
+     *
+     * The value is only taken when it is an unambiguous gear (`1`~`8` → `D1`~`D8`); anything else
+     * falls through to [updateGearEstimate], which reads the gear off the speed and the revs. The
+     * gear the bar shows always says where it came from (`EGS` or `RPM`) in the settings screen.
+     */
+    private fun readGear(session: Elm327) {
+        val data = session.readDid(DID_GEAR) ?: return
+        if (data.isEmpty()) return
+        val raw = data[0]
+        if (raw in 1..8) {
+            lastGear = "D$raw"
+            lastGearSource = "EGS"
+        }
+    }
+
+    /** BMW UDS `22 4650` — transmission oil temperature (`byte * 0.75 - 48`). */
+    private fun readAtf(session: Elm327) {
+        val data = session.readDid(DID_ATF) ?: return
+        if (data.isEmpty()) return
+        val value = (data[0] * 0.75 - 48).toInt()
+        if (value in -40..180) lastAtf = value
+    }
+
+    /** BMW UDS `22 5774` / `22 579B` — soot mass (g) and filter temperature (°C). */
+    private fun readDpf(session: Elm327) {
+        session.readDid(DID_DPF_SOOT)?.let { data ->
+            if (data.size >= 2) {
+                val raw = (data[0] shl 8) or data[1]
+                val signed = if (raw > 32767) raw - 65536 else raw
+                val grams = signed * 0.001
+                if (grams in 0.0..60.0) lastDpfGrams = grams.toInt()
+            }
+        }
+        session.readDid(DID_DPF_TEMP)?.let { data ->
+            if (data.size >= 2) {
+                val raw = (data[0] shl 8) or data[1]
+                val signed = if (raw > 32767) raw - 65536 else raw
+                val celsius = signed * 0.1 - 273.14
+                if (celsius in -60.0..1000.0) lastDpfTemp = celsius.toInt()
+            }
+        }
+    }
+
+    /** `015E` fuel rate, or `0110` air flow turned into litres per hour (diesel AFR ≈ 14.5). */
+    private fun readFuelFlow(session: Elm327) {
+        val rate = session.fuelRate()
+        if (rate != null && rate > 0.05) {
+            lastFuelFlow = rate
+            return
+        }
+        val maf = session.maf() ?: return
+        if (maf <= 0.5) return
+        lastFuelFlow = maf * 3.6 / (DIESEL_AFR * DIESEL_DENSITY)
+    }
+
+    /**
+     * The gear off the revs when the transmission does not answer (v4.21).
+     *
+     * `rpm / speed` is the gear ratio times the final drive and the wheel circumference. With the
+     * ZF 8HP's ratios and this car's 2.81 final drive the expected figure of each gear is known
+     * ([GEAR_RATIOS] × [RPM_PER_KMH_UNIT]); the closest match within [GEAR_MATCH] wins. Below
+     * 20 km/h the torque converter slips too much for the maths to mean anything, so no estimate is
+     * made there and the bar keeps whatever it last had.
+     */
+    private fun updateGearEstimate() {
+        if (lastGearSource == "EGS") return
+        val rpm = lastRpm ?: return
+        val speed = lastSpeed ?: return
+        if (speed < 20 || rpm < 700) return
+        val observed = rpm / speed.toDouble()
+        var best = -1
+        var bestDiff = Double.MAX_VALUE
+        for (index in GEAR_RATIOS.indices) {
+            val expected = GEAR_RATIOS[index] * RPM_PER_KMH_UNIT
+            val diff = kotlin.math.abs(observed - expected) / expected
+            if (diff < bestDiff) {
+                bestDiff = diff
+                best = index
+            }
+        }
+        if (best >= 0 && bestDiff <= GEAR_MATCH) {
+            lastGear = "D${best + 1}"
+            lastGearSource = "RPM"
+        }
+    }
+
 
     private fun fail(message: String) {
         ObdLog.add("실패 · $message")
@@ -419,21 +557,7 @@ class ObdManager private constructor(context: Context) {
         val previous = status
         val stale = SystemClock.elapsedRealtime() - lastPublishAt > REPUBLISH_MS
         status = next
-        if (previous.phase == next.phase &&
-            previous.message == next.message &&
-            previous.transport == next.transport &&
-            previous.adapterName == next.adapterName &&
-            previous.adapterAddress == next.adapterAddress &&
-            previous.voltage == next.voltage &&
-            previous.coolant == next.coolant &&
-            previous.rpm == next.rpm &&
-            previous.speed == next.speed &&
-            previous.intakeKpa == next.intakeKpa &&
-            previous.identity == next.identity &&
-            !stale
-        ) {
-            return
-        }
+        if (previous == next && !stale) return
         lastPublishAt = SystemClock.elapsedRealtime()
         val snapshot = next
         main.post {
@@ -512,8 +636,36 @@ class ObdManager private constructor(context: Context) {
         /** The pairing code printed on the vLinker BM+ start guide. */
         const val PAIRING_PIN = "1234"
 
+        /** BMW UDS DIDs read over the functional broadcast — see [Elm327.readDid]. */
+        private const val DID_ATF = 0x4650
+        private const val DID_GEAR = 0x5881
+        private const val DID_DPF_SOOT = 0x5774
+        private const val DID_DPF_TEMP = 0x579B
+
+        /** How many slow values take turns; two are read per round. */
+        private const val EXTRA_SLOTS = 10
+
+        /** Above this filter temperature the car is burning soot (active regeneration). */
+        private const val DPF_REGEN_C = 500
+
+        /** No filter temperature at all: a full filter is taken as "regenerating". */
+        private const val DPF_SOOT_REGEN_G = 24
+
+        /** Diesel stoichiometry and density, for turning MAF into litres per hour. */
+        private const val DIESEL_AFR = 14.5
+        private const val DIESEL_DENSITY = 832.0
+
+        /** ZF 8HP ratios (1st to 8th) of the 530d. */
+        private val GEAR_RATIOS = doubleArrayOf(4.714, 3.143, 2.106, 1.667, 1.285, 1.0, 0.839, 0.667)
+
+        /** rpm per km/h for a gear ratio of 1: 16.667 × 2.81 final drive ÷ 2.13 m wheel. */
+        private const val RPM_PER_KMH_UNIT = 22.0
+
+        /** How far `rpm / speed` may sit from a gear's expected figure and still count. */
+        private const val GEAR_MATCH = 0.12
+
         /** Roughly the 1.5–2 s cycle the launcher was asked for, adapter time included. */
-        private const val POLL_GAP_MS = 500L
+        private const val POLL_GAP_MS = 350L
 
         private const val MAX_BACKOFF_MS = 30_000L
 

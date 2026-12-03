@@ -5,10 +5,30 @@
     android:layout_height="match_parent"
     android:background="@color/black">
 
+    <!-- v4.21: the top HUD is a bar of its own at the top of the window (ui/TopHud puts the
+         HudBarView here and gives this slot the bar's height). Everything below — the slim dock
+         and the two panes — is laid out under it, so not one pixel of a pane can sit behind the
+         bar. The bar itself takes no touch; the panes' own routes are unaffected. -->
+    <LinearLayout
+        android:id="@+id/column"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical">
+
+        <FrameLayout
+            android:id="@+id/topHudHost"
+            android:layout_width="match_parent"
+            android:layout_height="72dp"
+            android:background="@color/black"
+            android:clickable="false"
+            android:focusable="false"
+            android:focusableInTouchMode="false" />
+
     <LinearLayout
         android:id="@+id/rootRow"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
         android:orientation="horizontal">
 
         <!-- Slim left dock: saved split presets, save, app drawer, settings. v4.13: the clock and
@@ -295,6 +315,8 @@
                     android:visibility="gone" />
             </FrameLayout>
         </com.hyteck.bmwf07launcher.ui.SplitLayout>
+    </LinearLayout>
+
     </LinearLayout>
 
     <!-- Edge handle: only while the dock is hidden. -->

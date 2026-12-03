@@ -32,7 +32,9 @@ import com.hyteck.bmwf07launcher.databinding.ItemPresetEditBinding
 import com.hyteck.bmwf07launcher.service.LauncherAccessibilityService
 import com.hyteck.bmwf07launcher.shizuku.ShizukuBridge
 import com.hyteck.bmwf07launcher.ui.AppPickerDialog
+import com.hyteck.bmwf07launcher.ui.HudReading
 import com.hyteck.bmwf07launcher.ui.TopHud
+import com.hyteck.bmwf07launcher.ui.toHudReading
 import com.hyteck.bmwf07launcher.util.BootFileBrowser
 import com.hyteck.bmwf07launcher.util.BootMediaPicker
 import com.hyteck.bmwf07launcher.util.applyImmersive
@@ -957,8 +959,16 @@ class SettingsActivity : ScaledActivity() {
         status.rpm?.let { lines.add("RPM: $it") }
         status.speed?.let { lines.add("차속: ${it} km/h") }
         status.intakeKpa?.let { lines.add("흡기압: ${it} kPa") }
+        status.oil?.let { lines.add("엔진오일: ${it}°C") }
+        status.atf?.let { lines.add("미션오일: ${it}°C") }
+        status.boostBar?.let { lines.add("부스트: %.1f bar".format(it)) }
+        status.fuelPct?.let { lines.add("연료: ${it}%") }
+        status.econKmL?.let { lines.add("연비: %.1f km/L".format(it)) }
+        status.gear?.let { lines.add("기어: ${it} (${status.gearSource ?: "-"})") }
+        status.dpfGrams?.let { lines.add("DPF: ${it} g" + if (status.dpfRegen) " · 재생 중" else "") }
         if (status.message.isNotBlank()) lines.add(status.message)
         binding.tvObdStatus.text = lines.joinToString("\n")
+        hud?.setReading(if (settings.obdHud) status.toHudReading() else HudReading())
     }
 
     /**

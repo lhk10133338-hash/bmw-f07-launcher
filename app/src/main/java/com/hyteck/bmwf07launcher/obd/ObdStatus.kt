@@ -37,6 +37,26 @@ data class ObdStatus(
     val voltage: Double? = null,
     /** Engine coolant temperature in °C (`0105`). */
     val coolant: Int? = null,
+    /** Engine oil temperature in °C (`015C`, v4.21). */
+    val oil: Int? = null,
+    /** Transmission oil temperature in °C (BMW UDS `22 4650`, v4.21). */
+    val atf: Int? = null,
+    /** Boost in bar — manifold pressure (`010B`) minus ambient (`0133`), v4.21. */
+    val boostBar: Double? = null,
+    /** Fuel level in % (`012F`), v4.21. */
+    val fuelPct: Int? = null,
+    /** Live consumption in km/L (`015E` or `0110` with the speed), v4.21. */
+    val econKmL: Double? = null,
+    /** Soot mass in the particle filter in g (BMW UDS `22 5774`), v4.21. */
+    val dpfGrams: Int? = null,
+    /** Particle-filter temperature in °C (BMW UDS `22 579B`), v4.21. */
+    val dpfTempC: Int? = null,
+    /** True while the filter is regenerating — `DPF REGEN` on the bar (v4.21). */
+    val dpfRegen: Boolean = false,
+    /** Gear as `P`, `R`, `N`, `D1`~`D8`, `S1`~`S8` (v4.21). */
+    val gear: String? = null,
+    /** Where [gear] came from: `EGS` (the transmission answered) or `RPM` (estimated). */
+    val gearSource: String? = null,
     /** Engine speed (`010C`). */
     val rpm: Int? = null,
     /** Vehicle speed in km/h (`010D`). */
@@ -52,7 +72,11 @@ data class ObdStatus(
 ) {
     /** True when the HUD has something meaningful to show. */
     val hasData: Boolean
-        get() = phase == ObdPhase.READY && (voltage != null || coolant != null)
+        get() = phase == ObdPhase.READY && (
+            voltage != null || coolant != null || oil != null || atf != null ||
+                boostBar != null || fuelPct != null || econKmL != null || dpfGrams != null ||
+                gear != null || rpm != null || speed != null
+            )
 
     val phaseLabel: String
         get() = when (phase) {
