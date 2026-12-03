@@ -92,6 +92,8 @@ class HudBarView @JvmOverloads constructor(
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { isSubpixelText = true }
+    /** The badge logo is a down-scaled bitmap, so it needs filtering to stay smooth. */
+    private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val path = Path()
     private val logoRect = RectF()
 
@@ -259,7 +261,7 @@ class HudBarView @JvmOverloads constructor(
             centerX + logoWidth / 2f,
             top + ((bottom - top) + logoHeight) / 2f
         )
-        canvas.drawBitmap(bitmap, null, logoRect, null)
+        canvas.drawBitmap(bitmap, null, logoRect, bitmapPaint)
     }
 
     // -------------------------------------------------------------------- gear
