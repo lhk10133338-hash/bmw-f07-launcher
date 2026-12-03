@@ -105,7 +105,7 @@ class TopHud private constructor(
     }
 
     /**
-     * v4.20: the live badge — `14.2V · 88°C`.
+     * v4.20: the live badge — `14.2V | 88°C`.
      *
      * Called on the main thread by the launcher whenever [com.hyteck.bmwf07launcher.obd.ObdManager]
      * publishes a reading. Passing nulls (OBD off, the HUD switch off, the link dropped) hides the
