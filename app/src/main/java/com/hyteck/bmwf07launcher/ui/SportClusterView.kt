@@ -87,6 +87,19 @@ class SportClusterView @JvmOverloads constructor(
         private const val RPM_HERO_Y = 300f
         private const val RPM_HERO_SIZE = 84f
 
+        /**
+         * The SPEED column: the hero number, its label and its unit.
+         *
+         * v5.1 (2026-12-04): the car's own feedback was "계기판 속도 숫자는 더 커져야겠다", so the
+         * hero number goes from 150 to 190 design px. Its three-digit width is checked against the
+         * ribbon's inner edge on the left (the narrowest point is at the top of the glyphs) and the
+         * Live Vehicle card at 832 on the right.
+         */
+        private const val SPEED_HERO_X = 568f
+        private const val SPEED_HERO_Y = 302f
+        private const val SPEED_HERO_SIZE = 190f
+
+
         /** The two cards under the gauges. */
         private const val TORQUE_L = 406f
         private const val TORQUE_T = 460f
@@ -121,8 +134,20 @@ class SportClusterView @JvmOverloads constructor(
         /** Cards the entrance staggers. */
         private const val CARD_COUNT = 7
 
-        /** A tick's pulse: 260 ms, 1.0 → 1.38 → 1.0 (the user's 2026-12-04 request). */
-        private const val PULSE_MS = 260L
+        /** A tick's pulse: 300 ms, 1.0 → 1.75 → 1.0 (the user's v5.1 request). */
+        private const val PULSE_MS = 300L
+
+        /** How much a tick grows at the peak of its pulse. */
+        private const val PULSE_GROW = 0.75f
+
+        /** `Long` value meaning "this tick has never pulsed". 0 cannot be a real uptime stamp. */
+        private const val NEVER = 0L
+
+        /** The frame clock's period while the needle or a pulse is moving. */
+        private const val FRAME_MS = 16L
+
+        /** How quickly the needle eases onto a new reading (~0.22 s to settle). */
+        private const val NEEDLE_EASE_S = 0.22f
 
         private const val SHIFT_COUNT = 30
 
@@ -165,25 +190,43 @@ class SportClusterView @JvmOverloads constructor(
     private var sweepAnim: ValueAnimator? = null
 
     /**
-     * The tick pulses (the user's 2026-12-04 request): when the needle passes a number — during
-     * the sweep ceremony or while driving — that number grows to 1.38×, glows in its own neon
-     * colour and settles back in about 260 ms. Only the moment it starts is stored; the shape is
-     * computed from the clock, so a slow frame costs nothing.
+     * The tick pulses (the user's 2026-12-04 request, fixed in v5.1 2026-12-04): when the needle
+     * passes a number that number grows to 1.75×, turns its neon colour and settles back in about
+     * 300 ms.
+     *
+     * Why it did not show in the car until v5.1: the array of “when did this tick pulse” was filled
+     * in by the loop below, but [drawRibbonGauge] never read it — every tick was painted at the
+     * same 15 px and the same grey. On top of that the “never” sentinel was `Long.MIN_VALUE`, and
+     * `now - Long.MIN_VALUE` overflows to a negative number, so `hasPulseRunning()` was always
+     * true and the old 16 ms clock spun forever. The sentinel is 0 now, and the drawing uses it.
      */
-    private val speedPulseAt = LongArray(SPEED_TICKS.size) { Long.MIN_VALUE }
-    private val rpmPulseAt = LongArray(RPM_TICKS.size) { Long.MIN_VALUE }
-    private var shownSpeedT = 0f
-    private var shownRpmT = 0f
-    private var pulseClockRunning = false
-    private val pulseClock = object : Runnable {
+    private val speedPulseAt = LongArray(SPEED_TICKS.size) { NEVER }
+    private val rpmPulseAt = LongArray(RPM_TICKS.size) { NEVER }
+
+    /**
+     * The smoothed readings the needle, the number and the tick pulses all share (v5.1).
+     *
+     * The adapter polls about once a second, so a reading can jump 20 km/h at a time; the ticks
+     * between the old and the new value were simply skipped. These ease towards each new reading
+     * (~0.22 s), so the needle sweeps through them and every number it passes pulses, whether the
+     * car is crawling or the reading arrives in one jump. Null means "no reading" (`--`).
+     */
+    private var displaySpeed: Float? = null
+    private var displayRpm: Float? = null
+    private var shownSpeed: Float? = null
+    private var shownRpm: Float? = null
+    private var lastFrameAt = 0L
+    private var frameClockRunning = false
+
+    private val frameClock = object : Runnable {
         override fun run() {
-            if (!hasPulseRunning()) {
-                pulseClockRunning = false
-                invalidate()
+            if (!frameNeeded()) {
+                frameClockRunning = false
+                lastFrameAt = 0L
                 return
             }
             invalidate()
-            postDelayed(this, 16L)
+            postDelayed(this, FRAME_MS)
         }
     }
 
@@ -261,8 +304,9 @@ class SportClusterView @JvmOverloads constructor(
         entranceAnim = null
         sweepAnim?.cancel()
         sweepAnim = null
-        removeCallbacks(pulseClock)
-        pulseClockRunning = false
+        removeCallbacks(frameClock)
+        frameClockRunning = false
+        lastFrameAt = 0L
         speedCeremony = -1f
         rpmCeremony = -1f
         super.onDetachedFromWindow()
@@ -341,38 +385,98 @@ class SportClusterView @JvmOverloads constructor(
         canvas.restore()
     }
 
-    /** Records every tick the needle has just passed, and starts the frame clock if needed. */
-    private fun updateCrossings() {
+    /**
+     * Advances the smoothed needle values and records every tick they passed (v5.1).
+     *
+     * Runs at the top of [onDraw], so the needle, the hero number and the pulses are always drawn
+     * from one value. The crossing test is `previous < tick <= now` on the smoothed figure, which is
+     * what makes the effect work when the adapter hands over 20 km/h in one second: the needle still
+     * sweeps through the numbers in between and each of them pulses as it arrives.
+     */
+    private fun advanceNeedles() {
         val now = SystemClock.elapsedRealtime()
-        val speedT = if (speedCeremony >= 0f) speedCeremony
-        else ((reading.speedKph ?: 0) / SPEED_MAX).coerceIn(0f, 1f)
-        for (index in SPEED_TICKS.indices) {
-            val tick = SPEED_TICKS[index].toFloat() / SPEED_MAX
-            if (shownSpeedT < tick && speedT >= tick) speedPulseAt[index] = now
-        }
-        shownSpeedT = speedT
+        val dt = if (lastFrameAt == 0L) 0f else ((now - lastFrameAt) / 1000f).coerceIn(0f, 0.2f)
+        lastFrameAt = now
 
-        val rpmT = if (rpmCeremony >= 0f) rpmCeremony
-        else ((reading.rpm ?: 0) / RPM_MAX).coerceIn(0f, 1f)
-        for (index in RPM_TICKS.indices) {
-            val tick = RPM_TICKS[index].toFloat() / RPM_MAX
-            if (shownRpmT < tick && rpmT >= tick) rpmPulseAt[index] = now
-        }
-        shownRpmT = rpmT
+        // The ceremony is already a smooth 950 ms animation — it drives the needle directly.
+        displaySpeed = if (speedCeremony >= 0f) SPEED_MAX * speedCeremony
+        else ease(displaySpeed, reading.speedKph?.toFloat(), dt)
+        displayRpm = if (rpmCeremony >= 0f) RPM_MAX * rpmCeremony
+        else ease(displayRpm, reading.rpm?.toFloat(), dt)
 
-        if (!pulseClockRunning && hasPulseRunning()) {
-            pulseClockRunning = true
-            postDelayed(pulseClock, 16L)
+        val speed = displaySpeed
+        val previousSpeed = shownSpeed
+        if (speed != null) {
+            if (previousSpeed != null) {
+                for (index in SPEED_TICKS.indices) {
+                    val tick = SPEED_TICKS[index].toFloat()
+                    if (previousSpeed < tick && speed >= tick) speedPulseAt[index] = now
+                }
+            }
+            shownSpeed = speed
+        } else {
+            shownSpeed = null
         }
+
+        val rpm = displayRpm
+        val previousRpm = shownRpm
+        if (rpm != null) {
+            if (previousRpm != null) {
+                for (index in RPM_TICKS.indices) {
+                    val tick = RPM_TICKS[index].toFloat()
+                    if (previousRpm < tick && rpm >= tick) rpmPulseAt[index] = now
+                }
+            }
+            shownRpm = rpm
+        } else {
+            shownRpm = null
+        }
+
+        if (frameNeeded()) ensureFrameClock()
+    }
+
+    /** One step of the needle's own easing; null stays null (no reading, so `--`). */
+    private fun ease(current: Float?, target: Float?, dt: Float): Float? {
+        if (target == null) return null
+        if (current == null || dt <= 0f) return target
+        val alpha = 1f - kotlin.math.exp((-dt / NEEDLE_EASE_S).toDouble()).toFloat()
+        val next = current + (target - current) * alpha
+        return if (kotlin.math.abs(target - next) < 0.5f) target else next
+    }
+
+    /** True while the needle still has to reach its reading or a tick is still pulsing. */
+    private fun frameNeeded(): Boolean {
+        if (hasPulseRunning()) return true
+        val speed = displaySpeed
+        val rpm = displayRpm
+        if (speed != null && reading.speedKph != null &&
+            kotlin.math.abs(speed - reading.speedKph!!) > 0.5f && speedCeremony < 0f
+        ) {
+            return true
+        }
+        if (rpm != null && reading.rpm != null &&
+            kotlin.math.abs(rpm - reading.rpm!!) > 0.5f && rpmCeremony < 0f
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun ensureFrameClock() {
+        if (frameClockRunning) return
+        frameClockRunning = true
+        postDelayed(frameClock, FRAME_MS)
     }
 
     private fun hasPulseRunning(): Boolean {
         val now = SystemClock.elapsedRealtime()
-        return speedPulseAt.any { now - it < PULSE_MS } || rpmPulseAt.any { now - it < PULSE_MS }
+        return speedPulseAt.any { it != NEVER && now - it < PULSE_MS } ||
+            rpmPulseAt.any { it != NEVER && now - it < PULSE_MS }
     }
 
-    /** 0 outside a pulse, 0 → 1 → 0 over its 260 ms: a smooth in-and-out, not a linear ramp. */
+    /** 0 outside a pulse, 0 → 1 → 0 over its 300 ms: a smooth in-and-out, not a linear ramp. */
     private fun pulseAmount(startedAt: Long): Float {
+        if (startedAt == NEVER) return 0f
         val age = SystemClock.elapsedRealtime() - startedAt
         if (age < 0L || age > PULSE_MS) return 0f
         val phase = age / PULSE_MS.toFloat()
@@ -544,44 +648,44 @@ class SportClusterView @JvmOverloads constructor(
     // ------------------------------------------------------------- the gauges
 
     private fun drawSpeedSide(canvas: Canvas) {
-        updateCrossings()
-        val ceremony = speedCeremony >= 0f
-        val ratio = if (ceremony) speedCeremony else
-            ((reading.speedKph ?: 0) / SPEED_MAX).coerceIn(0f, 1f)
-        val speed = if (ceremony) (SPEED_MAX * ratio).roundToInt() else reading.speedKph
+        advanceNeedles()
+        val ratio = displaySpeed?.let { (it / SPEED_MAX).coerceIn(0f, 1f) } ?: 0f
+        val speed = displaySpeed?.roundToInt()
         drawRibbonGauge(
             canvas,
             arrayOf(PointF(335f, 580f), PointF(145f, 345f), PointF(335f, 110f)),
             arrayOf(PointF(435f, 548f), PointF(305f, 345f), PointF(435f, 142f)),
-            ratio, SPEED_COLORS, SPEED_TICKS, SPEED_MAX, speedPulseAt, 1f
+            ratio, SPEED_COLORS, SPEED_TICKS, SPEED_MAX, speedPulseAt, 1f,
+            0xFF6FE8FF.toInt()
         )
 
         text.typeface = orbitronBold
-        text.textSize = 22f
+        text.textSize = 20f
         text.letterSpacing = 0.20f
         text.textSkewX = F1.SKEW
         text.color = 0xFF6FE8FF.toInt()
-        F1.centeredText(canvas, text, "SPEED", 525f, 214f)
+        F1.centeredText(canvas, text, "SPEED", SPEED_HERO_X, 186f)
 
-        bigDigits(canvas, speed, 525f, 300f, 150f, SPEED_INK, "888")
+        bigDigits(canvas, speed, SPEED_HERO_X, SPEED_HERO_Y, SPEED_HERO_SIZE, SPEED_INK)
         text.typeface = orbitronBold
-        text.textSize = 26f
+        text.textSize = 24f
         text.letterSpacing = 0.06f
         text.textSkewX = F1.SKEW
         text.color = MUTED
-        F1.centeredText(canvas, text, "km/h", 525f, 400f)
+        F1.centeredText(canvas, text, "km/h", SPEED_HERO_X, 424f)
     }
 
     private fun drawRpmSide(canvas: Canvas) {
         val ceremony = rpmCeremony >= 0f
         val ratio = if (ceremony) rpmCeremony else
-            ((reading.rpm ?: 0) / RPM_MAX).coerceIn(0f, 1f)
-        val rpm = if (ceremony) (RPM_MAX * ratio).roundToInt() else reading.rpm
+            (displayRpm?.let { (it / RPM_MAX).coerceIn(0f, 1f) } ?: 0f)
+        val rpm = if (ceremony) (RPM_MAX * ratio).roundToInt() else displayRpm?.roundToInt()
         drawRibbonGauge(
             canvas,
             arrayOf(PointF(2245f, 580f), PointF(2435f, 345f), PointF(2245f, 110f)),
             arrayOf(PointF(2145f, 548f), PointF(2275f, 345f), PointF(2145f, 142f)),
-            ratio, RPM_COLORS, RPM_TICKS, RPM_MAX, rpmPulseAt, 1000f
+            ratio, RPM_COLORS, RPM_TICKS, RPM_MAX, rpmPulseAt, 1000f,
+            0xFFFF6A5A.toInt()
         )
 
         text.typeface = orbitronBold
@@ -591,7 +695,7 @@ class SportClusterView @JvmOverloads constructor(
         text.color = 0xFFFF6A5A.toInt()
         F1.centeredText(canvas, text, "RPM", RPM_HERO_X, 214f)
 
-        bigDigits(canvas, rpm, RPM_HERO_X, RPM_HERO_Y, RPM_HERO_SIZE, 0xFFFF3A2E.toInt(), "8888")
+        bigDigits(canvas, rpm, RPM_HERO_X, RPM_HERO_Y, RPM_HERO_SIZE, 0xFFFF3A2E.toInt())
         text.typeface = orbitronBold
         text.textSize = 20f
         text.letterSpacing = 0.10f
@@ -600,23 +704,25 @@ class SportClusterView @JvmOverloads constructor(
         F1.centeredText(canvas, text, "REDLINE 5.500", RPM_HERO_X, 400f)
     }
 
-    /** The big DSEG number with its ghost, centred on ([cx], [cy]). */
+    /**
+     * The big DSEG number, centred on ([cx], [cy]).
+     *
+     * v5.1 (2026-12-04): the faint ghost segments behind the number are gone — the user asked for
+     * the real digits alone ("속도계 뒤 회색 세그먼트는 지워").
+     */
     private fun bigDigits(
         canvas: Canvas,
         value: Int?,
         cx: Float,
         cy: Float,
         size: Float,
-        color: Int,
-        ghost: String
+        color: Int
     ) {
-        text.typeface = dseg
-        text.textSize = size
         text.letterSpacing = 0f
         text.textSkewX = 0f
-        text.color = GHOST
-        F1.centeredText(canvas, text, ghost, cx, cy)
         if (value != null) {
+            text.typeface = dseg
+            text.textSize = size
             text.color = color
             F1.centeredText(canvas, text, value.toString(), cx, cy)
         } else {
@@ -652,7 +758,8 @@ class SportClusterView @JvmOverloads constructor(
         ticks: Array<String>,
         maxValue: Float,
         pulses: LongArray,
-        tickScale: Float
+        tickScale: Float,
+        pulseNeon: Int
     ) {
         val whole = ribbonPath(out, inn, 0f, 1f)
         fill.shader = null
@@ -713,17 +820,18 @@ class SportClusterView @JvmOverloads constructor(
             canvas.drawLine(a.x, a.y, wing.x, wing.y, stroke)
         }
 
-        // Ticks and their numbers, inside the band.
+        // Ticks and their numbers, inside the band. v5.1: the numbers now read [pulses] — a tick the
+        // needle has just passed grows to 1.75× and takes its gauge's neon colour, then settles back
+        // over 300 ms ([pulseAmount]), which is the effect the user asked for and did not see.
         text.typeface = orbitronBold
-        text.textSize = 15f
         text.letterSpacing = 0.02f
         text.textSkewX = F1.SKEW
         text.textAlign = Paint.Align.CENTER
-        text.color = 0xFFAAB3BF.toInt()
-        for (label in ticks) {
+        for (index in ticks.indices) {
             // v5.0 fix (2026-12-04): the rev labels are written in thousands ("1" … "5.5"); before
             // the scale was applied they were read as 1 … 5.5 rpm and all seven piled up at the
             // bottom end of the band, so the rev counter showed no numbers at all.
+            val label = ticks[index]
             val t = valueToT(label.toFloat() * tickScale, maxValue)
             val outer = pathPoint(out, t)
             val inner = pathPoint(inn, t)
@@ -733,9 +841,14 @@ class SportClusterView @JvmOverloads constructor(
             stroke.strokeWidth = 1.4f
             canvas.drawLine(tickFrom.x, tickFrom.y, tickTo.x, tickTo.y, stroke)
             val labelAt = lerp(outer, inner, 0.42f)
+            val amount = pulseAmount(pulses.getOrElse(index) { NEVER })
+            text.textSize = 15f * (1f + PULSE_GROW * amount)
+            text.color = F1.blend(0xFFAAB3BF.toInt(), pulseNeon, amount)
             val metrics = text.fontMetrics
             canvas.drawText(label, labelAt.x, labelAt.y - (metrics.ascent + metrics.descent) / 2f, text)
         }
+        text.color = 0xFFAAB3BF.toInt()
+        text.textSize = 15f
 
         // The needle: a soft neon blade clipped to the ribbon, from 3% to 72% of the band. Each
         // layer fades out towards the inner end (a LinearGradient from bright to fully
@@ -928,17 +1041,28 @@ class SportClusterView @JvmOverloads constructor(
                 VALUE_FUEL
             )
         )
+        // v5.1 (2026-12-04): the six cells are laid out from the big box's own slanted edges rather
+        // than a guessed 46 px. Each row takes the box's left/right x **at that row's own height**
+        // (the box leans 0.1667 right per px, so a row higher up sits further right) and puts the
+        // same margin on both sides; the two columns split the rest with one gap. The rows also stop
+        // 20 px above the box's lower border — the bottom row used to sit 2 px from it
+        // ("하단여백이 좀 좁아").
         val cellW = 432f
-        val cellH = 84f
+        val cellH = 82f
         val gapX = 32f
-        val gapY = 18f
-        val left = GEAR_L + 46f
-        val top = GEAR_T + 208f
+        val gapY = 14f
+        val margin = (GEAR_R - GEAR_L - (cellW * 2 + gapX)) / 2f
+        val boxSkew = (GEAR_B - GEAR_T) * SKEW_RATIO
+        val top = GEAR_B - (cellH * 3 + gapY * 2) - 26f
         for ((index, cell) in cells.withIndex()) {
             val col = index % 2
             val row = index / 2
-            val x = left + col * (cellW + gapX)
             val y = top + row * (cellH + gapY)
+            // The slant the box has climbed at this row's own lower edge — the cell's leaned left
+            // edge begins exactly there, so measuring at that y is what makes the left gap and the
+            // right gap the same number to the pixel (62.8 vs 56 otherwise).
+            val shift = boxSkew * (GEAR_B - (y + cellH)) / (GEAR_B - GEAR_T)
+            val x = GEAR_L + shift + margin + col * (cellW + gapX)
             drawTelemetry(canvas, x, y, x + cellW, y + cellH, cell)
         }
     }
@@ -1244,7 +1368,6 @@ class SportClusterView @JvmOverloads constructor(
     private val DIM = 0xFF5C646E.toInt()
     private val ACCENT = 0xFF2ED9FF.toInt()
     private val CELL_FILL = 0xF0121620.toInt()
-    private val GHOST = 0xFF2A2F37.toInt()
     private val SEGMENT_OFF = 0xFF23262E.toInt()
     private val RIBBON_DARK = 0xFF141922.toInt()
     private val SPEED_INK = 0xFFFFD24A.toInt()

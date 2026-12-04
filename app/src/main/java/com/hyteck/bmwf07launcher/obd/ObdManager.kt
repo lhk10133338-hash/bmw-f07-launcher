@@ -81,6 +81,18 @@ class ObdManager private constructor(context: Context) {
     private var lastGearEgsAt = 0L
     private var lastIdentity: String? = null
 
+    /**
+     * v5.1 — what answered during this session's probe. Null until a module has confirmed the
+     * value twice, and cleared on every new connection (a different adapter may take another
+     * route). The poll reads only what is in here, so a probe never runs again while driving.
+     */
+    private var oilPlan: DidPlan? = null
+    private var atfPlan: DidPlan? = null
+    private var gearPlan: DidPlan? = null
+    private var dpfSootPlan: DidPlan? = null
+    private var dpfTempPlan: DidPlan? = null
+    private var fuelPlan: DidPlan? = null
+
     /** The rotating index of the slow PIDs — see [pollExtra]. */
     private var extraIndex = 0
 
@@ -353,6 +365,15 @@ class ObdManager private constructor(context: Context) {
         settings.obdAdapterName = candidate.deviceName
         settings.obdTransport = transportLabel
         ObdLog.add("연결 완료 · $transportLabel · ${identity.ifBlank { "ELM327" }}")
+        // v5.1: a new link may reach the modules by a different address, so nothing is carried over
+        // from the last session — and the probe starts over, a few candidates per poll round.
+        oilPlan = null
+        atfPlan = null
+        gearPlan = null
+        dpfSootPlan = null
+        dpfTempPlan = null
+        fuelPlan = null
+        armProbe()
         pollOnce()
         return true
     }
@@ -438,13 +459,16 @@ class ObdManager private constructor(context: Context) {
     /**
      * The slower values, two per round. A full turn of the list takes about five seconds — fast
      * enough for a boost figure or a gear, slow enough that the adapter is never flooded.
+     *
+     * v5.1: while the route probe is still running (the first rounds of a connection) a few of its
+     * candidates are tried after the values, so the probe never makes the speed and the revs wait.
      */
     private fun pollExtra(session: Elm327) {
         when (extraIndex % EXTRA_SLOTS) {
             0 -> session.coolant()?.let { lastCoolant = it }
-            1 -> session.oilTemp()?.let { lastOil = it }
+            1 -> readOil(session)
             2 -> session.intakeKpa()?.let { lastIntake = it }
-            3 -> session.fuelLevel()?.let { lastFuel = it }
+            3 -> readFuel(session)
             4 -> readGear(session)
             5 -> readFuelFlow(session)
             6 -> readAtf(session)
@@ -453,6 +477,262 @@ class ObdManager private constructor(context: Context) {
             9 -> session.baroKpa()?.let { lastBaro = it }
         }
         extraIndex++
+        var steps = 0
+        while (steps < PROBES_PER_ROUND && probeQueue.isNotEmpty()) {
+            runProbeStep(session)
+            steps++
+        }
+        if (probeQueue.isEmpty() && !probeSummaryLogged) {
+            probeSummaryLogged = true
+            ObdLog.add(
+                "프로빙 완료 · 오일=${oilPlan?.tag ?: "--"} · ATF=${atfPlan?.tag ?: "--"} · " +
+                    "기어=${gearPlan?.tag ?: "--"} · DPF=${dpfSootPlan?.tag ?: "--"} · " +
+                    "연료=${fuelPlan?.tag ?: "--"}"
+            )
+        }
+    }
+
+    // ----------------------------------------------------- v5.1 extended values
+
+    /**
+     * v5.1 — the DDE (engine), EGS (gearbox) and KOMBI (cluster), on every route this car may
+     * answer them on.
+     *
+     * A 2016 F07 does not answer a `22 xx xx` read on the OBD-II broadcast the way an E-series did,
+     * which is why `ENG OIL`, `ATF`, `DPF`, `GEAR` and `FUEL LEVEL` stood at `--` in the car photo
+     * of 2026-12-04 while the standard PIDs (`ATRV`, `0105`, `010C`, `010B`) all worked. The probe
+     * asks each module through the routes in the order the unit is most likely to accept, and
+     * keeps the first one that answers twice with a value that makes sense.
+     */
+    private val ddeRoutes = listOf(
+        Elm327.Route("DDE 6F1+12", "6F1", extendedAddress = "12"),
+        Elm327.Route("DDE 6F1 12", "6F1", framePrefix = "12"),
+        Elm327.Route("DDE 7E0", "7E0"),
+        Elm327.Route("DDE 7DF", Elm327.BROADCAST_HEADER)
+    )
+
+    private val egsRoutes = listOf(
+        Elm327.Route("EGS 6F1+18", "6F1", extendedAddress = "18"),
+        Elm327.Route("EGS 6F1 18", "6F1", framePrefix = "18"),
+        Elm327.Route("EGS 7E1", "7E1"),
+        Elm327.Route("EGS 7DF", Elm327.BROADCAST_HEADER)
+    )
+
+    private val kombiRoutes = listOf(
+        Elm327.Route("KOMBI 6F1+60", "6F1", extendedAddress = "60"),
+        Elm327.Route("KOMBI 6F1 60", "6F1", framePrefix = "60"),
+        Elm327.Route("KOMBI 7DF", Elm327.BROADCAST_HEADER)
+    )
+
+    /** One question the probe can ask: a module, a DID, and how its answer is read. */
+    private data class DidPlan(
+        val route: Elm327.Route,
+        val did: Int,
+        val decode: (IntArray) -> Int?
+    ) {
+        /** `DDE 6F1+12 5806` — what the log line names. */
+        val tag: String get() = "${route.label} ${"%04X".format(did)}"
+    }
+
+    /**
+     * One value to find before the polling can read it: its name and its candidates, in the order
+     * they are tried. [tolerance] is how far the two confirming reads may differ (a gear may not
+     * differ at all, a temperature may drift a degree); 0 still confirms, [NO_CONFIRM] skips it.
+     */
+    private class Probe(
+        val name: String,
+        val candidates: List<DidPlan>,
+        val tolerance: Int = 3
+    ) {
+        var index = 0
+    }
+
+    private val probeQueue = ArrayDeque<Probe>()
+
+    /** True once the one summary line of this session's probe has been written. */
+    private var probeSummaryLogged = false
+
+    /**
+     * Sets up one probe round for a fresh session: every value this car has not answered yet is
+     * tried once, in this order. The queue is drained by [pollExtra], a few candidates per poll,
+     * and what answered is logged (once) and cached in the `…Plan` fields.
+     */
+    private fun armProbe() {
+        probeQueue.clear()
+        probeSummaryLogged = false
+        probeQueue.addAll(
+            listOf(
+                Probe("ENG OIL", ddeCandidates(OIL_DIDS), tolerance = 4),
+                Probe("ATF", egsCandidates(ATF_DIDS), tolerance = 3),
+                Probe("GEAR", egsCandidates(GEAR_DIDS), tolerance = 0),
+                Probe("DPF", ddeCandidates(DPF_SOOT_DIDS), tolerance = 2),
+                Probe("DPF TEMP", ddeCandidates(DPF_TEMP_DIDS), tolerance = 6),
+                Probe("FUEL LEVEL", kombiCandidates(FUEL_DIDS), tolerance = 3)
+            )
+        )
+        ObdLog.add("확장 주소 프로빙 시작 · 후보 ${probeQueue.sumOf { it.candidates.size }}개")
+    }
+
+    private fun ddeCandidates(dids: IntArray): List<DidPlan> =
+        ddeRoutes.flatMap { route ->
+            dids.map { did -> DidPlan(route, did) { data -> decodeDid(did, data) } }
+        }
+
+    private fun egsCandidates(dids: IntArray): List<DidPlan> =
+        egsRoutes.flatMap { route ->
+            dids.map { did -> DidPlan(route, did) { data -> decodeDid(did, data) } }
+        }
+
+    private fun kombiCandidates(dids: IntArray): List<DidPlan> =
+        (kombiRoutes + ddeRoutes).flatMap { route ->
+            dids.map { did -> DidPlan(route, did) { data -> decodeDid(did, data) } }
+        }
+
+    /**
+     * Reads one candidate twice and keeps the route when both reads make sense.
+     *
+     * The second read is the guard against a wrong DID that happens to return a number: a real
+     * temperature stays within a few tenths between two reads a second apart, a register that is
+     * not a temperature does not. Nothing is ever invented — a value that fails here leaves the
+     * field at `--`.
+     */
+    private fun runProbeStep(session: Elm327) {
+        val probe = probeQueue.firstOrNull() ?: return
+        if (probe.index >= probe.candidates.size) {
+            probeQueue.removeFirst()
+            ObdLog.add("${probe.name} · 후보 ${probe.candidates.size}개 모두 응답 없음 — -- 유지")
+            return
+        }
+        val candidate = probe.candidates[probe.index++]
+        val data = session.readDid(candidate.route, candidate.did, PROBE_TIMEOUT) ?: return
+        val first = candidate.decode(data) ?: return
+        if (probe.tolerance > NO_CONFIRM) {
+            val again = session.readDid(candidate.route, candidate.did, PROBE_TIMEOUT) ?: return
+            val second = candidate.decode(again) ?: return
+            if (kotlin.math.abs(first - second) > probe.tolerance) {
+                ObdLog.add("${probe.name} · ${candidate.tag} 값이 흔들립니다 ($first/$second) — 건너뜁니다")
+                return
+            }
+            ObdLog.add("${probe.name} · ${candidate.tag} = $second (2회 확인)")
+        } else {
+            ObdLog.add("${probe.name} · ${candidate.tag} = $first")
+        }
+        when (probe.name) {
+            "ENG OIL" -> oilPlan = candidate
+            "ATF" -> atfPlan = candidate
+            "GEAR" -> gearPlan = candidate
+            "DPF" -> dpfSootPlan = candidate
+            "DPF TEMP" -> dpfTempPlan = candidate
+            "FUEL LEVEL" -> fuelPlan = candidate
+        }
+        probeQueue.removeFirst()
+    }
+
+    /**
+     * The decoders, one per DID family. Each returns null unless the bytes can be the value this
+     * field claims to be, so a wrong DID is rejected instead of shown.
+     */
+    private fun decodeDid(did: Int, data: IntArray): Int? = when {
+        did in OIL_DIDS -> decodeTemperature(data)
+        did in ATF_DIDS -> decodeAtf(data)
+        did in GEAR_DIDS -> decodeGear(data)
+        did in DPF_SOOT_DIDS -> decodeSoot(data)
+        did in DPF_TEMP_DIDS -> decodeFilterTemperature(data)
+        did in FUEL_DIDS -> decodeFuel(data)
+        else -> null
+    }
+
+    /**
+     * The EGS writes its oil temperature as `A * 0.75 - 48`; the offset form is the fallback for a
+     * firmware that answers the same DID with a plain byte.
+     */
+    private fun decodeAtf(data: IntArray): Int? {
+        if (data.isEmpty()) return null
+        val scaled = (data[0] * 0.75 - 48).toInt()
+        if (scaled in -40..180) return scaled
+        return (data[0] - 40).takeIf { it in -40..180 }
+    }
+
+    /**
+     * A temperature byte: BMW's DDE writes most of them as `A - 40`, the climate and cluster blocks
+     * as tenths of a kelvin. Both conventions are tried, and both must land inside the range of a
+     * working engine or gearbox oil.
+     */
+    private fun decodeTemperature(data: IntArray): Int? {
+        if (data.isEmpty()) return null
+        val offset = data[0] - 40
+        if (offset in -40..170) return offset
+        if (data.size >= 2) {
+            val kelvin = ((data[0] shl 8) or data[1]) * 0.1 - 273.14
+            if (kelvin in -40.0..170.0) return kelvin.toInt()
+        }
+        return null
+    }
+
+    private fun decodeGear(data: IntArray): Int? {
+        if (data.isEmpty()) return null
+        return data[0].takeIf { it in 1..8 }
+    }
+
+    /** Soot mass in grams: an unsigned 16-bit in thousandths of a gram. */
+    private fun decodeSoot(data: IntArray): Int? {
+        if (data.size < 2) return null
+        val raw = (data[0] shl 8) or data[1]
+        val grams = raw * 0.001
+        return if (grams in 0.0..80.0) grams.toInt() else null
+    }
+
+    /** Filter temperature: tenths of a kelvin. */
+    private fun decodeFilterTemperature(data: IntArray): Int? {
+        if (data.size < 2) return null
+        val raw = (data[0] shl 8) or data[1]
+        val celsius = raw * 0.1 - 273.14
+        return if (celsius in -60.0..1000.0) celsius.toInt() else null
+    }
+
+    private fun decodeFuel(data: IntArray): Int? {
+        if (data.isEmpty()) return null
+        val percent = data[0] * 100 / 255
+        return percent.takeIf { it in 0..100 }
+    }
+
+    /** One read through a probed route, or null when the module stops answering (bus asleep). */
+    private fun readPlan(session: Elm327, plan: DidPlan): Int? {
+        val data = session.readDid(plan.route, plan.did, EXTENDED_TIMEOUT) ?: return null
+        return plan.decode(data)
+    }
+
+    /** Keeps a temperature from jumping: a wrong byte would show up as a 30 °C step. */
+    private fun steady(previous: Int?, next: Int, maxStep: Int): Boolean =
+        previous == null || kotlin.math.abs(previous - next) <= maxStep
+
+    /**
+     * Engine oil temperature.
+     *
+     * `015C` is asked first because it costs one PID and a car that answers it needs no probing;
+     * when it does not (this DDE), the DID the probe confirmed is read instead.
+     */
+    private fun readOil(session: Elm327) {
+        session.oilTemp()?.let { value ->
+            if (value in -40..170) {
+                lastOil = value
+                return
+            }
+        }
+        val plan = oilPlan ?: return
+        val value = readPlan(session, plan) ?: return
+        if (steady(lastOil, value, TEMP_STEP)) lastOil = value
+    }
+
+    /** Fuel level: `012F` first, then the cluster's own DID from the probe. */
+    private fun readFuel(session: Elm327) {
+        session.fuelLevel()?.let { value ->
+            lastFuel = value
+            return
+        }
+        val plan = fuelPlan ?: return
+        val value = readPlan(session, plan) ?: return
+        if (steady(lastFuel, value, FUEL_STEP)) lastFuel = value
     }
 
     /**
@@ -463,9 +743,8 @@ class ObdManager private constructor(context: Context) {
      * gear the bar shows always says where it came from (`EGS` or `RPM`) in the settings screen.
      */
     private fun readGear(session: Elm327) {
-        val data = session.readDid(DID_GEAR) ?: return
-        if (data.isEmpty()) return
-        val raw = data[0]
+        val plan = gearPlan ?: return
+        val raw = readPlan(session, plan) ?: return
         if (raw in 1..8) {
             lastGear = "D$raw"
             lastGearSource = "EGS"
@@ -475,28 +754,21 @@ class ObdManager private constructor(context: Context) {
 
     /** BMW UDS `22 4650` — transmission oil temperature (`byte * 0.75 - 48`). */
     private fun readAtf(session: Elm327) {
-        val data = session.readDid(DID_ATF) ?: return
-        if (data.isEmpty()) return
-        val value = (data[0] * 0.75 - 48).toInt()
-        if (value in -40..180) lastAtf = value
+        val plan = atfPlan ?: return
+        val value = readPlan(session, plan) ?: return
+        if (steady(lastAtf, value, TEMP_STEP)) lastAtf = value
     }
 
     /** BMW UDS `22 5774` / `22 579B` — soot mass (g) and filter temperature (°C). */
     private fun readDpf(session: Elm327) {
-        session.readDid(DID_DPF_SOOT)?.let { data ->
-            if (data.size >= 2) {
-                val raw = (data[0] shl 8) or data[1]
-                val signed = if (raw > 32767) raw - 65536 else raw
-                val grams = signed * 0.001
-                if (grams in 0.0..60.0) lastDpfGrams = grams.toInt()
+        dpfSootPlan?.let { plan ->
+            readPlan(session, plan)?.let { grams ->
+                if (steady(lastDpfGrams, grams, DPF_STEP)) lastDpfGrams = grams
             }
         }
-        session.readDid(DID_DPF_TEMP)?.let { data ->
-            if (data.size >= 2) {
-                val raw = (data[0] shl 8) or data[1]
-                val signed = if (raw > 32767) raw - 65536 else raw
-                val celsius = signed * 0.1 - 273.14
-                if (celsius in -60.0..1000.0) lastDpfTemp = celsius.toInt()
+        dpfTempPlan?.let { plan ->
+            readPlan(session, plan)?.let { celsius ->
+                if (steady(lastDpfTemp, celsius, DPF_TEMP_STEP)) lastDpfTemp = celsius
             }
         }
     }
@@ -663,11 +935,38 @@ class ObdManager private constructor(context: Context) {
         /** The pairing code printed on the vLinker BM+ start guide. */
         const val PAIRING_PIN = "1234"
 
-        /** BMW UDS DIDs read over the functional broadcast — see [Elm327.readDid]. */
-        private const val DID_ATF = 0x4650
-        private const val DID_GEAR = 0x5881
-        private const val DID_DPF_SOOT = 0x5774
-        private const val DID_DPF_TEMP = 0x579B
+        /**
+         * v5.1 — the DID candidates the probe tries, per value.
+         *
+         * These are the DIDs an N57/B57 DDE, EGS and KOMBI are known to answer for these values;
+         * the probe asks each of them once and keeps only the one that answers twice with a value
+         * that makes sense (see [decodeDid]). A candidate that does not answer costs one short
+         * read and leaves the field at `--`.
+         */
+        private val OIL_DIDS = intArrayOf(0x5806, 0x4600, 0xD116, 0x5805)
+        private val ATF_DIDS = intArrayOf(0x4650)
+        private val GEAR_DIDS = intArrayOf(0x5881)
+        private val DPF_SOOT_DIDS = intArrayOf(0x5774, 0x5870)
+        private val DPF_TEMP_DIDS = intArrayOf(0x579B, 0xD130)
+        private val FUEL_DIDS = intArrayOf(0x5824)
+
+        /** How many probe candidates a poll round may try before the next value is read. */
+        private const val PROBES_PER_ROUND = 3
+
+        /** [Probe.tolerance] value that reads a candidate once, without the second confirmation. */
+        private const val NO_CONFIRM = -1
+
+        /** The probe's own timeout: short, because it asks several candidates before one answers. */
+        private const val PROBE_TIMEOUT = 1200L
+
+        /** A confirmed value's poll timeout — the module is known to answer here. */
+        private const val EXTENDED_TIMEOUT = 1500L
+
+        /** How far a temperature may move between two polls before it is taken as a misread. */
+        private const val TEMP_STEP = 12
+        private const val DPF_STEP = 6
+        private const val DPF_TEMP_STEP = 60
+        private const val FUEL_STEP = 8
 
         /** How many slow values take turns; two are read per round. */
         private const val EXTRA_SLOTS = 10

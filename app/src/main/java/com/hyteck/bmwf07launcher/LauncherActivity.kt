@@ -466,10 +466,16 @@ class LauncherActivity : ScaledActivity() {
             ModeRail.Item.HOME -> setMode(LauncherMode.IDRIVE_HOME)
             ModeRail.Item.SPLIT -> setMode(LauncherMode.SPLIT)
             ModeRail.Item.NAVI -> {
-                // The live map is the home screen's own rectangle; "NAVI" brings it forward
-                // rather than starting a second Naver Map, which would speak twice.
-                setMode(LauncherMode.IDRIVE_HOME)
-                handler.postDelayed({ mapDisplay?.ensureRunning() }, 350L)
+                // v5.1 (2026-12-04): the home screen's map is a preview in a fixed rectangle, so
+                // `NAVI` on the home screen opens the real app full screen. From any other screen
+                // it still means "bring the home screen's map forward", which cannot start a
+                // second Naver Map and let it speak twice.
+                if (mode == LauncherMode.IDRIVE_HOME) {
+                    openNaverFullScreen()
+                } else {
+                    setMode(LauncherMode.IDRIVE_HOME)
+                    handler.postDelayed({ mapDisplay?.ensureRunning() }, 350L)
+                }
             }
             ModeRail.Item.CAR -> setMode(LauncherMode.SPORT)
             ModeRail.Item.APPS -> openDrawer()
@@ -479,12 +485,10 @@ class LauncherActivity : ScaledActivity() {
 
     private fun onQuickLaunch(quick: com.hyteck.bmwf07launcher.ui.IdriveHomeView.Quick) {
         if (quick == com.hyteck.bmwf07launcher.ui.IdriveHomeView.Quick.NAVER) {
-            val display = mapDisplay
-            if (display == null) {
-                toast(getString(R.string.mode_navi_missing))
-            } else {
-                display.ensureRunning()
-            }
+            // v5.1 (2026-12-04): the chip is the map that is already drawn on the right of the
+            // home screen — pressing it opens Naver Map itself, full screen, at the same place
+            // and route the preview was showing (see [openNaverFullScreen]).
+            openNaverFullScreen()
             return
         }
         val pkg = resolveChip(quick.key)
@@ -676,13 +680,44 @@ class LauncherActivity : ScaledActivity() {
         scheduleDockHide()
     }
 
-    private fun enterHome() {
+    /**
+     * v5.1 (2026-12-04) — `NAVER MAP` on the home screen and `NAVI` on the rail while the home
+     * screen is up: open **Naver Map itself, full screen**.
+     *
+     * The picture on the right of the home screen is that app running on a virtual display of its
+     * own. Bringing the phone's own copy forward while that one is still alive would put two
+     * Naver Maps on the unit and both would speak (the user's "왜 네비 소리가 두번씩 들리지?" of
+     * 2026-11-27), so the home copy is released first — [HomeMapDisplay.stop] detaches the surface
+     * and releases the display, and the app's task is moved off that display by the platform.
+     * The launch intent then resumes that same task on the main display, so a route that was being
+     * guided is kept rather than restarted. Coming back to the launcher starts the preview again
+     * in the right-hand rectangle ([startHomeMap] from `onResume`).
+     */
+    private fun openNaverFullScreen() {
+        mapDisplay?.stop()
+        binding.homeLayer.setMapLive(false)
+        binding.homeLayer.setMapNote(getString(R.string.map_loading))
+        val intent = repo.launchIntent(HomeMapDisplay.PACKAGE)
+        if (intent == null) {
+            toast(getString(R.string.mode_navi_missing))
+            return
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            toast("NAVER MAP — ${e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Starts (or re-points) the live map in the home screen's rectangle. Called when the home
+     * screen is entered and on every resume, so a map released by [openNaverFullScreen] or by a
+     * trip into another app is back in place when the launcher is in front again.
+     */
+    private fun startHomeMap() {
+        if (mode != LauncherMode.IDRIVE_HOME || isFinishing || isDestroyed) return
         val home = binding.homeLayer
-        home.setRailSelected(ModeRail.Item.HOME)
-        home.playEntrance()
-        updateModeClocks()
-        nowPlaying?.start()
-        home.setNowPlaying(nowPlaying?.current())
         home.post {
             if (mode != LauncherMode.IDRIVE_HOME || isFinishing || isDestroyed) return@post
             val display = mapDisplay ?: HomeMapDisplay(
@@ -694,6 +729,16 @@ class LauncherActivity : ScaledActivity() {
             ).also { mapDisplay = it }
             display.start()
         }
+    }
+
+    private fun enterHome() {
+        val home = binding.homeLayer
+        home.setRailSelected(ModeRail.Item.HOME)
+        home.playEntrance()
+        updateModeClocks()
+        nowPlaying?.start()
+        home.setNowPlaying(nowPlaying?.current())
+        startHomeMap()
         handler.removeCallbacks(modeClockTick)
         handler.postDelayed(modeClockTick, MODE_CLOCK_MS)
     }
@@ -2368,6 +2413,12 @@ class LauncherActivity : ScaledActivity() {
         } else {
             handler.removeCallbacks(restoreRunnable)
         }
+
+        // v5.1 (2026-12-04): the home screen's map is released whenever the launcher leaves the
+        // front (another app, the reverse camera, the full-screen Naver Map the NAVER MAP chip
+        // opens). Coming back puts it in its rectangle again — [HomeMapDisplay.start] is a no-op
+        // while it is already running.
+        startHomeMap()
     }
 
     /**

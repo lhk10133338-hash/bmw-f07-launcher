@@ -79,6 +79,7 @@
     <string name="mode_hint">런처를 켜면 이 화면으로 시작합니다. 운전 중에는 왼쪽 레일(홈·분할·내비·카·앱·설정)이나 분할 화면 독의 iD·M 버튼으로 바로 바꿀 수 있고, 바꾼 화면은 다음 시작에 영향을 주지 않습니다.</string>
     <string name="mode_clock_sub">CHEONAN / F07 530d xDrive</string>
     <string name="mode_navi_missing">네이버 지도가 설치되어 있지 않습니다</string>
+    <string name="map_loading">지도 연결 중</string>
     <string name="navi_listener_label">BMW MN-Launcher 길안내</string>
     <string name="section_navi">길안내 알림 (턴바이턴 카드)</string>
     <string name="navi_access_on">네이버 지도 알림 접근 허용됨 · 안내 중에 상단 카드가 뜹니다</string>

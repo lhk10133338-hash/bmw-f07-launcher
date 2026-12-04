@@ -119,6 +119,10 @@ class IdriveHomeView @JvmOverloads constructor(
         private const val CLOCK_RIGHT = 1712f
         private const val CLOCK_ROOM = 210f
         private const val SPEED_X = 1894f
+
+        /** The clear space between the speed digits and their `km/h` unit (v5.1). */
+        private const val KMH_GAP = 15f
+
         private const val SPEED_GAUGE_L = 2058f
         private const val SPEED_GAUGE_W = 126f
         private const val RPM_X = 2226f
@@ -377,12 +381,19 @@ class IdriveHomeView @JvmOverloads constructor(
         canvas.translate(offX, offY)
         canvas.scale(scale, scale)
 
-        // The base: opaque under the cards, so a map that is still starting shows the fallback.
+        // v5.1 fix (2026-12-04): this rectangle used to be painted over the whole 2560 px row on
+        // every frame, so once `mapLive` became true the drawn fallback left but the opaque
+        // `#FF0A0E16` stayed — and the live Naver Map underneath the content layer was covered by
+        // it, which is exactly the black right half the user photographed in the car. The opaque
+        // base now belongs to the fallback alone: with a live map the content layer paints only
+        // the scrim (solid to x 480, a fade to transparent by x 920), and everything right of it
+        // is transparent, so the map shows through.
         fill.shader = null
-        fill.color = BG
-        canvas.drawRect(0f, 0f, DESIGN_W, MAP_T + MAP_H, fill)
-
-        if (!mapLive) drawMapFallback(canvas)
+        if (!mapLive) {
+            fill.color = BG
+            canvas.drawRect(0f, 0f, DESIGN_W, MAP_T + MAP_H, fill)
+            drawMapFallback(canvas)
+        }
         drawScrim(canvas)
         staggered(canvas, 0) { drawTopStrip(canvas) }
         staggered(canvas, 1) { drawTelemetryCard(canvas) }
@@ -835,13 +846,15 @@ class IdriveHomeView @JvmOverloads constructor(
         // v5.0 fix (2026-12-04): the unit used to be drawn right after `digitsWidth()`, and that
         // call leaves the paint on DSEG7 at 38 px — so `km/h` came out as giant segment glyphs
         // that ran into the gauge. The width is measured first, the unit's own paint set after.
+        // v5.1 (2026-12-04): `7f` left `km/h` almost touching a one-digit reading (the user's
+        // `0` in the car photo). The unit keeps a clear gap from the digits whatever their count.
         val speedWidth = dsegWidth(speed?.toString() ?: "888", 38f)
         text.typeface = orbitronBold
         text.textSize = 13f
         text.letterSpacing = 0f
         text.textSkewX = F1.SKEW
         text.color = UNIT
-        canvas.drawText("km/h", SPEED_X + speedWidth + 7f, 79f, text)
+        canvas.drawText("km/h", SPEED_X + speedWidth + KMH_GAP, 79f, text)
         drawGauge(canvas, SPEED_GAUGE_L, 26f, SPEED_GAUGE_W, 46f, 22, speedRatio)
 
         separator(canvas, 2212f, 22f, 82f)
@@ -1157,6 +1170,15 @@ class IdriveHomeView @JvmOverloads constructor(
         canvas.drawText(shown ?: "--", x, baseline, text)
     }
 
+    /**
+     * The speed and rev digits.
+     *
+     * v5.1 (2026-12-04): the faint `888` / `8888` ghost that used to be painted behind the reading
+     * is gone — the user asked for the real digits alone ("속도계 뒤 회색 세그먼트는 지워"). [ghost]
+     * stays as the width reference the card reserves for the number, so the unit and the gauge
+     * never jump when the value goes from one digit to three.
+     */
+    @Suppress("UNUSED_PARAMETER")
     private fun drawDigits(
         canvas: Canvas,
         shown: String?,
@@ -1168,23 +1190,18 @@ class IdriveHomeView @JvmOverloads constructor(
     ) {
         text.letterSpacing = 0f
         text.textAlign = Paint.Align.LEFT
-        text.typeface = dseg
-        text.textSize = size
-        // The DSEG7 face is italic already; the sport lean would double it.
-        text.textSkewX = 0f
-        text.color = GHOST
-        canvas.drawText(ghost, left, baseline, text)
         if (shown == null) {
             text.typeface = orbitronBold
             text.textSize = size * 0.7f
             text.textSkewX = F1.SKEW
             text.color = DIM
             canvas.drawText("--", left, baseline, text)
-            text.textSkewX = F1.SKEW
             return
         }
         text.typeface = dseg
         text.textSize = size
+        // The DSEG7 face is italic already; the sport lean would double it.
+        text.textSkewX = 0f
         text.color = color
         canvas.drawText(shown, left, baseline, text)
         text.textSkewX = F1.SKEW
@@ -1282,7 +1299,6 @@ class IdriveHomeView @JvmOverloads constructor(
     private val CELL_FILL = 0xF0131720.toInt()
     private val CELL_EDGE = 0x14FFFFFF
     private val TRACK = 0x33FFFFFF
-    private val GHOST = 0xFF2C313A.toInt()
     private val SEGMENT_OFF = 0xFF2C313A.toInt()
     private val UNIT = 0xFF8A93A0.toInt()
 

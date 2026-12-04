@@ -1,6 +1,7 @@
 package com.hyteck.bmwf07launcher.obd
 
 import android.os.SystemClock
+import java.util.Locale
 
 /**
  * v4.20 — the ELM327 conversation over an [ObdLink].
@@ -11,6 +12,18 @@ import android.os.SystemClock
  * class throws to the UI.
  */
 class Elm327(private val link: ObdLink) {
+
+    /**
+     * False once the adapter has answered `?` to `ATCEA`: this firmware has no extended
+     * addressing, so the routes that need it are skipped and the address byte goes into the
+     * payload instead (v5.1).
+     */
+    @Volatile
+    var extendedAddressSupported: Boolean = true
+        private set
+
+    /** True once the one post-`ATCEA` check of the standard PIDs has been made (v5.1). */
+    private var ceaRestoreChecked = false
 
     /**
      * Counts frames the link refused to take. The manager treats a burst of them as a dead link
@@ -139,13 +152,118 @@ class Elm327(private val link: ObdLink) {
     }
 
     /**
+     * v5.1 — one way of reaching a module on the car's bus.
+     *
+     * A BMW F-series car is not one plain OBD-II device: the values this launcher wants (engine
+     * oil, gearbox oil, the gear, the particle filter) live in the DDE, the EGS and the KOMBI, and
+     * those modules only answer a `22 xx xx` read when the request carries their own target
+     * address. Three routes exist on this car and the unit's firmware decides which one works:
+     *
+     *  - [extendedAddress] — D-CAN extended addressing: `ATCEA 12` makes the adapter put `12` in
+     *    front of the payload, the way BMW's own tools address the DDE on header `6F1`;
+     *  - [framePrefix] — the same address byte written into the request itself (`12 22 58 06`),
+     *    for a clone whose `ATCEA` is missing or ignored;
+     *  - plain 11-bit (`7E0`, `7E1`) UDS, and the OBD-II broadcast (`7DF`) as the last candidate.
+     *
+     * The route is picked by probing once per connection (see `ObdManager`), never guessed at.
+     */
+    data class Route(
+        /** What the log and the settings screen call this route. */
+        val label: String,
+        /** The CAN header the request goes out on (`ATSH`). */
+        val header: String,
+        /** `ATCEA` extended address, or null for a request without one. */
+        val extendedAddress: String? = null,
+        /** Address byte written into the payload itself when `ATCEA` is not usable. */
+        val framePrefix: String? = null
+    )
+
+    /**
+     * v5.1 — runs [block] with the adapter pointed at one module and always puts it back.
+     *
+     * Everything the launcher does afterwards (`010C`, `010D`, the standard PIDs the HUD reads
+     * every second) needs the OBD-II broadcast header, so a route is never left in place: the
+     * `finally` sends `ATSH 7DF` again, and clears an extended address it set. Nothing here throws:
+     * an adapter that answers `?` to `ATCEA` simply sends the request without the address byte, and
+     * the caller sees `NO DATA` and moves to the next route.
+     */
+    fun <T> withHeader(header: String, cea: String? = null, cra: String? = null, block: () -> T): T {
+        // The plain broadcast needs no setting up and no restoring — that is the fast path the
+        // one-second PID poll takes.
+        if (header.equals(BROADCAST_HEADER, true) && cea == null && cra == null) return block()
+        var usedCea = false
+        try {
+            if (cra != null) command("ATCRA $cra", 700)
+            if (cea != null) {
+                if (!extendedAddressSupported) return block()
+                val answer = command("ATCEA $cea", 700)
+                if (isRefused(answer)) {
+                    extendedAddressSupported = false
+                    ObdLog.add("ATCEA 를 지원하지 않는 어댑터 — 주소 바이트를 직접 넣는 경로로 시도합니다")
+                    return block()
+                }
+                usedCea = true
+            }
+            command("ATSH $header", 700)
+            return block()
+        } finally {
+            command("ATSH $BROADCAST_HEADER", 700)
+            if (usedCea) {
+                command("ATCEA 00", 700)
+                verifyBroadcastHeader()
+            }
+            if (cra != null) command("ATCRA 7FF", 700)
+        }
+    }
+
+    /**
+     * Confirms, once per session, that clearing the extended address really put the adapter back on
+     * the OBD-II broadcast.
+     *
+     * If a firmware kept the address byte, every standard PID (`010C`, `010D` and the rest of the
+     * HUD) would fail from then on — a far worse fault than a missing oil temperature. The check is
+     * one `0100`, and when it does not parse, the extended route is dropped for the rest of the
+     * session and the protocol is re-detected, so the launcher keeps its speed and revs.
+     */
+    private fun verifyBroadcastHeader() {
+        if (ceaRestoreChecked) return
+        ceaRestoreChecked = true
+        val answer = command("0100", 1500)
+        if (parsePid(answer, 0x00) == null) {
+            extendedAddressSupported = false
+            ObdLog.add("ATCEA 복구를 확인하지 못했습니다 — 이후 표준 주소만 사용합니다")
+            command("ATSP0", 2000)
+        }
+    }
+
+    /** `?` and `ERROR` are how every ELM327 clone says "I do not know that command". */
+    private fun isRefused(answer: String): Boolean {
+        val cleaned = tidy(answer)
+        return cleaned == "?" || cleaned.contains("?") || cleaned.uppercase().contains("ERROR")
+    }
+
+    /**
+     * v5.1 — `22 <DID>` asked of one specific module.
+     *
+     * [timeoutMs] is short here on purpose: the probe tries a handful of candidates before it
+     * finds the one a module answers, and each of them must not cost a second and a half.
+     */
+    fun readDid(route: Route, did: Int, timeoutMs: Long = 1500): IntArray? {
+        if (route.extendedAddress != null && !extendedAddressSupported) return null
+        val didText = "22%04X".format(did)
+        val request = if (route.framePrefix != null) "${route.framePrefix} $didText" else didText
+        val raw = withHeader(route.header, route.extendedAddress) { command(request, timeoutMs) }
+        if (raw.isBlank()) return null
+        return parseDid(raw, did)
+    }
+
+    /**
      * BMW UDS `22 <DID>` (ReadDataByIdentifier) — the data bytes of the `62 <DID>` answer.
      *
      * v4.21 reads the enhanced values this way: transmission oil temperature, gear, DPF soot mass
-     * and filter temperature. The ELM is left on its default functional addressing (`7DF`), which
-     * is where an F-series car answers mode 22 on the 58xx/46xx block; a module that does not
-     * answer, a negative answer (`7F 22 …`) or `NO DATA` all simply return `null`, and the bar
-     * keeps `--` for that field.
+     * and filter temperature. v5.1 asks these of the module that holds them (see [Route]); a module
+     * that does not answer, a negative answer (`7F 22 …`) or `NO DATA` all simply return `null`,
+     * and the bar keeps `--` for that field.
      */
     fun readDid(did: Int, timeoutMs: Long = 2500): IntArray? {
         val request = "22%04X".format(did)
@@ -163,6 +281,9 @@ class Elm327(private val link: ObdLink) {
     // --------------------------------------------------------------- parsing
 
     companion object {
+
+        /** The OBD-II functional broadcast: where the standard PIDs live. */
+        const val BROADCAST_HEADER = "7DF"
 
         /** `12.6V` / `12.6 V` → 12.6. */
         fun parseVoltage(raw: String): Double? {
@@ -226,6 +347,7 @@ class Elm327(private val link: ObdLink) {
             return token.toIntOrNull(16)
         }
 
+
         /**
          * Finds the `62 <DID high> <DID low> …` answer of a mode-22 read.
          *
@@ -237,46 +359,41 @@ class Elm327(private val link: ObdLink) {
             if (raw.isBlank()) return null
             val high = "%02X".format((did shr 8) and 0xFF)
             val low = "%02X".format(did and 0xFF)
-            val compactHeader = "62$high$low"
+            val marker = "62$high$low"
             for (line in raw.split('\r', '\n')) {
                 val cleaned = line.replace(">", " ").trim()
                 if (cleaned.isEmpty()) continue
-                val upper = cleaned.uppercase()
-                if (upper.contains("NO DATA") || upper.contains("STOPPED") ||
-                    upper.contains("UNABLE") || upper.contains("ERROR") || upper.contains("7F 22") ||
-                    upper == "?"
+                // One form for every clone: no spaces (the handshake sends `ATS0`), so the answer
+                // is read as one hex run and the `62 <DID>` pair is looked for anywhere in it.
+                // v5.1: a D-CAN answer can carry the address bytes in front (`F1 12 62 58 06 …`),
+                // so the marker is no longer required to start the line.
+                val compact = cleaned
+                    .replace(" ", "")
+                    .replace("\t", "")
+                    .uppercase(Locale.US)
+                if (compact.contains("NODATA") || compact.contains("STOPPED") ||
+                    compact.contains("UNABLE") || compact.contains("ERROR") || compact == "?"
                 ) {
                     continue
                 }
-                val tokens = cleaned.split(' ', '\t').filter { it.isNotEmpty() }
-                var start = -1
-                for (index in 0 until tokens.size - 2) {
-                    if (tokens[index].equals("62", true) &&
-                        tokens[index + 1].equals(high, true) &&
-                        tokens[index + 2].equals(low, true)
-                    ) {
-                        start = index + 3
+                if (compact.startsWith("7F")) continue
+                val at = compact.indexOf(marker)
+                if (at < 0) continue
+                val body = compact.substring(at + marker.length)
+                if (body.isEmpty() || body.length % 2 != 0) continue
+                val bytes = ArrayList<Int>()
+                var index = 0
+                var good = true
+                while (index + 1 < body.length) {
+                    val value = body.substring(index, index + 2).toIntOrNull(16)
+                    if (value == null) {
+                        good = false
                         break
                     }
+                    bytes.add(value)
+                    index += 2
                 }
-                if (start >= 0) {
-                    val bytes = tokens.drop(start).mapNotNull { hexByte(it) }
-                    if (bytes.isNotEmpty()) return bytes.toIntArray()
-                }
-                val compact = cleaned.replace(" ", "")
-                if (compact.length > 6 && compact.length % 2 == 0 &&
-                    compact.startsWith(compactHeader, true) && compact.startsWith("7F").not()
-                ) {
-                    val body = compact.substring(6)
-                    val bytes = ArrayList<Int>()
-                    var index = 0
-                    while (index + 1 < body.length) {
-                        val value = body.substring(index, index + 2).toIntOrNull(16) ?: return null
-                        bytes.add(value)
-                        index += 2
-                    }
-                    if (bytes.isNotEmpty()) return bytes.toIntArray()
-                }
+                if (good && bytes.isNotEmpty()) return bytes.toIntArray()
             }
             return null
         }
