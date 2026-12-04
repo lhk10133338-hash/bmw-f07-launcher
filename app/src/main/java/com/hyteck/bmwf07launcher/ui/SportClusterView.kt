@@ -312,6 +312,16 @@ class SportClusterView @JvmOverloads constructor(
         }
     }
 
+    /**
+     * v5.4 — the shift lights' flash tick.
+     *
+     * The red end blinks above 2,800 rpm and nothing else on this screen moves at that moment, so
+     * the flash gets its own repaint one phase apart (~9 fps) instead of keeping the whole cluster
+     * on a 60 fps software redraw: the cluster draws with a software layer for its neon glows, and a
+     * permanent 60 fps redraw at motorway revs is not what a head unit should be doing.
+     */
+    private val blinkTick = Runnable { invalidate() }
+
     private var scale = 1f
     private var offX = 0f
     private var offY = 0f
@@ -387,6 +397,7 @@ class SportClusterView @JvmOverloads constructor(
         sweepAnim?.cancel()
         sweepAnim = null
         removeCallbacks(frameClock)
+        removeCallbacks(blinkTick)
         frameClockRunning = false
         lastFrameAt = 0L
         speedCeremony = -1f
@@ -529,9 +540,6 @@ class SportClusterView @JvmOverloads constructor(
     /** True while the needle still has to reach its reading or a tick is still pulsing. */
     private fun frameNeeded(): Boolean {
         if (hasPulseRunning()) return true
-        // v5.4: above 2,800 rpm the shift lights flash, so the clock has to keep running for them.
-        val revs = reading.rpm
-        if (revs != null && revs >= SHIFT_BLINK_RPM) return true
         val speed = displaySpeed
         val rpm = displayRpm
         if (speed != null && reading.speedKph != null &&
@@ -735,6 +743,10 @@ class SportClusterView @JvmOverloads constructor(
             }
         }
         fill.maskFilter = null
+        if (redLine) {
+            removeCallbacks(blinkTick)
+            postDelayed(blinkTick, SHIFT_BLINK_MS / 2)
+        }
     }
 
     // ------------------------------------------------------------- the gauges
