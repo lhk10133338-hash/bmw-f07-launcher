@@ -1255,6 +1255,7 @@ class ObdManager private constructor(context: Context) {
         var asked = 0
         var answered = 0
         var stopped = false
+        val answeredDids = ArrayList<String>()
         ObdLog.add(
             "DID 스캔 시작 · 7DF · ${DID_SCAN_RANGES.joinToString(", ") { range ->
                 "%04X~%04X".format(range.first, range.last)
@@ -1272,6 +1273,7 @@ class ObdManager private constructor(context: Context) {
                     val answer = session.scanDid(did, Elm327.SCAN_TIMEOUT_MS)
                     if (answer != null) {
                         answered++
+                        answeredDids.add("%04X".format(did))
                         ObdLog.add("DID %04X ← %s".format(did, answer))
                     }
                     if (asked % DID_SCAN_PROGRESS_EVERY == 0) {
@@ -1286,6 +1288,13 @@ class ObdManager private constructor(context: Context) {
         }
         val seconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0
         val head = if (stopped) "DID 스캔 중지" else "DID 스캔 완료"
+        // The settings screen shows only the tail of the log, so the answered DIDs are repeated
+        // here as a compact list: whatever scrolled away, this is the line the user photographs.
+        if (answeredDids.isNotEmpty()) {
+            answeredDids.chunked(DID_SCAN_LIST_PER_LINE).forEachIndexed { index, chunk ->
+                ObdLog.add("DID 응답 ${index + 1} · ${chunk.joinToString(",")}")
+            }
+        }
         ObdLog.add(
             "$head · ${asked}개 질의 · 응답 ${answered}개 · %.1f초".format(seconds)
         )
@@ -1461,6 +1470,9 @@ class ObdManager private constructor(context: Context) {
 
         /** One progress line per this many DIDs, so a long scan is visibly alive. */
         private const val DID_SCAN_PROGRESS_EVERY = 64
+
+        /** How many answered DIDs the closing summary puts on one line. */
+        private const val DID_SCAN_LIST_PER_LINE = 20
 
         /** Every how many rounds a probe candidate is tried — one short 7DF read, no switching. */
         private const val PROBE_EVERY_ROUNDS = 1

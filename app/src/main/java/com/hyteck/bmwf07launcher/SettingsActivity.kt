@@ -1092,7 +1092,7 @@ class SettingsActivity : ScaledActivity() {
         const val REQUEST_SHIZUKU = 4201
 
         /** Lines of OBD log kept on screen (the ring itself holds 120). */
-        const val LOG_LINES = 12
+        const val LOG_LINES = 16
         const val LOG_TICK_MS = 1_000L
 
         /** The code printed on the vLinker BM+ start guide. */

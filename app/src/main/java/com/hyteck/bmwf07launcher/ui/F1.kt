@@ -8,19 +8,29 @@ import android.graphics.Paint
  * Sport cluster both use: the neon gradient and its blend, the sport lean, and the centred text
  * both of them draw.
  *
- * The stops are the ones the user confirmed in the v4.21 HUD (`#00E5FF → #00FF88 → #FFE600 →
- * #FF5E00 → #FF0038`), so a gauge on the home screen fills with exactly the colour it fills with
- * on the split screen's bar.
+ * v5.4 (2026-12-04): the user asked for the gauges to *show* the difference —
+ * *"게이지에서 색깔을 좀더 많이 넣어서 속도가 조금만 올라가도 차이가 느껴지게 바꿔 게이지 모두"* — so
+ * the five stops the v4.21 bar used are replaced by an eight-stop spectrum that spends most of its
+ * length on the range a car actually drives in: the first five stops (deep blue → sky → cyan →
+ * emerald → gold) cover 0 … 56 % of a gauge, which is 0 … 145 km/h and 0 … 3,000 rpm here. A
+ * change of 15 km/h is a visible shift of hue instead of a barely moved dot on one long ramp.
  */
 internal object F1 {
 
+    /** The gauge spectrum, from the bottom of a scale to its top. */
     val STOPS = intArrayOf(
-        0xFF00E5FF.toInt(),
-        0xFF00FF88.toInt(),
-        0xFFFFE600.toInt(),
-        0xFFFF5E00.toInt(),
-        0xFFFF0038.toInt()
+        0xFF0055FF.toInt(), // 0.00  deep blue
+        0xFF00B4FF.toInt(), // 0.14  M sky blue
+        0xFF00F0D4.toInt(), // 0.28  cyan
+        0xFF44EE55.toInt(), // 0.42  emerald / lime
+        0xFFFFD000.toInt(), // 0.56  gold yellow
+        0xFFFF6A00.toInt(), // 0.72  orange
+        0xFFFF1E38.toInt(), // 0.86  M red
+        0xFFD50055.toInt()  // 1.00  hot purple-red
     )
+
+    /** Where each of [STOPS] sits on the scale (0..1) — the stops are not evenly spaced. */
+    val STOP_POSITIONS = floatArrayOf(0f, 0.14f, 0.28f, 0.42f, 0.56f, 0.72f, 0.86f, 1f)
 
     /**
      * The forward lean of every label and number (the user's `textSkewX` request of 2026-12-04):
@@ -28,11 +38,19 @@ internal object F1 {
      */
     const val SKEW = -0.15f
 
-    /** Colour at [t] (0..1) along the neon gradient. */
+    /**
+     * Colour at [t] (0..1) along the gauge spectrum.
+     *
+     * The stops sit where [STOP_POSITIONS] puts them, not at a fixed step, so the tint moves with
+     * the reading the way the spectrum above was laid out.
+     */
     fun gradient(t: Float): Int {
-        val clamped = t.coerceIn(0f, 1f) * (STOPS.size - 1)
-        val index = clamped.toInt().coerceAtMost(STOPS.size - 2)
-        return blend(STOPS[index], STOPS[index + 1], clamped - index)
+        val clamped = t.coerceIn(0f, 1f)
+        var index = 0
+        while (index < STOP_POSITIONS.size - 2 && clamped > STOP_POSITIONS[index + 1]) index++
+        val span = STOP_POSITIONS[index + 1] - STOP_POSITIONS[index]
+        val local = if (span <= 0f) 0f else (clamped - STOP_POSITIONS[index]) / span
+        return blend(STOPS[index], STOPS[index + 1], local)
     }
 
     fun blend(from: Int, to: Int, t: Float): Int {

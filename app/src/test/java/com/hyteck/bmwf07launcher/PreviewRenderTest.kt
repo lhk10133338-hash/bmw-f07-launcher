@@ -12,6 +12,8 @@ import com.hyteck.bmwf07launcher.navi.Turn
 import com.hyteck.bmwf07launcher.ui.HudReading
 import com.hyteck.bmwf07launcher.ui.IdriveHomeView
 import com.hyteck.bmwf07launcher.ui.SportClusterView
+import android.graphics.PointF
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -176,5 +178,177 @@ class PreviewRenderTest {
             view.setNowPlaying(media)
             render(view, "BMW-MN-Launcher-v5.1-Sport-$speed.png")
         }
+    }
+    /**
+     * v5.4 — the shift lights at a normal diesel gear change.
+     *
+     * The bar is scaled to 1,200~2,600 rpm now, so a drive at ~2,000 rpm has to show blue, amber
+     * and the first orange, not the three blue slivers the 5,500 rpm scaling left there.
+     */
+    @Test
+    fun sportClusterShiftLightsAtCruise() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val view = SportClusterView(context)
+        view.setReading(reading.copy(rpm = 2100, speedKph = 62, gear = "D4"))
+        view.setClock("PM 9:58")
+        view.setNowPlaying(media)
+        render(view, "BMW-MN-Launcher-v5.4-Sport-shift.png")
+    }
+
+    /**
+     * v5.4 (2026-12-04) — the cluster's two telemetry cards, drawn and then measured.
+     *
+     * The user photographed the screen and the right card was lying on the rev ribbon's `0`~`1`
+     * end (*"요거는 계기판 가리는데..."*); the left one was doing the same to the speed ribbon's
+     * `0`~`30`. The picture below is the proof by eye, and the walk after it is the proof by
+     * number: both gauge bands are sampled along their own edges and across their width, and every
+     * sample has to stay [MIN_GAP] px clear of both cards — the same quads the view paints, taken
+     * from its own constants, so moving either side back fails here.
+     */
+    @Test
+    fun sportClusterCardsClearOfGauges() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val view = SportClusterView(context)
+        view.setReading(reading)
+        view.setClock("PM 9:58")
+        view.setNowPlaying(media)
+        render(view, "BMW-MN-Launcher-v5.4-Sport.png")
+
+        val cards = listOf(
+            quad(
+                SportClusterView.TORQUE_L, SportClusterView.TORQUE_T,
+                SportClusterView.TORQUE_R, SportClusterView.TORQUE_B
+            ),
+            quad(
+                SportClusterView.ECON_L, SportClusterView.ECON_T,
+                SportClusterView.ECON_R, SportClusterView.ECON_B
+            )
+        )
+        val gauges = listOf(
+            "SPEED" to band(SportClusterView.SPEED_OUTER, SportClusterView.SPEED_INNER),
+            "RPM" to band(SportClusterView.RPM_OUTER, SportClusterView.RPM_INNER)
+        )
+        for ((name, band) in gauges) {
+            for ((index, card) in cards.withIndex()) {
+                val gap = polygonGap(band, card)
+                assertTrue(
+                    "$name ribbon is ${"%.1f".format(gap)} px from card $index " +
+                        "(needs $MIN_GAP): the card is on the gauge again",
+                    gap >= MIN_GAP
+                )
+            }
+        }
+    }
+
+    /** The four corners of one card, in the order [angledCard] paints them. */
+    private fun quad(l: Float, t: Float, r: Float, b: Float): List<PointF> {
+        val skew = (b - t) * SportClusterView.SKEW_RATIO
+        return listOf(
+            PointF(l, b), PointF(r, b), PointF(r + skew, t), PointF(l + skew, t)
+        )
+    }
+
+    /** Both edges of one ribbon plus the two end caps that close the band. */
+    private fun band(outer: Array<PointF>, inner: Array<PointF>): List<PointF> {
+        val points = ArrayList<PointF>()
+        for (edge in listOf(outer, inner)) {
+            for (index in 0..SAMPLES) {
+                points.add(along(edge, index / SAMPLES.toFloat()))
+            }
+        }
+        for (corner in listOf(0, 2)) {
+            for (index in 0..SAMPLES / 4) {
+                val t = index / (SAMPLES / 4f)
+                points.add(
+                    PointF(
+                        outer[corner].x + (inner[corner].x - outer[corner].x) * t,
+                        outer[corner].y + (inner[corner].y - outer[corner].y) * t
+                    )
+                )
+            }
+        }
+        return points
+    }
+
+    /** A point at [t] along a three-point polyline — the same walk the view's `pathPoint` does. */
+    private fun along(points: Array<PointF>, t: Float): PointF {
+        val first = kotlin.math.hypot(
+            (points[1].x - points[0].x).toDouble(), (points[1].y - points[0].y).toDouble()
+        )
+        val second = kotlin.math.hypot(
+            (points[2].x - points[1].x).toDouble(), (points[2].y - points[1].y).toDouble()
+        )
+        val distance = t.coerceIn(0f, 1f) * (first + second)
+        return if (distance <= first) {
+            PointF(
+                points[0].x + (points[1].x - points[0].x) * (distance / first).toFloat(),
+                points[0].y + (points[1].y - points[0].y) * (distance / first).toFloat()
+            )
+        } else {
+            val k = ((distance - first) / second).toFloat()
+            PointF(
+                points[1].x + (points[2].x - points[1].x) * k,
+                points[1].y + (points[2].y - points[1].y) * k
+            )
+        }
+    }
+
+    /** How far the band's outline stays from the card: 0 or less means they touch or overlap. */
+    private fun polygonGap(band: List<PointF>, card: List<PointF>): Float {
+        var best = Float.MAX_VALUE
+        for (point in band) {
+            if (inside(point, card)) return -1f
+            best = minOf(best, distanceToOutline(point, card))
+        }
+        for (corner in card) {
+            best = minOf(best, distanceToOutline(corner, band))
+        }
+        return best
+    }
+
+    private fun distanceToOutline(point: PointF, polygon: List<PointF>): Float {
+        var best = Float.MAX_VALUE
+        for (index in polygon.indices) {
+            val a = polygon[index]
+            val b = polygon[(index + 1) % polygon.size]
+            best = minOf(best, distanceToSegment(point, a, b))
+        }
+        return best
+    }
+
+    private fun distanceToSegment(p: PointF, a: PointF, b: PointF): Float {
+        val dx = b.x - a.x
+        val dy = b.y - a.y
+        val length = dx * dx + dy * dy
+        val t = if (length <= 0.0001f) 0f else (((p.x - a.x) * dx + (p.y - a.y) * dy) / length)
+            .coerceIn(0f, 1f)
+        val x = a.x + dx * t
+        val y = a.y + dy * t
+        return kotlin.math.hypot((p.x - x).toDouble(), (p.y - y).toDouble()).toFloat()
+    }
+
+    /** Ray casting, for a quad (or any simple polygon). */
+    private fun inside(p: PointF, polygon: List<PointF>): Boolean {
+        var hit = false
+        var j = polygon.lastIndex
+        for (i in polygon.indices) {
+            val a = polygon[i]
+            val b = polygon[j]
+            if ((a.y > p.y) != (b.y > p.y) &&
+                p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
+            ) {
+                hit = !hit
+            }
+            j = i
+        }
+        return hit
+    }
+
+    private companion object {
+        /** Samples per gauge edge. */
+        const val SAMPLES = 400
+
+        /** The clearance the cards must keep from both ribbons. */
+        const val MIN_GAP = 8f
     }
 }

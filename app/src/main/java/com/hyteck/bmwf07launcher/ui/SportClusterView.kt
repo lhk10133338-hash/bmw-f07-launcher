@@ -100,16 +100,31 @@ class SportClusterView @JvmOverloads constructor(
         private const val SPEED_HERO_SIZE = 190f
 
 
-        /** The two cards under the gauges. */
-        private const val TORQUE_L = 406f
-        private const val TORQUE_T = 460f
-        private const val TORQUE_R = 744f
-        private const val TORQUE_B = 581f
+        /**
+         * The two cards under the gauges.
+         *
+         * v5.4 (2026-12-04): the user photographed the cluster and the right card was sitting on
+         * the rev ribbon's `0`~`1` end — *"요거는 계기판 가리는데..."* — and the left one was doing
+         * the same to the speed ribbon's `0`~`30`. Both now live inside the ribbons, in the empty
+         * room under the hero digits:
+         *
+         *  - the speed ribbon's inner edge reaches x=435 at its lower end (y=548), so the left card
+         *    starts at 456 — 21 px clear of the band, 1 px of it never touched;
+         *  - the rev ribbon's inner edge reaches x=2145 there, so the right card ends at 2108; with
+         *    the card's own lean (+20 px at the top) its closest corner is 2133, still 12 px away.
+         *
+         * [SportClusterViewPreviewTest] walks both bands against these two quads, so a later move
+         * of either side cannot quietly put the cards back on the gauges.
+         */
+        internal const val TORQUE_L = 456f
+        internal const val TORQUE_T = 460f
+        internal const val TORQUE_R = 800f
+        internal const val TORQUE_B = 581f
 
-        private const val ECON_L = 1894f
-        private const val ECON_T = 460f
-        private const val ECON_R = 2306f
-        private const val ECON_B = 581f
+        internal const val ECON_L = 1856f
+        internal const val ECON_T = 460f
+        internal const val ECON_R = 2108f
+        internal const val ECON_B = 581f
 
         /** The five telemetry chips between them. */
         private const val CHIP_L = 850f
@@ -129,7 +144,7 @@ class SportClusterView @JvmOverloads constructor(
          * The one lean every card uses: 0.1667 of its own height (the small telemetry cards are
          * 14 / 84 = 9.5°), so the big frame, the side cards and the cells are all parallel.
          */
-        private const val SKEW_RATIO = 0.1667f
+        internal const val SKEW_RATIO = 0.1667f
 
         /** Cards the entrance staggers. */
         private const val CARD_COUNT = 7
@@ -151,21 +166,73 @@ class SportClusterView @JvmOverloads constructor(
 
         private const val SHIFT_COUNT = 30
 
+        /**
+         * v5.4 — where the shift lights live, on a diesel's rev range rather than on the redline.
+         *
+         * The outer pair lights at 1,200 rpm and the centre at 2,600, so every gear change this
+         * car makes (2,000~2,500 under normal driving) goes through blue, amber, orange and red.
+         */
+        internal const val SHIFT_START_RPM = 1200f
+        internal const val SHIFT_FULL_RPM = 2600f
+
+        /** Above this the red end flashes, so a held gear cannot be missed. */
+        internal const val SHIFT_BLINK_RPM = 2800f
+
+        /** One flash phase; a full on/off cycle is twice this. */
+        private const val SHIFT_BLINK_MS = 220L
+
+        /** The colours' own thresholds: blue under 1,800, amber to 2,200, orange to 2,400, then red. */
+        internal const val SHIFT_YELLOW_RPM = 1800f
+        internal const val SHIFT_ORANGE_RPM = 2200f
+        internal const val SHIFT_RED_RPM = 2400f
+
+        /**
+         * The revs at which sliver [index] of [count] lights.
+         *
+         * The slivers are numbered left to right, so the two outermost ones (index 0 and the last)
+         * are the first to light and the pair at the centre is the last. The distance is measured
+         * from the centre and normalised against the outermost sliver's own distance — without that
+         * the first light would come at ~1,250 rpm instead of the 1,200 the bar is drawn for.
+         */
+        internal fun shiftThresholdRpm(index: Int, count: Int): Float {
+            val half = count / 2f
+            val distance = kotlin.math.abs(index + 0.5f - half) / half
+            val outer = (half - 0.5f) / half
+            val inner = 0.5f / half
+            val span = (outer - inner).takeIf { it > 0.0001f } ?: 1f
+            val towardsOuter = ((distance - inner) / span).coerceIn(0f, 1f)
+            return SHIFT_START_RPM + (1f - towardsOuter) * (SHIFT_FULL_RPM - SHIFT_START_RPM)
+        }
+
+        /** The colour of one sliver, chosen by the revs it stands for — not by where the needle is. */
+        internal fun shiftColour(thresholdRpm: Float): Int = when {
+            thresholdRpm < SHIFT_YELLOW_RPM -> 0xFF37C8FF.toInt()
+            thresholdRpm < SHIFT_ORANGE_RPM -> 0xFFFFD000.toInt()
+            thresholdRpm < SHIFT_RED_RPM -> 0xFFFF8A00.toInt()
+            else -> 0xFFFF2D2D.toInt()
+        }
+
+        /** v5.4 — the two ribbons' edges, so the preview test can walk the bands themselves. */
+        internal val SPEED_OUTER = arrayOf(PointF(335f, 580f), PointF(145f, 345f), PointF(335f, 110f))
+        internal val SPEED_INNER = arrayOf(PointF(435f, 548f), PointF(305f, 345f), PointF(435f, 142f))
+        internal val RPM_OUTER = arrayOf(PointF(2245f, 580f), PointF(2435f, 345f), PointF(2245f, 110f))
+        internal val RPM_INNER = arrayOf(PointF(2145f, 548f), PointF(2275f, 345f), PointF(2145f, 142f))
+
         private const val SPEED_MAX = 260f
         private val SPEED_TICKS = arrayOf("0", "30", "60", "90", "120", "160", "200", "260")
 
         private const val RPM_MAX = 5500f
         private val RPM_TICKS = arrayOf("0", "1", "2", "3", "4", "5", "5.5")
 
-        /** SPEED ribbon: cyan → blue → purple → red. */
-        private val SPEED_COLORS = intArrayOf(
-            0xFF00E5FF.toInt(), 0xFF2E7BFF.toInt(), 0xFF8A4DFF.toInt(), 0xFFFF2D55.toInt()
-        )
+        /**
+         * v5.4 — both ribbons fill with the one eight-stop spectrum the user asked for, laid out
+         * where [F1.STOP_POSITIONS] puts it: 0 … 56 % of the band (0 … 145 km/h, 0 … 3,000 rpm)
+         * runs deep blue → sky → cyan → emerald → gold, so a small change of speed is a change of
+         * colour rather than the same blue a little further along.
+         */
+        private val SPEED_COLORS = F1.STOPS
 
-        /** RPM ribbon: cyan → blue → amber → red. */
-        private val RPM_COLORS = intArrayOf(
-            0xFF00E5FF.toInt(), 0xFF2E7BFF.toInt(), 0xFFFFC24D.toInt(), 0xFFFF2D2D.toInt()
-        )
+        private val RPM_COLORS = F1.STOPS
     }
 
     /** The three one-touch shortcuts on the media bar's right (v5.3 — they are real buttons). */
@@ -462,6 +529,9 @@ class SportClusterView @JvmOverloads constructor(
     /** True while the needle still has to reach its reading or a tick is still pulsing. */
     private fun frameNeeded(): Boolean {
         if (hasPulseRunning()) return true
+        // v5.4: above 2,800 rpm the shift lights flash, so the clock has to keep running for them.
+        val revs = reading.rpm
+        if (revs != null && revs >= SHIFT_BLINK_RPM) return true
         val speed = displaySpeed
         val rpm = displayRpm
         if (speed != null && reading.speedKph != null &&
@@ -599,10 +669,17 @@ class SportClusterView @JvmOverloads constructor(
     }
 
     /**
-     * The shift lights (the user's 2026-12-04 final): one slim dark-metal capsule with fourteen
-     * LED slivers — fifteen on each side of its centre, inside a ~860 px capsule. They light from the outside in as the revs
-     * climb: the outer pair is cyan blue, the middle amber and the pair at the centre red, each
-     * with a soft neon bloom. Nothing here is a fat block any more.
+     * The shift lights — one slim dark-metal capsule with thirty LED slivers, fifteen on each side
+     * of its centre, inside a ~860 px capsule.
+     *
+     * v5.4 (2026-12-04): the user's *"기어변속 타이밍도 이상해. 빨간색은 볼수가없다 ㅋㅋ"* and then
+     * *"변속 타이밍이 너무 높게 설정돼 있는 것 같아"* were both about the same thing — the bar was
+     * scaled to the 5,500 rpm redline, while this 530d's ZF 8HP shifts at 2,000~2,500, so the red
+     * half never lit and the colour never passed cyan. The bar is now a **diesel's** bar: each
+     * sliver has its own rev threshold ([shiftThresholdRpm]) from 1,200 rpm at the outer pair to
+     * 2,600 at the centre, so the lights climb through the gears the car actually uses — blue to
+     * 1,800, amber to 2,200, orange to 2,400, red from 2,400, all of it red by 2,600 — and above
+     * 2,800 the red end flashes. Nothing here is a fat block, and nothing is scaled to the redline.
      */
     private fun drawShiftLights(canvas: Canvas, cx: Float, top: Float) {
         // Thirty slivers across ~860 px (the user's 2026-12-04 final).
@@ -621,19 +698,17 @@ class SportClusterView @JvmOverloads constructor(
         canvas.drawRoundRect(rect, 9f, 9f, stroke)
 
         val rpm = reading.rpm
-        val ratio = rpm?.let { (it / RPM_MAX).coerceIn(0f, 1f) } ?: 0f
-        val half = SHIFT_COUNT / 2f
+        val redLine = rpm != null && rpm >= SHIFT_BLINK_RPM
+        // The red end flashes above 2,800 rpm: on for one phase, dimmed for the next. The frame
+        // clock keeps running at that reading (see frameNeeded), so the phase really moves.
+        val blinkOff = redLine &&
+            (SystemClock.elapsedRealtime() / SHIFT_BLINK_MS) % 2L == 1L
         for (index in 0 until SHIFT_COUNT) {
             val x = left + index * (cellW + gap)
-            // 0 at the centre, 1 at the outer end of either half.
-            val distance = kotlin.math.abs(index + 0.5f - half) / half
-            val lit = distance >= 1f - ratio
-            val color = when {
-                distance < 0.25f -> 0xFFFF2D2D.toInt()
-                distance < 0.62f -> 0xFFFFB03A.toInt()
-                else -> 0xFF37C8FF.toInt()
-            }
-            if (lit) {
+            val threshold = shiftThresholdRpm(index, SHIFT_COUNT)
+            val lit = rpm != null && rpm >= threshold
+            val color = shiftColour(threshold)
+            if (lit && !(blinkOff && threshold >= SHIFT_RED_RPM)) {
                 // Three layers make the LED look lit: a wide halo that spills out of the capsule,
                 // a strong glow around the sliver, and a bright near-white core.
                 fill.color = color and 0x3FFFFFFF
@@ -653,7 +728,9 @@ class SportClusterView @JvmOverloads constructor(
                     x + cellW * 0.78f, top + height * 0.78f, 2f, 2f, fill
                 )
             } else {
-                fill.color = 0xFF2D3748.toInt()
+                // An unlit sliver is dark steel — and a red one in the flash's dark phase keeps a
+                // little of its colour, so the blink reads as a flash and not as a gap.
+                fill.color = if (lit) (color and 0x00FFFFFF) or 0x55000000 else 0xFF2D3748.toInt()
                 canvas.drawRoundRect(x, top, x + cellW, top + height, 2.5f, 2.5f, fill)
             }
         }
@@ -668,8 +745,8 @@ class SportClusterView @JvmOverloads constructor(
         val speed = displaySpeed?.roundToInt()
         drawRibbonGauge(
             canvas,
-            arrayOf(PointF(335f, 580f), PointF(145f, 345f), PointF(335f, 110f)),
-            arrayOf(PointF(435f, 548f), PointF(305f, 345f), PointF(435f, 142f)),
+            SPEED_OUTER,
+            SPEED_INNER,
             ratio, SPEED_COLORS, SPEED_TICKS, SPEED_MAX, speedPulseAt, 1f,
             0xFF6FE8FF.toInt()
         )
@@ -697,8 +774,8 @@ class SportClusterView @JvmOverloads constructor(
         val rpm = if (ceremony) (RPM_MAX * ratio).roundToInt() else displayRpm?.roundToInt()
         drawRibbonGauge(
             canvas,
-            arrayOf(PointF(2245f, 580f), PointF(2435f, 345f), PointF(2245f, 110f)),
-            arrayOf(PointF(2145f, 548f), PointF(2275f, 345f), PointF(2145f, 142f)),
+            RPM_OUTER,
+            RPM_INNER,
             ratio, RPM_COLORS, RPM_TICKS, RPM_MAX, rpmPulseAt, 1000f,
             0xFFFF6A5A.toInt()
         )
@@ -786,7 +863,7 @@ class SportClusterView @JvmOverloads constructor(
             val from = pathPoint(out, 0f)
             val to = pathPoint(out, 1f)
             fill.shader = LinearGradient(
-                from.x, from.y, to.x, to.y, colors, null, Shader.TileMode.CLAMP
+                from.x, from.y, to.x, to.y, colors, F1.STOP_POSITIONS, Shader.TileMode.CLAMP
             )
             canvas.drawPath(lit, fill)
             fill.shader = null
@@ -1203,13 +1280,21 @@ class SportClusterView @JvmOverloads constructor(
 
     private fun drawEconomyCard(canvas: Canvas) {
         angledCard(canvas, ECON_L, ECON_T, ECON_R, ECON_B, 0x55FF2D2D, 0xF00A0E15.toInt())
-        label(canvas, "BOOST", ECON_L + 26f, ECON_T + 34f)
-        label(canvas, "ECONOMY", ECON_L + 200f, ECON_T + 34f)
+        // v5.4: the card is 252 px wide now instead of 412, so its two columns and their numbers
+        // are sized to it — the figures stay the card's own, only a step smaller than the left one.
+        label(canvas, "BOOST", ECON_L + 18f, ECON_T + 34f)
+        label(canvas, "ECONOMY", ECON_L + 120f, ECON_T + 34f)
 
         val boost = reading.boostBar?.let { "%.1f".format(it) }
         val econ = reading.econKmL?.let { "%.1f".format(it) }
-        value(canvas, boost, " bar", ECON_L + 26f, ECON_T + 84f, 0xFF6FE8FF.toInt())
-        value(canvas, econ, " km/L", ECON_L + 200f, ECON_T + 84f, 0xFF6BE36B.toInt())
+        value(
+            canvas, boost, " bar", ECON_L + 18f, ECON_T + 84f, 0xFF6FE8FF.toInt(),
+            size = 32f, unitSize = 13f
+        )
+        value(
+            canvas, econ, " km/L", ECON_L + 120f, ECON_T + 84f, 0xFF6BE36B.toInt(),
+            size = 32f, unitSize = 13f
+        )
     }
 
     private fun drawMediaBar(canvas: Canvas) {
@@ -1347,9 +1432,18 @@ class SportClusterView @JvmOverloads constructor(
     }
 
     /** A card's number with its unit — `1.2 bar`, `14.8 km/L` — both in the M face, no segments. */
-    private fun value(canvas: Canvas, shown: String?, unit: String, x: Float, baseline: Float, color: Int) {
+    private fun value(
+        canvas: Canvas,
+        shown: String?,
+        unit: String,
+        x: Float,
+        baseline: Float,
+        color: Int,
+        size: Float = 38f,
+        unitSize: Float = 17f
+    ) {
         text.typeface = orbitronBold
-        text.textSize = if (shown != null) 38f else 28f
+        text.textSize = if (shown != null) size else size * 0.74f
         text.textSkewX = F1.SKEW
         text.letterSpacing = 0f
         text.textAlign = Paint.Align.LEFT
@@ -1357,7 +1451,7 @@ class SportClusterView @JvmOverloads constructor(
         canvas.drawText(shown ?: "--", x, baseline, text)
         val width = text.measureText(shown ?: "--")
         text.typeface = orbitronBold
-        text.textSize = 17f
+        text.textSize = unitSize
         text.textSkewX = F1.SKEW
         text.color = MUTED
         canvas.drawText(unit, x + width + 4f, baseline - 2f, text)
