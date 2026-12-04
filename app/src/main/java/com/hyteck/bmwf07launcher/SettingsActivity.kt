@@ -987,6 +987,20 @@ class SettingsActivity : ScaledActivity() {
             toast("OBD 연결을 해제했습니다")
         }
 
+        // v5.4: the DID scan. A second press stops a scan that is still running, so a scan that
+        // started by mistake (or a car that keeps answering nothing) is not a minute of waiting.
+        binding.btnObdScan.setOnClickListener {
+            withObdPermissions {
+                if (manager.isDidScanning) {
+                    manager.cancelDidScan()
+                    toast("DID 스캔을 중지합니다")
+                } else {
+                    manager.requestDidScan()
+                    toast("DID 스캔 시작 · 응답이 온 DID만 로그에 남깁니다")
+                }
+            }
+        }
+
         updateObdUi(manager.statusNow())
         binding.tvObdLog.text = ObdLog.snapshot().takeLast(LOG_LINES).joinToString("\n")
     }

@@ -648,7 +648,25 @@
                     style="@style/SettingsButton"
                     android:layout_marginStart="8dp"
                     android:text="@string/obd_disconnect" />
+
+                <!--
+                    v5.4: the one scan of the car's DIDs. It runs only when this is pressed, from a
+                    parked car, and its whole output is the log box below.
+                -->
+                <TextView
+                    android:id="@+id/btnObdScan"
+                    style="@style/SettingsButton"
+                    android:layout_marginStart="8dp"
+                    android:text="@string/obd_scan" />
             </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="@string/obd_scan_hint"
+                android:textColor="@color/text_secondary"
+                android:textSize="10sp" />
 
             <TextView
                 android:id="@+id/tvObdAdapter"

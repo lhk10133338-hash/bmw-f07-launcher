@@ -144,9 +144,31 @@ class ObdManager private constructor(context: Context) {
 
     private val stdOil = StdSkip("015C(엔진오일)")
     private val stdFuel = StdSkip("012F(연료량)")
-    private val stdFlow = StdSkip("015E/0110(연료유량)")
+    private val stdFlow = StdSkip("015E/0110/0166(연료유량)")
     private val stdBaro = StdSkip("0133(대기압)")
     private val stdIntake = StdSkip("010B(부스트)")
+
+    /** v5.4 — `0162`/`0163`, the standard pair the torque card falls back on. */
+    private val stdTorquePct = StdSkip("0162(토크%)")
+    private val stdTorqueRef = StdSkip("0163(기준토크)")
+
+    /** `0163`'s answer, read once per session — the engine's reference torque does not move. */
+    private var stdTorqueReferenceNm: Int? = null
+
+    /**
+     * v5.4 — the settings screen's DID scan.
+     *
+     * [scanCancel] is what the button's second press sets. It is read from the `MN-OBD` thread
+     * while the scan is running, so it is volatile: a cancel does not have to wait for the queue —
+     * it has to stop 1280 reads in a row.
+     */
+    @Volatile
+    private var scanCancel = false
+
+    /** True while the DID scan is running — the settings screen's button reads this. */
+    @Volatile
+    var isDidScanning = false
+        private set
 
     /** A probe candidate whose answer has already been written to the log, so each is logged once. */
     private val probeNotesLogged = HashSet<String>()
@@ -199,6 +221,23 @@ class ObdManager private constructor(context: Context) {
     fun requestBle() = request(Cmd.BLE)
 
     fun requestClassic() = request(Cmd.CLASSIC)
+
+    /**
+     * v5.4 — the settings screen's `DID 스캔` button.
+     *
+     * Nothing like this runs while driving: the poll never asks a DID that was not confirmed by
+     * the probe, and the scan itself is only ever started from here. It goes through the same queue
+     * as the connect commands, so it runs between two polls on the `MN-OBD` thread.
+     */
+    fun requestDidScan() {
+        scanCancel = false
+        request(Cmd.SCAN)
+    }
+
+    /** Stops a running scan at the next DID; the poll resumes where the worker loop left it. */
+    fun cancelDidScan() {
+        scanCancel = true
+    }
 
     fun disconnect() {
         autoPaused = true
@@ -254,6 +293,20 @@ class ObdManager private constructor(context: Context) {
                         closeLink(null)
                         if (attempt(forceBle = null)) backoff = 5_000L
                         nextAuto = SystemClock.elapsedRealtime() + backoff
+                    }
+
+                    Cmd.SCAN -> {
+                        // v5.4: the scan owns the worker for as long as it runs, so the poll is
+                        // paused by construction and resumes on the next turn of this loop.
+                        val session = elm
+                        if (session == null || link?.isOpen() != true) {
+                            ObdLog.add("DID 스캔 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)")
+                        } else {
+                            runDidScan(session)
+                        }
+                        // The fast loop lost a while to the scan; the probe does not get to start
+                        // the moment it comes back.
+                        warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
                     }
                 }
                 continue
@@ -440,12 +493,52 @@ class ObdManager private constructor(context: Context) {
         stdFlow.reset()
         stdBaro.reset()
         stdIntake.reset()
+        stdTorquePct.reset()
+        stdTorqueRef.reset()
+        stdTorqueReferenceNm = null
         probeNotesLogged.clear()
         warmupGood = 0
         warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
+        logSupportedPids(session)
         armProbe()
         pollOnce()
         return true
+    }
+
+    /**
+     * v5.4 — asks the car once, right after the handshake, which standard PIDs it holds.
+     *
+     * The four bitmaps (`0100`, `0120`, `0140`, `0160`) are what SAE J1979 says to ask first, and
+     * the answer is the whole map of what the standard fallbacks can ever use on this unit: a
+     * `0166` or `0162` that is not in it costs nothing more, and a PID that is in it tells the log
+     * which fallback should have answered. One summary line, never one line per PID.
+     */
+    private fun logSupportedPids(session: Elm327) {
+        val supported = ArrayList<String>()
+        val pages = ArrayList<String>()
+        for (page in SUPPORTED_PID_PAGES) {
+            val bitmap = session.supportedPidBitmap(page, SUPPORTED_PID_TIMEOUT)
+            if (bitmap == null) {
+                pages.add("%02X:--".format(page))
+                continue
+            }
+            pages.add("%02X:OK".format(page))
+            for (index in 0 until 32) {
+                val mask = 0x80 shr (index % 8)
+                if (bitmap[index / 8] and mask != 0) {
+                    supported.add("%02X".format(page + 1 + index))
+                }
+            }
+        }
+        if (supported.isEmpty()) {
+            ObdLog.add("표준 PID 지원 맵 응답 없음 (페이지 ${pages.joinToString(" ")})")
+            return
+        }
+        val shown = supported.take(SUPPORTED_PIDS_LOGGED).joinToString(",")
+        val more = if (supported.size > SUPPORTED_PIDS_LOGGED) " …+${supported.size - SUPPORTED_PIDS_LOGGED}" else ""
+        ObdLog.add(
+            "표준 PID 지원 ${supported.size}개 (${pages.joinToString(" ")}) · $shown$more"
+        )
     }
 
     /**
@@ -474,7 +567,10 @@ class ObdManager private constructor(context: Context) {
         }
         // v5.3: the cluster's torque card follows the pedal, so it rides the fast loop — but only
         // once a DID has answered, and only every few rounds, so the speedo keeps its pace.
-        if (torquePlan != null && round % TORQUE_EVERY_ROUNDS == 0) readTorque(session)
+        // v5.4: when no DID answered, the standard `0162`/`0163` pair takes the card's place.
+        if (round % TORQUE_EVERY_ROUNDS == 0 && (torquePlan != null || stdTorquePct.usable)) {
+            readTorque(session)
+        }
 
         if (!probeReady) {
             // v5.2: coolant once, so the HUD's third number is there; the modules are asked only
@@ -745,6 +841,10 @@ class ObdManager private constructor(context: Context) {
         0x4402 -> decodeOil4402(data)
         0x4408 -> decodeTenthsCelsius(data)
         0x4001 -> decodeQuarterCelsius(data)
+        // v5.4 — the next candidates in the same DDE block; `4002`/`4004` share `4001`'s quarter
+        // degrees, and `4506` came back as a plain byte of °C in the F-series logs.
+        0x4002, 0x4004 -> decodeQuarterCelsius(data)
+        0x4506 -> decodeRawCelsius(data)
         0x403B -> decodeByteGrams(data)
         0x4500 -> decodeTorque(data)
         0x4077 -> decodeMafKgPerHour(data)
@@ -797,6 +897,20 @@ class ObdManager private constructor(context: Context) {
         if (data.size < 2) return null
         val celsius = s16(data) / 4.0f
         return if (celsius in -40f..170f) celsius.roundToInt() else null
+    }
+
+    /**
+     * v5.4 — `22 4506`: the byte itself is the temperature (`data[0]` °C), with the two-byte signed
+     * form tried when the single byte cannot be a working engine's oil.
+     */
+    private fun decodeRawCelsius(data: IntArray): Int? {
+        if (data.isEmpty()) return null
+        data[0].takeIf { it in 0..170 }?.let { return it }
+        if (data.size >= 2) {
+            val celsius = s16(data)
+            if (celsius in -40..170) return celsius
+        }
+        return null
     }
 
     /** `22 403B` — soot load as one byte, grams or the 0..3 step the N57 reports. */
@@ -989,15 +1103,57 @@ class ObdManager private constructor(context: Context) {
         dpfStatePlan?.let { plan -> readPlan(session, plan)?.let { lastDpfState = it } }
     }
 
-    /** v5.3 — the torque the engine actually delivers, for the cluster's left card. */
+    /**
+     * v5.3 — the torque the engine actually delivers, for the cluster's left card.
+     *
+     * v5.4: the DDE's own `22 4500` when the probe found it, otherwise the standard pair — `0163`
+     * the reference torque (read once a session) and `0162` how much of it the engine is making right
+     * now. The car's own log left `4500` unanswered, so this pair is what the card can actually use.
+     */
     private fun readTorque(session: Elm327) {
-        val plan = torquePlan ?: return
-        val value = readPlan(session, plan) ?: return
-        if (steady(lastTorqueNm, value, TORQUE_STEP)) lastTorqueNm = value
+        val plan = torquePlan
+        if (plan != null) {
+            val value = readPlan(session, plan) ?: return
+            if (steady(lastTorqueNm, value, TORQUE_STEP)) lastTorqueNm = value
+            return
+        }
+        readStandardTorque(session)
+    }
+
+    /** `0162`/`0163` → Nm. Each half is skipped for the rest of the session once it is clear the car
+     * does not answer it, so a PID this DDE lacks costs two short reads and never a poll again. */
+    private fun readStandardTorque(session: Elm327) {
+        if (!stdTorquePct.usable) return
+        val percent = session.torquePercent(EXTRA_STD_TIMEOUT)
+        if (percent == null) {
+            stdTorquePct.missed()
+            return
+        }
+        stdTorquePct.answered()
+        val reference = stdTorqueReferenceNm ?: run {
+            if (!stdTorqueRef.usable) return
+            val nm = session.referenceTorqueNm(EXTRA_STD_TIMEOUT)
+            if (nm == null || nm !in REFERENCES_TORQUE_RANGE) {
+                stdTorqueRef.missed()
+                return
+            }
+            stdTorqueRef.answered()
+            stdTorqueReferenceNm = nm
+            ObdLog.add("0163 기준 토크 = $nm Nm")
+            nm
+        }
+        if (probeNotesLogged.add("STD TORQUE")) {
+            ObdLog.add("토크 0162/0163 사용 · 기준 ${reference}Nm · 현재 ${percent}%")
+        }
+        val torque = (reference * percent / 100.0).roundToInt()
+        if (torque in -300..1200 && steady(lastTorqueNm, torque, TORQUE_STEP)) {
+            lastTorqueNm = torque
+        }
     }
 
     /**
-     * `015E` fuel rate, or `0110` air flow turned into litres per hour (diesel AFR ≈ 14.5).
+     * `015E` fuel rate, `0110` air flow turned into litres per hour (diesel AFR ≈ 14.5), or the
+     * second air-flow PID `0166` when a DDE answers only that one (v5.4).
      *
      * v5.3: when the car answers neither standard PID, the DDE's own `22 4077` MAF is read over the
      * broadcast instead — kg/h straight into the same litres-per-hour figure the bar's ECONOMY
@@ -1017,7 +1173,14 @@ class ObdManager private constructor(context: Context) {
                 stdFlow.answered()
                 return
             }
-            if (rate == null && maf == null) stdFlow.missed()
+            // v5.4 — `0166`: the F-series DDE may answer this pair of sensors and not `0110`.
+            val sensor = session.mafSensor(EXTRA_STD_TIMEOUT)
+            if (sensor != null && sensor > 0.5) {
+                lastFuelFlow = sensor * 3.6 / (DIESEL_AFR * DIESEL_DENSITY)
+                stdFlow.answered()
+                return
+            }
+            if (rate == null && maf == null && sensor == null) stdFlow.missed()
         }
         val plan = mafPlan ?: return
         val kgPerHour = readPlan(session, plan)?.toDouble() ?: return
@@ -1070,8 +1233,65 @@ class ObdManager private constructor(context: Context) {
     }
 
 
-    private fun fail(message: String) {
-        ObdLog.add("실패 · $message")
+    // ------------------------------------------------------- v5.4 DID scan
+
+    /**
+     * v5.4 — the `DID 스캔` button: asks every DID of the five ranges this car's modules are known
+     * to answer in, and writes **only the positive answers** to the log.
+     *
+     * The car's own log of 2026-12-04 settled what the probe needed: `DDE 7DF 403B` answered while
+     * the DIDs next to it came back `7F 22 22` (the module replied, it simply does not hold that
+     * DID). Guessing which DID a value lives in is what has cost every version since v5.1 a car
+     * trip, so this is the one tool that answers it from a parked car: press the button, and the log
+     * ends up holding the map of this DDE — which DIDs exist and what their bytes look like.
+     *
+     * It never runs on its own. The poll still only reads what the probe confirmed, and the scan is
+     * reachable only from the settings screen; the worker is busy with it while it runs, so polling
+     * pauses (the HUD keeps its last numbers) and resumes on the next turn of the loop.
+     */
+    private fun runDidScan(session: Elm327) {
+        isDidScanning = true
+        val startedAt = SystemClock.elapsedRealtime()
+        var asked = 0
+        var answered = 0
+        var stopped = false
+        ObdLog.add(
+            "DID 스캔 시작 · 7DF · ${DID_SCAN_RANGES.joinToString(", ") { range ->
+                "%04X~%04X".format(range.first, range.last)
+            }} · 타임아웃 ${Elm327.SCAN_TIMEOUT_MS}ms"
+        )
+        try {
+            for (range in DID_SCAN_RANGES) {
+                var did = range.first
+                while (did <= range.last) {
+                    if (scanCancel || !running || queue.isNotEmpty()) {
+                        stopped = true
+                        break
+                    }
+                    asked++
+                    val answer = session.scanDid(did, Elm327.SCAN_TIMEOUT_MS)
+                    if (answer != null) {
+                        answered++
+                        ObdLog.add("DID %04X ← %s".format(did, answer))
+                    }
+                    if (asked % DID_SCAN_PROGRESS_EVERY == 0) {
+                        ObdLog.add("DID 스캔 진행 %04X · ${asked}개 질의 · 응답 ${answered}개".format(did))
+                    }
+                    did++
+                }
+                if (stopped) break
+            }
+        } finally {
+            isDidScanning = false
+        }
+        val seconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0
+        val head = if (stopped) "DID 스캔 중지" else "DID 스캔 완료"
+        ObdLog.add(
+            "$head · ${asked}개 질의 · 응답 ${answered}개 · %.1f초".format(seconds)
+        )
+    }
+
+    private fun fail(message: String) {        ObdLog.add("실패 · $message")
         publish(status.copy(phase = ObdPhase.ERROR, transport = null, message = message))
     }
 
@@ -1168,7 +1388,7 @@ class ObdManager private constructor(context: Context) {
         }
     }
 
-    private enum class Cmd { AUTO, BLE, CLASSIC, DISCONNECT }
+    private enum class Cmd { AUTO, BLE, CLASSIC, DISCONNECT, SCAN }
 
     companion object {
         /** The pairing code printed on the vLinker BM+ start guide. */
@@ -1190,7 +1410,14 @@ class ObdManager private constructor(context: Context) {
          * `DA12` the gearbox oil; `DA0A`/`D031` the engaged gear. The E-series DIDs that came
          * before (`5806`, `4600`, `5774`, …) stay in the list as the fallback order.
          */
-        private val OIL_DIDS = intArrayOf(0x4402, 0x4408, 0x4001, 0x5806, 0x4600, 0xD116, 0x5805)
+        private val OIL_DIDS = intArrayOf(
+            0x4402, 0x4408, 0x4001,
+            // v5.4 — the rest of the F-series oil block, and the two E-series bytes the older
+            // probe never reached. `403B` answering on this car says the whole 40xx block is
+            // reachable on 7DF, so these are the first places an oil temperature can hide.
+            0x4002, 0x4004, 0x4506, 0x5817, 0x58EB,
+            0x5806, 0x4600, 0xD116, 0x5805
+        )
         private val ATF_DIDS = intArrayOf(0x4650, 0xDA12)
         private val GEAR_DIDS = intArrayOf(0x5881, 0xDA0A, 0xD031)
         private val DPF_SOOT_DIDS = intArrayOf(0x5774, 0x403B, 0x5870)
@@ -1202,6 +1429,38 @@ class ObdManager private constructor(context: Context) {
 
         /** How many probe candidates a poll call may try — one, so the fast loop keeps the rest. */
         private const val PROBES_PER_ROUND = 1
+
+        /** v5.4 — the four supported-PID bitmap pages, asked once per connection. */
+        private val SUPPORTED_PID_PAGES = intArrayOf(0x00, 0x20, 0x40, 0x60)
+
+        /** A bitmap page the adapter cannot answer must cost a moment, not a poll round. */
+        private const val SUPPORTED_PID_TIMEOUT = 1200L
+
+        /** How many supported PIDs one log line lists before it counts the rest. */
+        private const val SUPPORTED_PIDS_LOGGED = 28
+
+        /**
+         * v5.4 — a reference torque outside this range is not an engine's (`0163` in Nm): the N57's
+         * own figure is 560 Nm, a small diesel's a few hundred.
+         */
+        private val REFERENCES_TORQUE_RANGE = 50..1200
+
+        /**
+         * v5.4 — the DID ranges the settings screen's scan walks, in the order it walks them.
+         *
+         * `40xx` is the DDE block the car proved it answers (`403B`), `44xx`/`45xx` the oil and
+         * torque blocks next to it, and `57xx`/`58xx` the E-series blocks the older probe asked.
+         */
+        private val DID_SCAN_RANGES = listOf(
+            0x4000..0x40FF,
+            0x4400..0x44FF,
+            0x4500..0x45FF,
+            0x5700..0x57FF,
+            0x5800..0x58FF
+        )
+
+        /** One progress line per this many DIDs, so a long scan is visibly alive. */
+        private const val DID_SCAN_PROGRESS_EVERY = 64
 
         /** Every how many rounds a probe candidate is tried — one short 7DF read, no switching. */
         private const val PROBE_EVERY_ROUNDS = 1

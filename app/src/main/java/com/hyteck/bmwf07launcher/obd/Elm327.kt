@@ -167,6 +167,56 @@ class Elm327(private val link: ObdLink) {
     }
 
     /**
+     * v5.4 — `0166` mass air flow sensor A/B, in g/s.
+     *
+     * The answer carries one status byte per sensor and the two air flows; a DDE that answers the
+     * short 2/3-byte form in its place is read with its one status byte. `g/s = raw / 32`, which is
+     * the resolution SAE J1979 gives this PID (`0.03125 g/s` per count).
+     */
+    fun mafSensor(timeoutMs: Long = SLOW_TIMEOUT_MS): Double? {
+        val data = pid("0166", 0x66, timeoutMs) ?: return null
+        if (data.size < 2) return null
+        val raw = when {
+            data.size >= 5 -> (data[2] shl 8) or data[3]
+            data.size >= 3 -> (data[1] shl 8) or data[2]
+            else -> (data[0] shl 8) or data[1]
+        }
+        val grams = raw / 32.0
+        return grams.takeIf { it in 0.0..400.0 }
+    }
+
+    /**
+     * v5.4 — `0162` actual engine torque as a percentage of the reference torque (`A - 125`).
+     *
+     * Negative under engine braking, which is why the value is returned as it comes: the caller
+     * makes the Nm out of it (`0163`).
+     */
+    fun torquePercent(timeoutMs: Long = SLOW_TIMEOUT_MS): Int? {
+        val data = pid("0162", 0x62, timeoutMs) ?: return null
+        if (data.isEmpty()) return null
+        return data[0] - 125
+    }
+
+    /** v5.4 — `0163` the engine's reference torque in Nm (`(A*256)+B`). */
+    fun referenceTorqueNm(timeoutMs: Long = SLOW_TIMEOUT_MS): Int? {
+        val data = pid("0163", 0x63, timeoutMs) ?: return null
+        if (data.size < 2) return null
+        return (data[0] shl 8) or data[1]
+    }
+
+    /**
+     * v5.4 — `0100`/`0120`/`0140`/`0160`: the four supported-PID bitmaps, 4 bytes each.
+     *
+     * Bit 7 of the first byte is PID `page+1`, bit 0 of the fourth is PID `page+32`; a page the
+     * adapter answers with fewer than four bytes is not a bitmap and is returned as null.
+     */
+    fun supportedPidBitmap(page: Int, timeoutMs: Long = 1200): IntArray? {
+        val data = pid("01%02X".format(page), page, timeoutMs) ?: return null
+        if (data.size < 4) return null
+        return intArrayOf(data[0], data[1], data[2], data[3])
+    }
+
+    /**
      * v5.1 — one way of reaching a module on the car's bus.
      *
      * A BMW F-series car is not one plain OBD-II device: the values this launcher wants (engine
@@ -332,6 +382,18 @@ class Elm327(private val link: ObdLink) {
     }
 
     /**
+     * v5.4 — one `22 <DID>` for the settings screen's scan, answered as raw hex.
+     *
+     * The scan exists to find out which DIDs this car holds, so the answer itself is what matters: a
+     * positive answer is returned as `62 40 3B 12` (at most [SCAN_MAX_BYTES] bytes), and everything
+     * else — `NO DATA`, a negative `7F 22 22`, `?` — is null and is not logged.
+     */
+    fun scanDid(did: Int, timeoutMs: Long = SCAN_TIMEOUT_MS): String? {
+        val raw = command("22%04X".format(did), timeoutMs)
+        return parsePositiveDid(raw, did)
+    }
+
+    /**
      * v5.2 — what happened to one `22 <DID>` read, in the words the log uses.
      *
      * `NO DATA` is the adapter/shape of the request (the module never answered); `부정 응답 7F 22 31`
@@ -376,6 +438,15 @@ class Elm327(private val link: ObdLink) {
 
         /** The unhurried values (voltage, coolant, oil/fuel PIDs) — unchanged from v4.21. */
         const val SLOW_TIMEOUT_MS = 2500L
+
+        /**
+         * v5.4 — the scan's own timeout. On the broadcast a module answers in tens of milliseconds
+         * or not at all, and the scan asks 1280 DIDs: 120 ms each keeps the worst case bounded.
+         */
+        const val SCAN_TIMEOUT_MS = 120L
+
+        /** How many bytes of a scan answer the log line shows. */
+        const val SCAN_MAX_BYTES = 12
 
         /** `12.6V` / `12.6 V` → 12.6. */
         fun parseVoltage(raw: String): Double? {
@@ -486,6 +557,35 @@ class Elm327(private val link: ObdLink) {
                     index += 2
                 }
                 if (good && bytes.isNotEmpty()) return bytes.toIntArray()
+            }
+            return null
+        }
+
+        /**
+         * v5.4 — the whole `62 <DID> …` answer of a mode-22 read as spaced hex, or null.
+         *
+         * The same walk [parseDid] does, but the bytes before the data (the service byte and the
+         * two DID bytes) are kept, because the scan's log line has to show what actually came back.
+         */
+        fun parsePositiveDid(raw: String, did: Int): String? {
+            if (raw.isBlank()) return null
+            val marker = "62" + "%02X%02X".format((did shr 8) and 0xFF, did and 0xFF)
+            for (line in raw.split('\r', '\n')) {
+                val compact = line.replace(">", " ")
+                    .replace(Regex("\\s+"), "")
+                    .uppercase(Locale.US)
+                if (compact.isEmpty()) continue
+                if (compact.contains("NODATA") || compact.contains("STOPPED") ||
+                    compact.contains("UNABLE") || compact.contains("ERROR") || compact == "?"
+                ) {
+                    continue
+                }
+                if (compact.startsWith("7F")) continue
+                val at = compact.indexOf(marker)
+                if (at < 0) continue
+                val body = compact.substring(at)
+                if (body.length % 2 != 0) continue
+                return body.chunked(2).take(SCAN_MAX_BYTES).joinToString(" ")
             }
             return null
         }

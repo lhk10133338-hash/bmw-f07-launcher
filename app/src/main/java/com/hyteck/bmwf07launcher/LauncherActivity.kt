@@ -24,6 +24,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.PathInterpolator
@@ -175,6 +176,17 @@ class LauncherActivity : ScaledActivity() {
 
     /** How many `MediaBrowser` connections this request may make — [MAX_AUTO_PLAY_BROWSES] (v4.19). */
     private var autoPlayBrowseCount = 0
+
+    /**
+     * v5.4 — how many PLAY keys this request has sent.
+     *
+     * v4.19 removed the key because it was sent *blind* at a player that was still loading, which
+     * is what answered with the ANR dialog. This is the other case: the app has raised no session at
+     * all within [AUTO_PLAY_READY_TIMEOUT_MS], so there is nothing to drive with a binder call and
+     * nothing that could be interrupted mid-load. One key, at that deadline, never while the app is
+     * playing, and never more than [MAX_AUTO_PLAY_KEYS].
+     */
+    private var autoPlayKeyCount = 0
 
     /** The `MediaBrowser` connection in flight, if any (v4.19 — see [browseForPlayer]). */
     private var autoPlayBrowser: MediaBrowser? = null
@@ -413,6 +425,9 @@ class LauncherActivity : ScaledActivity() {
                 playIntro()
             } else {
                 startSessionIfSplit()
+                // v5.4: the home and the cluster have no panes to cold-start, so the music app has
+                // to be asked for its playback here (see startStartupMusic).
+                startStartupMusic()
             }
         }
         if (!introShowing) showHud()
@@ -770,6 +785,34 @@ class LauncherActivity : ScaledActivity() {
     private fun startSessionIfSplit() {
         if (mode != LauncherMode.SPLIT) return
         startSession()
+    }
+
+    /**
+     * v5.4 — the boot's music, for the two screens that do not have panes.
+     *
+     * Until v5.3 the auto-play chain started only from [launchApp], and with the split screen that
+     * was enough: the panes were cold-started at the boot and the music app among them. v5.0 made
+     * the iDrive home the first screen, and the home starts no pane at all — so the chain was never
+     * scheduled and the car booted into silence, which is what the user reported on 2026-12-04
+     * (*"음악 자동 재생 기능이 안 먹히는 것 같은데"*). This is the same request the split screen's
+     * [launchApp] makes, made once, after the screen is up.
+     *
+     * Nothing is started when the split screen is the first one (its panes do it themselves), and
+     * the request is the normal one: it watches the player, never sends a signal into a player that
+     * is already playing, and is given up like any other request.
+     */
+    private fun startStartupMusic() {
+        if (mode == LauncherMode.SPLIT) return
+        if (!settings.autoPlayMusic) return
+        val pkg = settings.musicPackage ?: return
+        if (repo.installedOrNull(pkg) == null) {
+            Log.i(TAG, "auto play: the designated music app $pkg is not installed")
+            return
+        }
+        handler.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            scheduleAutoPlay(pkg, AutoPlayReason.OPEN)
+        }, STARTUP_AUTO_PLAY_DELAY_MS)
     }
 
     private fun updateModeClocks() {
@@ -1444,6 +1487,59 @@ class LauncherActivity : ScaledActivity() {
     }
 
     /**
+     * v5.4 — the last resort: one PLAY key when the app has raised no session at all.
+     *
+     * The key goes through the media session service exactly like a steering-wheel button, so it
+     * only reaches a player the system already knows (a receiver or a session). It is sent at the
+     * end of the watch window rather than at the start, because the version that sent it into a
+     * player that was still loading is the version that got the ANR dialog (v4.18). What follows is
+     * one look for the session it started ([watchAfterKey]), never a second key.
+     */
+    private fun sendAutoPlayKey(token: Int, pkg: String) {
+        if (!autoPlayWanted(token, pkg)) return
+        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        autoPlayKeyCount++
+        Log.i(
+            TAG,
+            "auto play: $pkg raised no session; sending one PLAY key " +
+                "($autoPlayKeyCount/$MAX_AUTO_PLAY_KEYS, reason=$autoPlayReason)"
+        )
+        try {
+            audio.dispatchMediaKeyEvent(
+                KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)
+            )
+            audio.dispatchMediaKeyEvent(
+                KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "auto play: the media key was refused (${t.javaClass.simpleName})")
+            return
+        }
+        postAutoPlayStep(AUTO_PLAY_KEY_WATCH_MS) { watchAfterKey(token, pkg) }
+    }
+
+    /** v5.4 — one look after the key: did it bring a session up? Then drive that, as usual. */
+    private fun watchAfterKey(token: Int, pkg: String) {
+        if (!autoPlayWanted(token, pkg)) return
+        probePlayer(pkg) { probe ->
+            if (!autoPlayWanted(token, pkg)) return@probePlayer
+            if (probe.appPlaying) {
+                Log.i(TAG, "auto play: the key started $pkg")
+                return@probePlayer
+            }
+            if (probe.session) {
+                if (probe.mixerLive) {
+                    Log.i(TAG, "auto play: $pkg is up after the key, but the unit is playing something")
+                    return@probePlayer
+                }
+                sendTransportPlay(token, pkg)
+                return@probePlayer
+            }
+            Log.w(TAG, "auto play: the key brought no session of $pkg; leaving it to the user")
+        }
+    }
+
+    /**
      * Starts the music app the user designated, without ever sending a media key (v4.19).
      *
      * ## Why the key is gone
@@ -1509,6 +1605,7 @@ class LauncherActivity : ScaledActivity() {
         autoPlayPlayCount = 0
         autoPlayBrowseAt = 0L
         autoPlayBrowseCount = 0
+        autoPlayKeyCount = 0
         closeBrowser()
         autoPlayStartedAt = SystemClock.elapsedRealtime()
         val token = autoPlayToken
@@ -1615,6 +1712,13 @@ class LauncherActivity : ScaledActivity() {
                 return@probePlayer
             }
             if (waited >= AUTO_PLAY_READY_TIMEOUT_MS) {
+                // v5.4 — nothing to address: the app never raised a session. The browsable service
+                // was already tried above; the last resort is the media key, and only here, once
+                // the app has had its whole window to come up.
+                if (autoPlayKeyCount < MAX_AUTO_PLAY_KEYS && online) {
+                    sendAutoPlayKey(token, pkg)
+                    return@probePlayer
+                }
                 Log.w(
                     TAG,
                     "auto play: $pkg raised no MediaSession in ${waited}ms; leaving it alone"
@@ -2002,6 +2106,10 @@ class LauncherActivity : ScaledActivity() {
         if (token != autoPlayToken) return false
         if (!settings.autoPlayMusic) return false
         if (settings.musicPackage != pkg) return false
+        // v5.4 — the iDrive home and the cluster have no panes: the player is not placed anywhere
+        // on those screens, so a pane is not what the request is about. There it is the app the
+        // user picked in the settings, and that is the whole condition.
+        if (mode != LauncherMode.SPLIT) return true
         val single = fullscreen
         return leftPkg == pkg || rightPkg == pkg || (single != null && pkgOf(single) == pkg)
     }
@@ -2693,6 +2801,7 @@ class LauncherActivity : ScaledActivity() {
                 if (!isFinishing && !isDestroyed) {
                     showHud()
                     startSessionIfSplit()
+                    startStartupMusic()
                     scheduleBounds(commit = true)
                 }
             }
@@ -2747,6 +2856,13 @@ class LauncherActivity : ScaledActivity() {
         private const val AUTO_PLAY_BROWSE_AFTER_MS = 6_000L
         private const val AUTO_PLAY_BROWSE_RETRY_MS = 6_000L
         private const val MAX_AUTO_PLAY_BROWSES = 2
+
+        /** v5.4 — how long after the screen is up the boot's music request is made. */
+        private const val STARTUP_AUTO_PLAY_DELAY_MS = 1_500L
+
+        /** v5.4 — PLAY keys one request may send, and how long the session it starts is awaited. */
+        private const val MAX_AUTO_PLAY_KEYS = 1
+        private const val AUTO_PLAY_KEY_WATCH_MS = 5_000L
 
         /** v4.19: playback states that mean the player is already on its way (`PlaybackState`). */
         private val PLAYING_STATES = intArrayOf(
