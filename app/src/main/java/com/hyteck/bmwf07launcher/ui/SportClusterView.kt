@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
@@ -22,6 +24,7 @@ import android.widget.FrameLayout
 import androidx.core.content.res.ResourcesCompat
 import com.hyteck.bmwf07launcher.R
 import com.hyteck.bmwf07launcher.media.NowPlaying
+import com.hyteck.bmwf07launcher.obd.TireReading
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -131,6 +134,39 @@ class SportClusterView @JvmOverloads constructor(
         private const val CHIP_T = 487f
         private const val CHIP_R = 1825f
         private const val CHIP_B = 581f
+
+        /** The six telemetry cells under the header (v5.1 layout, unchanged in v5.5). */
+        private const val CELL_W = 432f
+        private const val CELL_H = 82f
+        private const val CELL_GAP_X = 32f
+        private const val CELL_GAP_Y = 14f
+
+        /** The margin each cell keeps inside the big card's leaned edge — 56 at this width. */
+        private val CELL_MARGIN = (GEAR_R - GEAR_L - (CELL_W * 2 + CELL_GAP_X)) / 2f
+
+        /**
+         * v5.5 — the two header cards that replaced the one full-width `GEAR` band.
+         *
+         * The user's 2026-12-04 request: `GEAR / ZF 8HP` on the left, `TPMS / TIRE PRESSURE` on the
+         * right, and both exactly over the two columns of cells below them. They are placed with
+         * [columnX], the same walk along the big card's lean the six cells use, so the header's
+         * left edge and the cells' left edge are one straight line rather than two that nearly
+         * meet — and the old `S5` that used to sit in the middle of that band is not drawn here at
+         * all any more (the gear lives inside its own small card now).
+         */
+        internal const val HEADER_T = 104f
+        internal const val HEADER_B = 272f
+
+        /**
+         * The four wheels on the x-ray picture, as fractions of its own box: front-left, front-right,
+         * rear-left, rear-right in the order the asset draws them (nose at the left of the car).
+         */
+        private val TPMS_WHEELS = arrayOf(
+            PointF(0.130f, 0.530f),
+            PointF(0.390f, 0.795f),
+            PointF(0.675f, 0.346f),
+            PointF(0.906f, 0.507f)
+        )
 
         /** The media bar and the three shortcuts. */
         private const val MEDIA_L = 130f
@@ -339,6 +375,11 @@ class SportClusterView @JvmOverloads constructor(
 
     private val mLogo: Bitmap? by lazy {
         BitmapFactory.decodeResource(resources, R.drawable.hud_m_only)
+    }
+
+    /** v5.5 — the transparent x-ray F07 the TPMS card puts its four tires on. */
+    private val tpmsXray: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_tpms_xray)
     }
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -966,32 +1007,46 @@ class SportClusterView @JvmOverloads constructor(
             canvas.save()
             canvas.clipPath(whole)
 
-            // 1) the wide red neon halo, blooming outwards
-            blade(canvas, from, to, 0x55FF2238, 30f, 15f)
+            // 1) the wide red neon halo, blooming outwards. v5.5 (2026-12-04): the 8-stop
+            //    spectrum v5.4 put under it is far brighter than the v12 ribbon was, and the
+            //    lightsabre that read clearly on that darker band drowned in it — so the three
+            //    layers keep the v5.0 geometry (same from/to, same clip, same length) and are
+            //    strengthened in colour, opacity and width instead.
+            blade(canvas, from, to, 0xE6FF001A.toInt(), 52f, 18f)
             // 2) the red-coral light inside it
-            blade(canvas, from, to, 0x8CFF5566.toInt(), 14f, 7f)
+            blade(canvas, from, to, 0xFFFF3344.toInt(), 24f, 7f)
             // 3) the white core — thin, nearly opaque, only a touch of blur, so the red never
             //    swallows it
-            blade(canvas, from, to, 0xF0FFFFFF.toInt(), 6f, 1.8f)
+            blade(canvas, from, to, 0xFFFFFFFF.toInt(), 9f, 1.5f)
 
             stroke.shader = null
             stroke.maskFilter = null
             fill.shader = null
-            fill.color = 0x33FF2238
-            canvas.drawCircle(from.x, from.y, 10f, fill)
+            fill.color = 0x66FF2238
+            canvas.drawCircle(from.x, from.y, 16f, fill)
             canvas.restore()
         }
     }
 
     /**
-     * One layer of the needle: a line from [from] to [to] in [color], fading to nothing at the
-     * inner end and softened by a blur of [blur] px.
+     * One layer of the needle: a line from [from] to [to] in [color], softened by a blur of [blur]
+     * px.
+     *
+     * v5.5 (2026-12-04): the line, its length, its angle and the ribbon clip are the v5.0 ones to
+     * the pixel; what changed is how the light falls along it. The original gradient ran straight
+     * from full colour at the outer end to nothing at the inner one, so over the bright v5.4
+     * spectrum every layer was already half faded over the middle of the band and the blade read as
+     * a smudge on the edge of the lit gauge. The first three quarters are at full strength now and
+     * only the last quarter fades out — a light sabre whose whole length is visible, with a soft
+     * tip where it dies into the band.
      */
     private fun blade(canvas: Canvas, from: PointF, to: PointF, color: Int, width: Float, blur: Float) {
         val faded = color and 0x00FFFFFF
         stroke.shader = LinearGradient(
             from.x, from.y, to.x, to.y,
-            intArrayOf(color, faded), null, Shader.TileMode.CLAMP
+            intArrayOf(color, color, faded),
+            floatArrayOf(0f, 0.72f, 1f),
+            Shader.TileMode.CLAMP
         )
         stroke.strokeWidth = width
         stroke.maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
@@ -1055,9 +1110,13 @@ class SportClusterView @JvmOverloads constructor(
     // ------------------------------------------------------- live vehicle card
 
     /**
-     * The centre card of the v7 concept: `GEAR / ZF 8HP` with the gear in large DSEG digits, then
-     * the six slanted telemetry cards in two columns — no car picture (the user's 2026-12-04
-     * choice of v7 over v9).
+     * The centre card of the v7 concept: `GEAR / ZF 8HP` with the gear in large digits, then the
+     * six slanted telemetry cards in two columns — no car picture (the user's 2026-12-04 choice of
+     * v7 over v9).
+     *
+     * v5.5 (2026-12-04): the old header band — one `GEAR / ZF 8HP` line with the gear huge in the
+     * middle of the card — is split into two small cards, [drawGearCard] on the left and
+     * [drawTpmsCard] on the right, so the card can show the car's tires over the x-ray picture.
      */
     private fun drawVehicleCard(canvas: Canvas) {
         angledCard(canvas, GEAR_L, GEAR_T, GEAR_R, GEAR_B, 0x553B6BC4, 0xF0090D14.toInt())
@@ -1074,6 +1133,10 @@ class SportClusterView @JvmOverloads constructor(
             }
             canvas.save()
             canvas.clipPath(cardShape)
+            // v5.5 — the header cards own the top of this frame now, and the watermark's pale
+            // diagonal showing between and above them read as a leftover of the old `GEAR` band.
+            // It is kept only under the header, where the six cells live.
+            canvas.clipRect(GEAR_L, HEADER_B + 2f, GEAR_R + skew, GEAR_B)
             rect.set(GEAR_L, GEAR_T, GEAR_R + skew, GEAR_B)
             bitmapPaint.alpha = 210
             canvas.drawBitmap(bitmap, null, rect, bitmapPaint)
@@ -1081,31 +1144,8 @@ class SportClusterView @JvmOverloads constructor(
             canvas.restore()
         }
 
-        val centreX = (GEAR_L + GEAR_R) / 2f
-        text.typeface = orbitronBold
-        text.textSize = 20f
-        text.letterSpacing = 0.20f
-        text.textSkewX = F1.SKEW
-        text.color = MUTED
-        F1.centeredText(canvas, text, "GEAR  /  ZF 8HP", centreX, GEAR_T + 40f)
-
-        val gear = reading.gear
-        val gearSize = 96f
-        // v5.0 fix (2026-12-04): the gear is a letter and a number (`S5`, `D6`, `P`). DSEG7 has no
-        // `S` or `P`, so it drew `S5` as `55`; the gear is Orbitron bold italic like every other
-        // label on the cluster.
-        text.typeface = orbitronBold
-        text.textSize = if (gear != null) gearSize else gearSize * 0.6f
-        text.letterSpacing = 0.02f
-        text.textSkewX = F1.SKEW
-        text.color = when {
-            gear == null -> DIM
-            gear.startsWith("S") -> 0xFFFF5A2A.toInt()
-            gear == "R" -> 0xFFFFE600.toInt()
-            gear == "N" || gear == "P" -> INK
-            else -> ACCENT
-        }
-        F1.centeredText(canvas, text, gear ?: "--", centreX, GEAR_T + 130f)
+        drawGearCard(canvas)
+        drawTpmsCard(canvas)
 
         val cells = listOf(
             Cell(
@@ -1151,24 +1191,214 @@ class SportClusterView @JvmOverloads constructor(
         // same margin on both sides; the two columns split the rest with one gap. The rows also stop
         // 20 px above the box's lower border — the bottom row used to sit 2 px from it
         // ("하단여백이 좀 좁아").
-        val cellW = 432f
-        val cellH = 82f
-        val gapX = 32f
-        val gapY = 14f
-        val margin = (GEAR_R - GEAR_L - (cellW * 2 + gapX)) / 2f
-        val boxSkew = (GEAR_B - GEAR_T) * SKEW_RATIO
-        val top = GEAR_B - (cellH * 3 + gapY * 2) - 26f
+        val top = GEAR_B - (CELL_H * 3 + CELL_GAP_Y * 2) - 26f
         for ((index, cell) in cells.withIndex()) {
             val col = index % 2
             val row = index / 2
-            val y = top + row * (cellH + gapY)
-            // The slant the box has climbed at this row's own lower edge — the cell's leaned left
-            // edge begins exactly there, so measuring at that y is what makes the left gap and the
-            // right gap the same number to the pixel (62.8 vs 56 otherwise).
-            val shift = boxSkew * (GEAR_B - (y + cellH)) / (GEAR_B - GEAR_T)
-            val x = GEAR_L + shift + margin + col * (cellW + gapX)
-            drawTelemetry(canvas, x, y, x + cellW, y + cellH, cell)
+            val y = top + row * (CELL_H + CELL_GAP_Y)
+            val x = columnX(y + CELL_H, col)
+            drawTelemetry(canvas, x, y, x + CELL_W, y + CELL_H, cell)
         }
+    }
+
+    /**
+     * The x of a card's leaned lower-left corner, for column [col] of the six cells.
+     *
+     * The big card's own edge climbs [SKEW_RATIO] right per px, and every cell keeps the same
+     * [CELL_MARGIN] inside it — so one line answers for a cell row and for the header cards above
+     * them alike. [bottomY] is the card's own lower edge, which is where its lean is measured.
+     */
+    internal fun columnX(bottomY: Float, col: Int): Float =
+        GEAR_L + (GEAR_B - bottomY) * SKEW_RATIO + CELL_MARGIN + col * (CELL_W + CELL_GAP_X)
+
+    /**
+     * v5.5 — the left header card: `GEAR / ZF 8HP` and the engaged gear.
+     *
+     * It is the left cell column's own card, so its edges are the cells' edges ([columnX]); the
+     * gear is the same Orbitron bold italic as before (DSEG7 has no `S` or `P`), only sized to the
+     * smaller card, and the big `S5` that used to sit in the middle of the old band is gone with
+     * the band.
+     */
+    private fun drawGearCard(canvas: Canvas) {
+        val l = columnX(HEADER_B, 0)
+        val r = l + CELL_W
+        val t = HEADER_T
+        val b = HEADER_B
+        angledCard(canvas, l, t, r, b, 0x553B6BC4, 0xF00A1019.toInt())
+
+        val cx = (l + r) / 2f
+        text.typeface = orbitronBold
+        text.textSize = 16f
+        text.letterSpacing = 0.20f
+        text.textSkewX = F1.SKEW
+        text.color = MUTED
+        F1.centeredText(canvas, text, "GEAR  /  ZF 8HP", cx, t + 30f)
+
+        val gear = reading.gear
+        text.typeface = orbitronBold
+        text.textSize = if (gear != null) 92f else 56f
+        text.letterSpacing = 0.02f
+        text.textSkewX = F1.SKEW
+        text.color = when {
+            gear == null -> DIM
+            gear.startsWith("S") -> 0xFFFF5A2A.toInt()
+            gear == "R" -> 0xFFFFE600.toInt()
+            gear == "N" || gear == "P" -> INK
+            else -> ACCENT
+        }
+        F1.centeredText(canvas, text, gear ?: "--", cx, t + 118f)
+    }
+
+    /**
+     * v5.5 — the right header card: the four tires over the x-ray F07.
+     *
+     * The picture is the transparent `bmw_tpms_xray` asset, fitted to the card's own height and
+     * centred, with the four readouts in the free columns either side: `FR`/`FL` on the left (the
+     * picture is drawn nose-left, so that is where the front wheels are), `RR`/`RL` on the right.
+     * Each block keeps its own three lines — the corner, the pressure in bar, the air temperature —
+     * and a hair-thin leader from the block to its wheel, so a number is never guessed at.
+     *
+     * A tire the car has not reported is `-- bar` in the dim grey of every other missing value; a
+     * pressure outside the tire's real range is red, outside the normal 2.1~2.7 bar is amber.
+     */
+    private fun drawTpmsCard(canvas: Canvas) {
+        val l = columnX(HEADER_B, 1)
+        val r = l + CELL_W
+        val t = HEADER_T
+        val b = HEADER_B
+        angledCard(canvas, l, t, r, b, 0x5537EB96, 0xF0081013.toInt())
+
+        text.typeface = orbitronBold
+        text.textSize = 16f
+        text.letterSpacing = 0.18f
+        text.textSkewX = F1.SKEW
+        text.textAlign = Paint.Align.LEFT
+        text.color = TPMS_GREEN
+        canvas.drawText("TPMS", l + 18f, t + 26f, text)
+        val titleWidth = text.measureText("TPMS")
+        text.textSize = 10.5f
+        text.letterSpacing = 0.10f
+        text.color = MUTED
+        canvas.drawText(" / TIRE PRESSURE", l + 18f + titleWidth, t + 26f, text)
+
+        val imageTop = t + 34f
+        val imageBottom = b - 10f
+        val image = tpmsXray
+        var imageLeft = 0f
+        var imageRight = 0f
+        if (image != null && image.height > 0) {
+            val height = imageBottom - imageTop
+            val width = height * image.width / image.height
+            val cx = (l + r) / 2f
+            imageLeft = cx - width / 2f
+            imageRight = cx + width / 2f
+            bitmapPaint.alpha = 225
+            rect.set(imageLeft, imageTop, imageRight, imageBottom)
+            canvas.drawBitmap(image, null, rect, bitmapPaint)
+            bitmapPaint.alpha = 255
+        }
+
+        // The readouts: two on each side, front pair left, rear pair right. The card leans, so
+        // each row's padding is taken at that row's own height — the same trick the six cells use.
+        val topLabel = t + 46f
+        val bottomLabel = t + 118f
+        fun edgeX(baseline: Float, left: Boolean): Float {
+            val lean = (b - baseline) * SKEW_RATIO
+            return if (left) l + lean + 12f else r + lean - 12f
+        }
+        tireBlock(canvas, reading.tpms.fr, "FR", true, edgeX(topLabel, true), topLabel)
+        tireBlock(canvas, reading.tpms.fl, "FL", true, edgeX(bottomLabel, true), bottomLabel)
+        tireBlock(canvas, reading.tpms.rr, "RR", false, edgeX(topLabel, false), topLabel)
+        tireBlock(canvas, reading.tpms.rl, "RL", false, edgeX(bottomLabel, false), bottomLabel)
+
+        if (image != null && imageRight > imageLeft) {
+            val bounds = ImageBox(imageLeft, imageTop, imageRight, imageBottom)
+            leader(canvas, reading.tpms.fr, bounds, TPMS_WHEELS[0], true, topLabel)
+            leader(canvas, reading.tpms.fl, bounds, TPMS_WHEELS[1], true, bottomLabel)
+            leader(canvas, reading.tpms.rr, bounds, TPMS_WHEELS[2], false, topLabel)
+            leader(canvas, reading.tpms.rl, bounds, TPMS_WHEELS[3], false, bottomLabel)
+        }
+        stroke.strokeWidth = 1f
+    }
+
+    /** The picture's own rectangle, passed to the four leaders. */
+    private class ImageBox(val left: Float, val top: Float, val right: Float, val bottom: Float)
+
+    /** A hair-thin leader from one readout to its wheel, with a dot where it lands. */
+    private fun leader(
+        canvas: Canvas,
+        tire: TireReading,
+        image: ImageBox,
+        at: PointF,
+        fromLeft: Boolean,
+        labelBaseline: Float
+    ) {
+        val fromX = if (fromLeft) image.left - 5f else image.right + 5f
+        val fromY = labelBaseline + 12f
+        val x = image.left + (image.right - image.left) * at.x
+        val y = image.top + (image.bottom - image.top) * at.y
+        stroke.color = if (tire.known) 0x8837EB96.toInt() else 0x44FFFFFF
+        stroke.strokeWidth = 0.8f
+        canvas.drawLine(fromX, fromY, x, y, stroke)
+        fill.shader = null
+        fill.color = if (tire.known) 0xCC37EB96.toInt() else 0x55FFFFFF
+        canvas.drawCircle(x, y, 2.2f, fill)
+    }
+
+    /** One wheel's three lines, starting at [x] on the left or ending there on the right. */
+    private fun tireBlock(
+        canvas: Canvas,
+        tire: TireReading,
+        name: String,
+        left: Boolean,
+        x: Float,
+        labelBaseline: Float
+    ) {
+        val align = if (left) Paint.Align.LEFT else Paint.Align.RIGHT
+        text.typeface = orbitronBold
+        text.textSize = 12f
+        text.letterSpacing = 0.18f
+        text.textSkewX = F1.SKEW
+        text.textAlign = align
+        text.color = MUTED
+        canvas.drawText(name, x, labelBaseline, text)
+
+        val bar = tire.bar
+        val value = bar?.let { "%.1f".format(it) } ?: "--"
+        val valueBaseline = labelBaseline + 24f
+        text.textSize = 22f
+        text.letterSpacing = 0f
+        text.color = tireColor(bar)
+        val valueWidth = text.measureText(value)
+        text.textSize = 10f
+        val unitWidth = text.measureText("bar")
+        // The number and its unit are one block, so the unit always follows the number outwards
+        // from the card's edge — `2.5 bar`, never `bar 2.5`.
+        val block = valueWidth + 3f + unitWidth
+        val startX = if (left) x else x - block
+        text.textSize = 22f
+        text.color = tireColor(bar)
+        text.textAlign = Paint.Align.LEFT
+        canvas.drawText(value, startX, valueBaseline, text)
+        text.textSize = 10f
+        text.color = MUTED
+        canvas.drawText("bar", startX + valueWidth + 3f, valueBaseline - 1f, text)
+
+        text.textAlign = align
+        text.textSize = 10f
+        text.color = if (tire.celsius != null) 0xFF8FA0AE.toInt() else DIM
+        canvas.drawText(
+            tire.celsius?.let { "$it°C" } ?: "--°C", if (left) x else x, valueBaseline + 15f, text
+        )
+        text.textAlign = Paint.Align.LEFT
+    }
+
+    /** A tire's own colour: dim when unknown, red outside a tire, amber outside the normal band. */
+    private fun tireColor(bar: Float?): Int = when {
+        bar == null -> DIM
+        bar < TIRE_DANGER_LOW || bar > TIRE_DANGER_HIGH -> TPMS_RED
+        bar < TIRE_NORMAL_LOW || bar > TIRE_NORMAL_HIGH -> TPMS_AMBER
+        else -> TPMS_GREEN
     }
 
     /** One telemetry cell: label, value and an eleven-segment bar on the right. */
@@ -1542,4 +1772,17 @@ class SportClusterView @JvmOverloads constructor(
     private val VALUE_DPF = 0xFFFF8A1F.toInt()
     private val VALUE_FUEL = 0xFF6BE36B.toInt()
     private val VALUE_NEUTRAL = 0xFFE8EEF5.toInt()
+
+    /** v5.5 — the TPMS card's own three colours (the user's spec, 2026-12-04). */
+    private val TPMS_GREEN = 0xFF37EB96.toInt()
+    private val TPMS_AMBER = 0xFFFFB932.toInt()
+    private val TPMS_RED = 0xFFFF3B4E.toInt()
+
+    /** Normal tire pressure band (bar) — green between these two. */
+    private val TIRE_NORMAL_LOW = 2.1f
+    private val TIRE_NORMAL_HIGH = 2.7f
+
+    /** Outside this a tire is losing air (or is over the P-zero pressure): red. */
+    private val TIRE_DANGER_LOW = 1.9f
+    private val TIRE_DANGER_HIGH = 3.1f
 }

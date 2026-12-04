@@ -82,6 +82,15 @@ class ObdManager private constructor(context: Context) {
     private var lastGear: String? = null
     private var lastGearSource: String? = null
 
+    /**
+     * v5.5 — the four tires as the RDC module last reported them.
+     *
+     * A frame is kept across a quiet cycle like every other value, so the card does not blink to
+     * `--` between two reads of a slow module; it is emptied when a new connection starts, because
+     * the next adapter may not reach the module at all.
+     */
+    private var lastTpms: TpmsReading = TpmsReading()
+
     /** When the transmission last answered — after a minute the estimate takes over again. */
     private var lastGearEgsAt = 0L
     private var lastIdentity: String? = null
@@ -100,6 +109,15 @@ class ObdManager private constructor(context: Context) {
     private var torquePlan: DidPlan? = null
     private var mafPlan: DidPlan? = null
     private var fuelPlan: DidPlan? = null
+
+    /** v5.5 — the RDC DID that answered with four plausible pressures, if one did. */
+    private var tpmsPlan: TpmsPlan? = null
+
+    /** How far the TPMS candidates have been walked this session (the probe runs after the rest). */
+    private var tpmsCursor = 0
+
+    /** True once every TPMS candidate has been tried and none answered — the summary says it once. */
+    private var tpmsExhaustedLogged = false
 
     /** The rotating index of the slow PIDs — see [pollExtra]. */
     private var extraIndex = 0
@@ -486,6 +504,10 @@ class ObdManager private constructor(context: Context) {
         torquePlan = null
         mafPlan = null
         fuelPlan = null
+        tpmsPlan = null
+        tpmsCursor = 0
+        tpmsExhaustedLogged = false
+        lastTpms = TpmsReading()
         lastDpfState = null
         lastTorqueNm = null
         stdOil.reset()
@@ -595,6 +617,9 @@ class ObdManager private constructor(context: Context) {
         return true
     }
 
+    /** True while the car is standing or crawling — the only time a TPMS candidate may be tried. */
+    private fun standingStill(): Boolean = (lastSpeed ?: 0) < TPMS_PROBE_MAX_KPH
+
     /** True once the fast PIDs have answered twice, or when waiting for them no longer makes sense. */
     private val probeReady: Boolean
         get() = warmupGood >= WARMUP_ROUNDS || round > warmupDeadlineRound
@@ -636,6 +661,7 @@ class ObdManager private constructor(context: Context) {
             torqueNm = lastTorqueNm,
             gear = lastGear,
             gearSource = lastGearSource,
+            tpms = lastTpms,
             rpm = lastRpm,
             speed = lastSpeed,
             intakeKpa = lastIntake,
@@ -663,6 +689,7 @@ class ObdManager private constructor(context: Context) {
             7 -> readIntake(session)
             8 -> readDpf(session)
             9 -> readBaro(session)
+            10 -> readTpms(session)
         }
         extraIndex++
     }
@@ -679,6 +706,17 @@ class ObdManager private constructor(context: Context) {
         while (steps < PROBES_PER_ROUND && probeQueue.isNotEmpty()) {
             runProbeStep(session)
             steps++
+        }
+        // v5.5 — the tires are asked only after the rest of the probe has finished, so their
+        // candidates can never push the oil/gear/DPF reads (and with them the fast loop) back.
+        // They are asked one per [TPMS_PROBE_EVERY_ROUNDS] rounds and **only while the car is
+        // standing**: at the boot that is every stop, and on the motorway the speedo never waits
+        // a third of a second for a DID nobody needs at 100 km/h.
+        if (probeQueue.isEmpty() && tpmsPlan == null &&
+            tpmsCursor < TPMS_CANDIDATES.size && !tpmsExhaustedLogged &&
+            round % TPMS_PROBE_EVERY_ROUNDS == 0 && standingStill()
+        ) {
+            runTpmsProbe(session)
         }
         if (probeQueue.isEmpty() && !probeSummaryLogged) {
             probeSummaryLogged = true
@@ -718,6 +756,14 @@ class ObdManager private constructor(context: Context) {
         val decode: (IntArray) -> Int?
     ) {
         /** `DDE 7DF 4402` — what the log line names. */
+        val tag: String get() = "${route.label} ${"%04X".format(did)}"
+    }
+
+    /**
+     * v5.5 — one TPMS candidate. Unlike [DidPlan] its answer is a whole frame (four wheels), so
+     * it carries its own reader instead of a `(bytes) -> Int` decoder.
+     */
+    private data class TpmsPlan(val route: Elm327.Route, val did: Int) {
         val tag: String get() = "${route.label} ${"%04X".format(did)}"
     }
 
@@ -832,6 +878,74 @@ class ObdManager private constructor(context: Context) {
     }
 
     /**
+     * v5.5 — one RDC candidate: does this DID answer with four pressures this car could really be
+     * running?
+     *
+     * The F07's tire pressures live in the RDC module, and which DID holds them differs between
+     * the F-series builds: the module is asked on the OBD broadcast first and on its own `6F1`
+     * header second, and only an answer whose eight (or four) bytes all land inside a tire's own
+     * range — 1.0 … 4.5 bar — is accepted. Everything else is logged once and the next candidate
+     * is tried, so a car that does not answer costs a few short reads after the rest of the probe
+     * and leaves the card at `-- bar`.
+     *
+     * The second read is the same guard the other values use: a frame that cannot repeat its four
+     * pressures 0.3 bar apart is not four tires.
+     */
+    private fun runTpmsProbe(session: Elm327) {
+        val candidate = TPMS_CANDIDATES[tpmsCursor]
+        val data = session.readDid(candidate.route, candidate.did, PROBE_TIMEOUT)
+        if (data == null) {
+            if (probeNotesLogged.add("TPMS ${candidate.tag}")) {
+                ObdLog.add("TPMS · ${candidate.tag} → ${session.lastDidOutcome}")
+            }
+            advanceTpmsCursor()
+            return
+        }
+        val first = TireFrame.decode(data)
+        if (first == null) {
+            if (probeNotesLogged.add("TPMS ${candidate.tag}")) {
+                ObdLog.add(
+                    "TPMS · ${candidate.tag} ← ${data.joinToString(" ") { "%02X".format(it) }} — " +
+                        "네 바퀴 공기압으로 읽을 수 없는 응답입니다"
+                )
+            }
+            advanceTpmsCursor()
+            return
+        }
+        val again = session.readDid(candidate.route, candidate.did, PROBE_TIMEOUT)
+            ?.let { TireFrame.decode(it) }
+        if (again == null || !TireFrame.same(first, again)) {
+            ObdLog.add("TPMS · ${candidate.tag} 값이 흔들립니다 — 건너뜁니다")
+            advanceTpmsCursor()
+            return
+        }
+        tpmsPlan = candidate
+        lastTpms = again
+        ObdLog.add("TPMS · ${candidate.tag} = ${TireFrame.text(again)} (2회 확인)")
+    }
+
+    private fun advanceTpmsCursor() {
+        tpmsCursor++
+        if (tpmsCursor >= TPMS_CANDIDATES.size && !tpmsExhaustedLogged) {
+            tpmsExhaustedLogged = true
+            ObdLog.add("TPMS · 후보 ${TPMS_CANDIDATES.size}개 모두 응답 없음 — -- bar 유지")
+        }
+    }
+
+    /**
+     * The four tires, read on the slow list once the probe has found the RDC's DID.
+     *
+     * One read of one DID every [EXTRA_SLOTS] turns is a few seconds between frames — the tires of
+     * a moving car do not change faster than that, and the speedo's loop never waits for this.
+     */
+    private fun readTpms(session: Elm327) {
+        val plan = tpmsPlan ?: return
+        val data = session.readDid(plan.route, plan.did, EXTENDED_TIMEOUT) ?: return
+        val next = TireFrame.decode(data) ?: return
+        lastTpms = TireFrame.merge(lastTpms, next)
+    }
+
+    /**
      * The decoders, one per DID family. Each returns null unless the bytes can be the value this
      * field claims to be, so a wrong DID is rejected instead of shown.
      */
@@ -850,6 +964,9 @@ class ObdManager private constructor(context: Context) {
         0x4077 -> decodeMafKgPerHour(data)
         0xDA12 -> decodeAtf(data)
         0xDA0A, 0xD031 -> decodeGear(data)
+        // v5.5 — `4034` is the DDE's fuel level as the car's own DID scan on 2026-12-04 found it;
+        // its scale is its own, so it is read before the E-series `5824` reader below.
+        0x4034 -> decodeFuelLevel4034(data)
         in OIL_DIDS -> decodeTemperature(data)
         in ATF_DIDS -> decodeAtf(data)
         in GEAR_DIDS -> decodeGear(data)
@@ -1236,14 +1353,18 @@ class ObdManager private constructor(context: Context) {
     // ------------------------------------------------------- v5.4 DID scan
 
     /**
-     * v5.4 — the `DID 스캔` button: asks every DID of the five ranges this car's modules are known
-     * to answer in, and writes **only the positive answers** to the log.
+     * v5.4 — the `DID 스캔` button: asks every DID of the ranges this car's modules are known to
+     * answer in, and writes **only the positive answers** to the log.
      *
      * The car's own log of 2026-12-04 settled what the probe needed: `DDE 7DF 403B` answered while
      * the DIDs next to it came back `7F 22 22` (the module replied, it simply does not hold that
-     * DID). Guessing which DID a value lives in is what has cost every version since v5.1 a car
-     * trip, so this is the one tool that answers it from a parked car: press the button, and the log
-     * ends up holding the map of this DDE — which DIDs exist and what their bytes look like.
+     * DID). Guessing which a value lives in is what has cost every version since v5.1 a car trip,
+     * so this is the one tool that answers it from a parked car: press the button, and the log ends
+     * up holding the map of this DDE — which DIDs exist and what their bytes look like.
+     *
+     * v5.5 widens it the way the user asked on 2026-12-04: the `41xx`~`43xx` block the DDE's
+     * neighbours answer from, the `50xx` block the RDC writes its wheel frames in, and the ZF 8HP
+     * gearbox on its **own `7E1` header** (it never answers the OBD broadcast on this unit).
      *
      * It never runs on its own. The poll still only reads what the probe confirmed, and the scan is
      * reachable only from the settings screen; the worker is busy with it while it runs, so polling
@@ -1257,12 +1378,14 @@ class ObdManager private constructor(context: Context) {
         var stopped = false
         val answeredDids = ArrayList<String>()
         ObdLog.add(
-            "DID 스캔 시작 · 7DF · ${DID_SCAN_RANGES.joinToString(", ") { range ->
-                "%04X~%04X".format(range.first, range.last)
-            }} · 타임아웃 ${Elm327.SCAN_TIMEOUT_MS}ms"
+            "DID 스캔 시작 · " + DID_SCAN_TARGETS.joinToString(" · ") { target ->
+                "${target.label} ${target.ranges.joinToString(", ") { range ->
+                    "%04X~%04X".format(range.first, range.last)
+                }}"
+            } + " · 타임아웃 ${Elm327.SCAN_TIMEOUT_MS}ms"
         )
         try {
-            for (range in DID_SCAN_RANGES) {
+            for (target in DID_SCAN_TARGETS) for (range in target.ranges) {
                 var did = range.first
                 while (did <= range.last) {
                     if (scanCancel || !running || queue.isNotEmpty()) {
@@ -1270,14 +1393,21 @@ class ObdManager private constructor(context: Context) {
                         break
                     }
                     asked++
-                    val answer = session.scanDid(did, Elm327.SCAN_TIMEOUT_MS)
+                    val answer = if (target.route == null) {
+                        session.scanDid(did, Elm327.SCAN_TIMEOUT_MS)
+                    } else {
+                        session.scanDid(target.route, did, Elm327.SCAN_TIMEOUT_MS)
+                    }
                     if (answer != null) {
                         answered++
-                        answeredDids.add("%04X".format(did))
-                        ObdLog.add("DID %04X ← %s".format(did, answer))
+                        answeredDids.add("${target.label} %04X".format(did))
+                        ObdLog.add("DID ${target.label} %04X ← %s".format(did, answer))
                     }
                     if (asked % DID_SCAN_PROGRESS_EVERY == 0) {
-                        ObdLog.add("DID 스캔 진행 %04X · ${asked}개 질의 · 응답 ${answered}개".format(did))
+                        ObdLog.add(
+                            "DID 스캔 진행 ${target.label} %04X · ${asked}개 질의 · 응답 ${answered}개"
+                                .format(did)
+                        )
                     }
                     did++
                 }
@@ -1434,7 +1564,26 @@ class ObdManager private constructor(context: Context) {
         private val DPF_STATE_DIDS = intArrayOf(0x4038, 0x4039)
         private val TORQUE_DIDS = intArrayOf(0x4500)
         private val MAF_DIDS = intArrayOf(0x4077)
-        private val FUEL_DIDS = intArrayOf(0x5824)
+        private val FUEL_DIDS = intArrayOf(0x4034, 0x5824)
+
+        /** Every how many rounds one TPMS candidate is tried. */
+        private const val TPMS_PROBE_EVERY_ROUNDS = 10
+
+        /** Above this speed no TPMS candidate is tried — the speedo owns the bus. */
+        private const val TPMS_PROBE_MAX_KPH = 5
+
+        /**
+         * v5.5 — the RDC's tire pressures, asked on the broadcast first and on the module's own
+         * `6F1` header second. The candidates are the `50xx` block the F-series RDC writes its
+         * wheel frames in; each answer has to read as four plausible tires (see [TireFrame.decode]).
+         */
+        private val TPMS_CANDIDATES: List<TpmsPlan> = listOf(
+            Elm327.Route("RDC 7DF", Elm327.BROADCAST_HEADER),
+            Elm327.Route("RDC 6F1", "6F1")
+        ).flatMap { route ->
+            intArrayOf(0x5001, 0x5002, 0x5003, 0x5004, 0x5005, 0x5006, 0x5007, 0x500A)
+                .map { did -> TpmsPlan(route, did) }
+        }
 
         /** How many probe candidates a poll call may try — one, so the fast loop keeps the rest. */
         private const val PROBES_PER_ROUND = 1
@@ -1455,17 +1604,43 @@ class ObdManager private constructor(context: Context) {
         private val REFERENCES_TORQUE_RANGE = 50..1200
 
         /**
-         * v5.4 — the DID ranges the settings screen's scan walks, in the order it walks them.
+         * v5.5 — the DID blocks the `DID 스캔` button walks, per route.
          *
-         * `40xx` is the DDE block the car proved it answers (`403B`), `44xx`/`45xx` the oil and
-         * torque blocks next to it, and `57xx`/`58xx` the E-series blocks the older probe asked.
+         * `7DF` is the broadcast every module on this unit answers: the DDE's `40xx` block (the car
+         * proved it with `403B`), the `41xx`~`43xx` block next to it, the `44xx`/`45xx` oil and
+         * torque blocks, `50xx` where the RDC writes its wheel frames, and the E-series `57xx`/
+         * `58xx` the older probe asked. `7E1` is the ZF 8HP gearbox on its own header, which never
+         * answers the broadcast here: its `40xx`~`43xx` status block, `46xx` oil and `58xx`.
          */
-        private val DID_SCAN_RANGES = listOf(
-            0x4000..0x40FF,
-            0x4400..0x44FF,
-            0x4500..0x45FF,
-            0x5700..0x57FF,
-            0x5800..0x58FF
+        private class ScanTarget(
+            val label: String,
+            val route: Elm327.Route?,
+            val ranges: List<IntRange>
+        )
+
+        private val DID_SCAN_TARGETS = listOf(
+            ScanTarget(
+                "7DF",
+                null,
+                listOf(
+                    0x4000..0x40FF,
+                    0x4100..0x43FF,
+                    0x4400..0x44FF,
+                    0x4500..0x45FF,
+                    0x5000..0x50FF,
+                    0x5700..0x57FF,
+                    0x5800..0x58FF
+                )
+            ),
+            ScanTarget(
+                "7E1",
+                Elm327.Route("EGS 7E1", "7E1"),
+                listOf(
+                    0x4000..0x43FF,
+                    0x4600..0x46FF,
+                    0x5800..0x58FF
+                )
+            )
         )
 
         /** One progress line per this many DIDs, so a long scan is visibly alive. */
@@ -1523,7 +1698,7 @@ class ObdManager private constructor(context: Context) {
         private const val FUEL_STEP = 8
 
         /** How many slow values take turns; two are read per round. */
-        private const val EXTRA_SLOTS = 10
+        private const val EXTRA_SLOTS = 11
 
         /** Above this filter temperature the car is burning soot (active regeneration). */
         private const val DPF_REGEN_C = 500

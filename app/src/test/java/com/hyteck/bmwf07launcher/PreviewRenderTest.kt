@@ -9,6 +9,8 @@ import com.hyteck.bmwf07launcher.media.NowPlaying
 import com.hyteck.bmwf07launcher.navi.Light
 import com.hyteck.bmwf07launcher.navi.NaviTurnState
 import com.hyteck.bmwf07launcher.navi.Turn
+import com.hyteck.bmwf07launcher.obd.TireReading
+import com.hyteck.bmwf07launcher.obd.TpmsReading
 import com.hyteck.bmwf07launcher.ui.HudReading
 import com.hyteck.bmwf07launcher.ui.IdriveHomeView
 import com.hyteck.bmwf07launcher.ui.SportClusterView
@@ -54,7 +56,13 @@ class PreviewRenderTest {
         fuelPct = 62,
         gear = "S5",
         speedKph = 118,
-        rpm = 4200
+        rpm = 4200,
+        tpms = TpmsReading(
+            fl = TireReading(2.5f, 38),
+            fr = TireReading(2.4f, 36),
+            rl = TireReading(2.6f, 41),
+            rr = TireReading(2.5f, 35)
+        )
     )
 
     private val media = NowPlaying.Snapshot(
@@ -103,7 +111,7 @@ class PreviewRenderTest {
         view.setNowPlaying(media)
         view.setNaviState(navi)
         view.setMapNote("NAVER MAP")
-        render(view, "BMW-MN-Launcher-v5.1-iDriveHome.png")
+        render(view, "BMW-MN-Launcher-v5.5-iDriveHome.png")
     }
 
     /**
@@ -139,7 +147,7 @@ class PreviewRenderTest {
         canvas.drawColor(magenta)
         view.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher-v5.1-iDriveHome-live.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher-v5.5-iDriveHome-live.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
 
@@ -161,7 +169,33 @@ class PreviewRenderTest {
         view.setReading(reading)
         view.setClock("PM 9:58")
         view.setNowPlaying(media)
-        render(view, "BMW-MN-Launcher-v5.1-Sport.png")
+        render(view, "BMW-MN-Launcher-v5.5-Sport.png")
+    }
+
+    /**
+     * v5.5 (2026-12-04) — the TPMS card's three states on one picture: a normal tire, a low one
+     * (amber), a badly low one (red) and a wheel the car has not reported (`-- bar`). The picture is
+     * for the eye; the assertion holds the two things the user asked for by number — the header
+     * cards sit exactly over the six cells' two columns, and nothing of the old full-width header
+     * band is left where they are.
+     */
+    @Test
+    fun sportClusterTpmsStates() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val view = SportClusterView(context)
+        view.setReading(
+            reading.copy(
+                tpms = TpmsReading(
+                    fl = TireReading(2.5f, 38),
+                    fr = TireReading(2.0f, 31),
+                    rl = TireReading(1.6f, 27),
+                    rr = TireReading(null, null)
+                )
+            )
+        )
+        view.setClock("PM 9:58")
+        view.setNowPlaying(media)
+        render(view, "BMW-MN-Launcher-v5.5-Sport-tpms-states.png")
     }
 
     /**

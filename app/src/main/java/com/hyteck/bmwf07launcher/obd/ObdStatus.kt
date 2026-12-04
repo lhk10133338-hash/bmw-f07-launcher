@@ -65,6 +65,11 @@ data class ObdStatus(
     val speed: Int? = null,
     /** Intake manifold pressure in kPa (`010B`). */
     val intakeKpa: Int? = null,
+    /**
+     * v5.5 — the four tires as the RDC module reports them (`22 50xx` on the broadcast). Empty
+     * when nothing answered; the cluster's `TPMS / TIRE PRESSURE` card then draws `-- bar`.
+     */
+    val tpms: TpmsReading = TpmsReading(),
     /** `ATI` — which ELM327/STN clone answered. */
     val identity: String? = null,
     /** Korean one-liner shown under the settings buttons. */

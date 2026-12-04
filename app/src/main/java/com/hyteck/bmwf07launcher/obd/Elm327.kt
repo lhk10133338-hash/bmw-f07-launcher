@@ -394,6 +394,22 @@ class Elm327(private val link: ObdLink) {
     }
 
     /**
+     * v5.5 — the same scan on one module's own header (`7E1`, the ZF 8HP gearbox).
+     *
+     * The gearbox does not answer this unit's OBD broadcast, so its DIDs can only be found by
+     * addressing it: the header is set around the single read and the broadcast put back
+     * afterwards, exactly like every other read on a [Route]. The answer comes back as raw hex in
+     * the same form [scanDid] gives, so one log line reads the same for either route.
+     */
+    fun scanDid(route: Route, did: Int, timeoutMs: Long = SCAN_TIMEOUT_MS): String? {
+        val request = "22%04X".format(did)
+        val raw = withHeader(route.header, route.extendedAddress, route.filter) {
+            command(request, timeoutMs)
+        }
+        return parsePositiveDid(raw, did)
+    }
+
+    /**
      * v5.2 — what happened to one `22 <DID>` read, in the words the log uses.
      *
      * `NO DATA` is the adapter/shape of the request (the module never answered); `부정 응답 7F 22 31`

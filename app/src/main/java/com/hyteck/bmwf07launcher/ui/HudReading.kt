@@ -1,6 +1,7 @@
 package com.hyteck.bmwf07launcher.ui
 
 import com.hyteck.bmwf07launcher.obd.ObdStatus
+import com.hyteck.bmwf07launcher.obd.TpmsReading
 
 /**
  * v4.21 — one complete reading for the top HUD.
@@ -34,7 +35,9 @@ data class HudReading(
     /** 차속 km/h (`010D`). */
     val speedKph: Int? = null,
     /** 엔진 회전수 (`010C`). */
-    val rpm: Int? = null
+    val rpm: Int? = null,
+    /** v5.5 — 네 바퀴의 RDC 공기압·온도. 미수신이면 빈 값 (카드는 `-- bar`). */
+    val tpms: TpmsReading = TpmsReading()
 )
 
 /**
@@ -57,5 +60,6 @@ fun ObdStatus.toHudReading(): HudReading = HudReading(
     fuelPct = fuelPct,
     gear = gear,
     speedKph = speed,
-    rpm = rpm
+    rpm = rpm,
+    tpms = tpms
 )

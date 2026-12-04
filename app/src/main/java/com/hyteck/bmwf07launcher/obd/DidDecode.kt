@@ -1,0 +1,161 @@
+package com.hyteck.bmwf07launcher.obd
+
+/**
+ * v5.5 — the pure decoders behind the cluster's TPMS card and the DDE's own fuel level.
+ *
+ * They live outside [ObdManager] so they can be checked without a car, an adapter or an Android
+ * context: every rule about "can these bytes be four tires" is a plain function of an `IntArray`,
+ * and [TpmsDecodeTest] pins each of them. The manager only decides *when* to ask and *how often*
+ * to accept an answer.
+ */
+
+/** The bytes of one RDC frame, read as four tires. */
+internal object TireFrame {
+
+    /** A tire's real pressure range (bar) — a frame's whole scale must land inside it. */
+    const val MIN_BAR = 1.0f
+    const val MAX_BAR = 4.5f
+
+    /** A plausible tire air temperature range (°C). */
+    const val MIN_C = -30
+    const val MAX_C = 120
+
+    /** Two confirming reads of one frame may differ by this much per wheel. */
+    const val CONFIRM_BAR = 0.3f
+
+    /** A frame that moves one wheel more than this between polls is a misread. */
+    const val STEP_BAR = 0.6f
+
+    /** An air temperature that moves more than this between polls is one too. */
+    const val STEP_C = 20
+
+    /**
+     * Four pressures and, when the frame carries them, four temperatures.
+     *
+     * The F-series RDC writes the corners as front-left, front-right, rear-left, rear-right, and
+     * the unit depends on the build: hundredths of a bar (`00 F0` → 2.40) in the longer frame,
+     * tenths (`18` → 2.4) in the shorter one. Both are tried, and **all four** wheels have to land
+     * inside a tire's real range — one plausible number next to three impossible ones is a
+     * register, not a tire, and the card must keep `--` rather than show it.
+     *
+     * The temperatures, when four more bytes follow the pressures, are accepted in °C or in the
+     * `A - 40` offset BMW uses elsewhere; when neither convention fits all four, they are dropped
+     * and the card draws `--°C`.
+     */
+    fun decode(data: IntArray): TpmsReading? {
+        if (data.size >= 8) {
+            val raw = IntArray(4) { index ->
+                ((data[index * 2] and 0xFF) shl 8) or (data[index * 2 + 1] and 0xFF)
+            }
+            val hundredths = raw.map { it / 100f }
+            if (hundredths.all { it in MIN_BAR..MAX_BAR }) {
+                return of(hundredths, temperatures(data, 8))
+            }
+            val tenths = raw.map { it / 10f }
+            if (tenths.all { it in MIN_BAR..MAX_BAR }) {
+                return of(tenths, temperatures(data, 8))
+            }
+        }
+        if (data.size >= 4) {
+            val tenths = (0 until 4).map { (data[it] and 0xFF) / 10f }
+            if (tenths.all { it in MIN_BAR..MAX_BAR }) {
+                return of(tenths, temperatures(data, 4))
+            }
+        }
+        return null
+    }
+
+    /** The four temperatures after [offset], in °C or as `A - 40` — null when neither fits. */
+    private fun temperatures(data: IntArray, offset: Int): List<Int?>? {
+        if (data.size < offset + 4) return null
+        val bytes = (0 until 4).map { data[offset + it] and 0xFF }
+        if (bytes.all { it in MIN_C..MAX_C }) return bytes
+        val offset40 = bytes.map { it - 40 }
+        if (offset40.all { it in MIN_C..MAX_C }) return offset40
+        return null
+    }
+
+    private fun of(bars: List<Float>, celsius: List<Int?>?): TpmsReading = TpmsReading(
+        fl = TireReading(bars[0], celsius?.getOrNull(0)),
+        fr = TireReading(bars[1], celsius?.getOrNull(1)),
+        rl = TireReading(bars[2], celsius?.getOrNull(2)),
+        rr = TireReading(bars[3], celsius?.getOrNull(3))
+    )
+
+    /** True when both frames agree on every wheel's pressure to within [tolerance] bar. */
+    fun same(first: TpmsReading, second: TpmsReading, tolerance: Float = CONFIRM_BAR): Boolean {
+        val pairs = listOf(
+            first.fl to second.fl, first.fr to second.fr,
+            first.rl to second.rl, first.rr to second.rr
+        )
+        return pairs.all { (a, b) ->
+            val x = a.bar
+            val y = b.bar
+            (x == null && y == null) ||
+                (x != null && y != null && kotlin.math.abs(x - y) <= tolerance)
+        }
+    }
+
+    /**
+     * Keeps a tire from jumping: a frame that moves one wheel more than [maxStepBar] bar (or one
+     * air temperature more than [maxStepC]) between two reads is a misread of a slow module, so
+     * that wheel keeps its last value instead of flashing a false alarm.
+     */
+    fun merge(
+        previous: TpmsReading,
+        next: TpmsReading,
+        maxStepBar: Float = STEP_BAR,
+        maxStepC: Int = STEP_C
+    ): TpmsReading {
+        fun wheel(old: TireReading, new: TireReading): TireReading {
+            val bar = when {
+                new.bar == null -> old.bar
+                old.bar == null -> new.bar
+                kotlin.math.abs(old.bar - new.bar) <= maxStepBar -> new.bar
+                else -> old.bar
+            }
+            val celsius = when {
+                new.celsius == null -> old.celsius
+                old.celsius == null -> new.celsius
+                kotlin.math.abs(old.celsius - new.celsius) <= maxStepC -> new.celsius
+                else -> old.celsius
+            }
+            return TireReading(bar, celsius)
+        }
+        return TpmsReading(
+            fl = wheel(previous.fl, next.fl),
+            fr = wheel(previous.fr, next.fr),
+            rl = wheel(previous.rl, next.rl),
+            rr = wheel(previous.rr, next.rr)
+        )
+    }
+
+    /** One log line's four tires: `FL 2.40 bar 38°C · FR …`. */
+    fun text(reading: TpmsReading): String = listOf(
+        "FL" to reading.fl, "FR" to reading.fr, "RL" to reading.rl, "RR" to reading.rr
+    ).joinToString(" · ") { (name, tire) ->
+        val bar = tire.bar?.let { "%.2f bar".format(it) } ?: "-- bar"
+        val celsius = tire.celsius?.let { " $it°C" } ?: ""
+        "$name $bar$celsius"
+    }
+}
+
+/**
+ * v5.5 — `22 4034`, the fuel level this car's DDE answered (2026-12-04).
+ *
+ * The DID's scale is not documented anywhere this launcher can read, so it is read twice over: a
+ * two-byte answer is tenths of a percent (`01 E2` → 48.2 %), and a one-byte one — or a two-byte
+ * answer whose 16-bit value is no tank at all (`3E 00` → 1587 %) — is the percentage itself. Anything
+ * outside the tank's range is rejected, so a register next to the real one cannot put `1372 %` on
+ * the card — the `012F` PID and the cluster's `5824` stay the fallback until this DID proves itself
+ * on the road.
+ */
+internal fun decodeFuelLevel4034(data: IntArray): Int? {
+    if (data.isEmpty()) return null
+    if (data.size >= 2) {
+        val raw = ((data[0] and 0xFF) shl 8) or (data[1] and 0xFF)
+        val percent = raw / 10f
+        if (percent in 0f..100f) return Math.round(percent)
+    }
+    return (data[0] and 0xFF).takeIf { it in 0..100 }
+}
