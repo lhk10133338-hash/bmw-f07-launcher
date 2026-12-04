@@ -96,6 +96,53 @@ class ObdManager private constructor(context: Context) {
     /** The rotating index of the slow PIDs — see [pollExtra]. */
     private var extraIndex = 0
 
+    /**
+     * v5.2 — rounds since the manager started; the extra, voltage and probe cadences are counted
+     * on it so the tight loop below always knows how long ago each slow read happened.
+     */
+    private var round = 0
+
+    /** The first rounds after a connection that answered with both revs and speed. */
+    private var warmupGood = 0
+
+    /** By this round probing starts even if the fast PIDs never answered (the bus may be asleep). */
+    private var warmupDeadlineRound = 0
+
+    /**
+     * v5.2 — a standard PID this car does not have must cost two short reads once, not two and a
+     * half seconds on every turn of the slow list (the 015C/012F/015E/0110 timeouts that made the
+     * first minute after a connection feel frozen).
+     */
+    private inner class StdSkip(private val value: String) {
+        var usable = true
+            private set
+        private var misses = 0
+
+        fun answered() { misses = 0 }
+
+        fun missed() {
+            if (!usable) return
+            if (++misses >= STD_MISS_LIMIT) {
+                usable = false
+                ObdLog.add("$value 응답 없음 — 이번 세션에서는 건너뜁니다")
+            }
+        }
+
+        fun reset() {
+            usable = true
+            misses = 0
+        }
+    }
+
+    private val stdOil = StdSkip("015C(엔진오일)")
+    private val stdFuel = StdSkip("012F(연료량)")
+    private val stdFlow = StdSkip("015E/0110(연료유량)")
+    private val stdBaro = StdSkip("0133(대기압)")
+    private val stdIntake = StdSkip("010B(부스트)")
+
+    /** A probe candidate whose answer has already been written to the log, so each is logged once. */
+    private val probeNotesLogged = HashSet<String>()
+
     /** Last time listeners were told anything; a quiet value is re-sent every few seconds. */
     @Volatile
     private var lastPublishAt = 0L
@@ -367,21 +414,35 @@ class ObdManager private constructor(context: Context) {
         ObdLog.add("연결 완료 · $transportLabel · ${identity.ifBlank { "ELM327" }}")
         // v5.1: a new link may reach the modules by a different address, so nothing is carried over
         // from the last session — and the probe starts over, a few candidates per poll round.
+        // v5.2: the fast loop gets the first rounds to itself, and a standard PID that fails here
+        // gets one more chance before the session stops asking for it.
         oilPlan = null
         atfPlan = null
         gearPlan = null
         dpfSootPlan = null
         dpfTempPlan = null
         fuelPlan = null
+        stdOil.reset()
+        stdFuel.reset()
+        stdFlow.reset()
+        stdBaro.reset()
+        stdIntake.reset()
+        probeNotesLogged.clear()
+        warmupGood = 0
+        warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
         armProbe()
         pollOnce()
         return true
     }
 
     /**
-     * One polling round: the three values a driver watches are read every cycle, and two of the
-     * slower ones are read from a rotating list ([pollExtra]). Returns false when the link itself
-     * is gone; a `NO DATA` PID is not a failure and simply keeps the previous value.
+     * One polling round (v5.2).
+     *
+     * The round is the fast loop: revs and speed, nothing queued in front of them, and a gap short
+     * enough that the HUD shows a pause as a pause. A slow value or a probe candidate rides along
+     * on some rounds only, with short timeouts, so neither can hold the speedo for more than a
+     * moment. Returns false only when the link itself is gone; a `NO DATA` PID is not a failure and
+     * keeps the previous value.
      */
     private fun pollOnce(): Boolean {
         val session = elm ?: return false
@@ -389,17 +450,26 @@ class ObdManager private constructor(context: Context) {
         if (!current.isOpen()) return false
 
         val failuresBefore = session.writeFailures
-        val voltage = session.voltage()
-        if (voltage != null) lastVoltage = voltage
+        round++
+
         val rpm = session.rpm()
         if (rpm != null) lastRpm = rpm
         val speed = session.speed()
         if (speed != null) lastSpeed = speed
+        if (round % VOLTAGE_EVERY_ROUNDS == 0) {
+            session.voltage(VOLTAGE_TIMEOUT)?.let { lastVoltage = it }
+        }
 
-        // v4.21: two slow values per round, so the extended block (which needs a few tries before
-        // a car answers) never crowds out the speed and the revs.
-        pollExtra(session)
-        pollExtra(session)
+        if (!probeReady) {
+            // v5.2: coolant once, so the HUD's third number is there; the modules are asked only
+            // after the standard PIDs have answered — a probe before this is what made the first
+            // half minute after the ignition feel dead.
+            session.coolant(COOLANT_TIMEOUT)?.let { lastCoolant = it }
+            if (rpm != null && speed != null) warmupGood++
+        } else {
+            if (round % EXTRA_EVERY_ROUNDS == 0) pollExtra(session)
+            if (round % PROBE_EVERY_ROUNDS == 0) probeOnce(session)
+        }
 
         updateGearEstimate()
 
@@ -412,6 +482,10 @@ class ObdManager private constructor(context: Context) {
         quietSleep(POLL_GAP_MS)
         return true
     }
+
+    /** True once the fast PIDs have answered twice, or when waiting for them no longer makes sense. */
+    private val probeReady: Boolean
+        get() = warmupGood >= WARMUP_ROUNDS || round > warmupDeadlineRound
 
     /** The complete reading as it stands now — the values are carried across a quiet cycle. */
     private fun buildStatus(): ObdStatus {
@@ -457,26 +531,35 @@ class ObdManager private constructor(context: Context) {
     }
 
     /**
-     * The slower values, two per round. A full turn of the list takes about five seconds — fast
-     * enough for a boost figure or a gear, slow enough that the adapter is never flooded.
+     * The slower values, one per turn of the list — a boost figure or a gear every three rounds,
+     * fast enough for the card and slow enough that the adapter is never flooded.
      *
-     * v5.1: while the route probe is still running (the first rounds of a connection) a few of its
-     * candidates are tried after the values, so the probe never makes the speed and the revs wait.
+     * v5.2: the probes no longer ride here ([probeOnce] has its own, stricter budget).
      */
     private fun pollExtra(session: Elm327) {
         when (extraIndex % EXTRA_SLOTS) {
-            0 -> session.coolant()?.let { lastCoolant = it }
+            0 -> session.coolant(COOLANT_TIMEOUT)?.let { lastCoolant = it }
             1 -> readOil(session)
-            2 -> session.intakeKpa()?.let { lastIntake = it }
+            2 -> readIntake(session)
             3 -> readFuel(session)
             4 -> readGear(session)
             5 -> readFuelFlow(session)
             6 -> readAtf(session)
-            7 -> session.intakeKpa()?.let { lastIntake = it }
+            7 -> readIntake(session)
             8 -> readDpf(session)
-            9 -> session.baroKpa()?.let { lastBaro = it }
+            9 -> readBaro(session)
         }
         extraIndex++
+    }
+
+    /**
+     * v5.2 — the route probe, at most [PROBES_PER_ROUND] candidate per call.
+     *
+     * Each candidate is one `22 <DID>` with the probe's own short timeout, so a route that does
+     * not answer costs half a second and the fast loop is back on the next round. When the queue
+     * runs out the one summary line is written.
+     */
+    private fun probeOnce(session: Elm327) {
         var steps = 0
         while (steps < PROBES_PER_ROUND && probeQueue.isNotEmpty()) {
             runProbeStep(session)
@@ -505,21 +588,21 @@ class ObdManager private constructor(context: Context) {
      * keeps the first one that answers twice with a value that makes sense.
      */
     private val ddeRoutes = listOf(
-        Elm327.Route("DDE 6F1+12", "6F1", extendedAddress = "12"),
+        Elm327.Route("DDE 6F1+12", "6F1", extendedAddress = "12", filter = "612"),
         Elm327.Route("DDE 6F1 12", "6F1", framePrefix = "12"),
         Elm327.Route("DDE 7E0", "7E0"),
         Elm327.Route("DDE 7DF", Elm327.BROADCAST_HEADER)
     )
 
     private val egsRoutes = listOf(
-        Elm327.Route("EGS 6F1+18", "6F1", extendedAddress = "18"),
+        Elm327.Route("EGS 6F1+18", "6F1", extendedAddress = "18", filter = "618"),
         Elm327.Route("EGS 6F1 18", "6F1", framePrefix = "18"),
         Elm327.Route("EGS 7E1", "7E1"),
         Elm327.Route("EGS 7DF", Elm327.BROADCAST_HEADER)
     )
 
     private val kombiRoutes = listOf(
-        Elm327.Route("KOMBI 6F1+60", "6F1", extendedAddress = "60"),
+        Elm327.Route("KOMBI 6F1+60", "6F1", extendedAddress = "60", filter = "660"),
         Elm327.Route("KOMBI 6F1 60", "6F1", framePrefix = "60"),
         Elm327.Route("KOMBI 7DF", Elm327.BROADCAST_HEADER)
     )
@@ -559,6 +642,7 @@ class ObdManager private constructor(context: Context) {
      */
     private fun armProbe() {
         probeQueue.clear()
+        probeNotesLogged.clear()
         probeSummaryLogged = false
         probeQueue.addAll(
             listOf(
@@ -604,7 +688,16 @@ class ObdManager private constructor(context: Context) {
             return
         }
         val candidate = probe.candidates[probe.index++]
-        val data = session.readDid(candidate.route, candidate.did, PROBE_TIMEOUT) ?: return
+        val data = session.readDid(candidate.route, candidate.did, PROBE_TIMEOUT)
+        if (data == null) {
+            // v5.2 — one line per route+DID: `NO DATA` means the module never answered on this
+            // route, `부정 응답 7F 22 …` means it answered but does not know the DID. From the
+            // car's own log that difference says whether the route reaches the ECU at all.
+            if (probeNotesLogged.add(candidate.tag)) {
+                ObdLog.add("${probe.name} · ${candidate.tag} → ${session.lastDidOutcome}")
+            }
+            return
+        }
         val first = candidate.decode(data) ?: return
         if (probe.tolerance > NO_CONFIRM) {
             val again = session.readDid(candidate.route, candidate.did, PROBE_TIMEOUT) ?: return
@@ -713,11 +806,14 @@ class ObdManager private constructor(context: Context) {
      * when it does not (this DDE), the DID the probe confirmed is read instead.
      */
     private fun readOil(session: Elm327) {
-        session.oilTemp()?.let { value ->
-            if (value in -40..170) {
+        if (stdOil.usable) {
+            val value = session.oilTemp(EXTRA_STD_TIMEOUT)
+            if (value != null && value in -40..170) {
                 lastOil = value
+                stdOil.answered()
                 return
             }
+            if (value == null) stdOil.missed()
         }
         val plan = oilPlan ?: return
         val value = readPlan(session, plan) ?: return
@@ -726,13 +822,42 @@ class ObdManager private constructor(context: Context) {
 
     /** Fuel level: `012F` first, then the cluster's own DID from the probe. */
     private fun readFuel(session: Elm327) {
-        session.fuelLevel()?.let { value ->
-            lastFuel = value
-            return
+        if (stdFuel.usable) {
+            val value = session.fuelLevel(EXTRA_STD_TIMEOUT)
+            if (value != null) {
+                lastFuel = value
+                stdFuel.answered()
+                return
+            }
+            stdFuel.missed()
         }
         val plan = fuelPlan ?: return
         val value = readPlan(session, plan) ?: return
         if (steady(lastFuel, value, FUEL_STEP)) lastFuel = value
+    }
+
+    /** `010B` boost, with the same one-session skip as the oil and the fuel. */
+    private fun readIntake(session: Elm327) {
+        if (!stdIntake.usable) return
+        val value = session.intakeKpa(EXTRA_STD_TIMEOUT)
+        if (value == null) {
+            stdIntake.missed()
+            return
+        }
+        lastIntake = value
+        stdIntake.answered()
+    }
+
+    /** `0133` ambient pressure — the zero of the boost figure. */
+    private fun readBaro(session: Elm327) {
+        if (!stdBaro.usable) return
+        val value = session.baroKpa(EXTRA_STD_TIMEOUT)
+        if (value == null) {
+            stdBaro.missed()
+            return
+        }
+        lastBaro = value
+        stdBaro.answered()
     }
 
     /**
@@ -775,14 +900,20 @@ class ObdManager private constructor(context: Context) {
 
     /** `015E` fuel rate, or `0110` air flow turned into litres per hour (diesel AFR ≈ 14.5). */
     private fun readFuelFlow(session: Elm327) {
-        val rate = session.fuelRate()
+        if (!stdFlow.usable) return
+        val rate = session.fuelRate(EXTRA_STD_TIMEOUT)
         if (rate != null && rate > 0.05) {
             lastFuelFlow = rate
+            stdFlow.answered()
             return
         }
-        val maf = session.maf() ?: return
-        if (maf <= 0.5) return
-        lastFuelFlow = maf * 3.6 / (DIESEL_AFR * DIESEL_DENSITY)
+        val maf = session.maf(EXTRA_STD_TIMEOUT)
+        if (maf != null && maf > 0.5) {
+            lastFuelFlow = maf * 3.6 / (DIESEL_AFR * DIESEL_DENSITY)
+            stdFlow.answered()
+            return
+        }
+        if (rate == null && maf == null) stdFlow.missed()
     }
 
     /**
@@ -950,17 +1081,44 @@ class ObdManager private constructor(context: Context) {
         private val DPF_TEMP_DIDS = intArrayOf(0x579B, 0xD130)
         private val FUEL_DIDS = intArrayOf(0x5824)
 
-        /** How many probe candidates a poll round may try before the next value is read. */
-        private const val PROBES_PER_ROUND = 3
+        /** How many probe candidates a poll call may try — one, so the fast loop keeps the rest. */
+        private const val PROBES_PER_ROUND = 1
+
+        /** Every how many rounds a probe candidate is tried. */
+        private const val PROBE_EVERY_ROUNDS = 2
+
+        /** Every how many rounds one slow value is read. */
+        private const val EXTRA_EVERY_ROUNDS = 3
+
+        /** Every how many rounds the battery voltage is read. */
+        private const val VOLTAGE_EVERY_ROUNDS = 15
+
+        /** Rounds with both revs and speed before the modules are probed. */
+        private const val WARMUP_ROUNDS = 2
+
+        /** By this round probing starts anyway — a sleeping bus must not stop the probe forever. */
+        private const val WARMUP_DEADLINE_ROUNDS = 12
+
+        /** [StdSkip] trips after this many unanswered reads in one session. */
+        private const val STD_MISS_LIMIT = 2
 
         /** [Probe.tolerance] value that reads a candidate once, without the second confirmation. */
         private const val NO_CONFIRM = -1
 
         /** The probe's own timeout: short, because it asks several candidates before one answers. */
-        private const val PROBE_TIMEOUT = 1200L
+        private const val PROBE_TIMEOUT = 500L
 
         /** A confirmed value's poll timeout — the module is known to answer here. */
-        private const val EXTENDED_TIMEOUT = 1500L
+        private const val EXTENDED_TIMEOUT = 600L
+
+        /** A standard PID this car may not have: two short tries, then the session skips it. */
+        private const val EXTRA_STD_TIMEOUT = 800L
+
+        /** Coolant in the warm-up rounds — the HUD's third number, read before the modules. */
+        private const val COOLANT_TIMEOUT = 900L
+
+        /** The battery voltage is read rarely; it may take a little longer. */
+        private const val VOLTAGE_TIMEOUT = 800L
 
         /** How far a temperature may move between two polls before it is taken as a misread. */
         private const val TEMP_STEP = 12
@@ -993,8 +1151,8 @@ class ObdManager private constructor(context: Context) {
         /** A gear the transmission reported is trusted for this long after its last answer. */
         private const val GEAR_EGS_TTL_MS = 60_000L
 
-        /** Roughly the 1.5–2 s cycle the launcher was asked for, adapter time included. */
-        private const val POLL_GAP_MS = 350L
+        /** The gap between fast-loop rounds: two PIDs plus this is one HUD update. */
+        private const val POLL_GAP_MS = 100L
 
         private const val MAX_BACKOFF_MS = 30_000L
 

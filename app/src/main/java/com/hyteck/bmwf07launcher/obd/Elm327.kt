@@ -26,6 +26,15 @@ class Elm327(private val link: ObdLink) {
     private var ceaRestoreChecked = false
 
     /**
+     * v5.2 — what the last [readDid] got back, so the probe can say *why* a candidate failed:
+     * `DATA`, `NO DATA`, `7F 22 31` (the module answered but does not know the DID) or `?`.
+     * Blank once a session's route probing has not asked anything yet.
+     */
+    @Volatile
+    var lastDidOutcome: String = ""
+        private set
+
+    /**
      * Counts frames the link refused to take. The manager treats a burst of them as a dead link
      * (the adapter went to sleep, the car's ignition went off) — a timeout on the car's bus is not
      * counted, because `NO DATA` there is normal.
@@ -83,70 +92,76 @@ class Elm327(private val link: ObdLink) {
 
     // ------------------------------------------------------------------ PIDs
 
-    fun voltage(): Double? {
-        val raw = command("ATRV", 1500)
+    fun voltage(timeoutMs: Long = 1500): Double? {
+        val raw = command("ATRV", timeoutMs)
         return parseVoltage(raw)
     }
 
     /** `0105` — coolant temperature (`A - 40`). */
-    fun coolant(): Int? {
-        val data = pid("0105", 0x05, 2500) ?: return null
+    fun coolant(timeoutMs: Long = SLOW_TIMEOUT_MS): Int? {
+        val data = pid("0105", 0x05, timeoutMs) ?: return null
         if (data.isEmpty()) return null
         return data[0] - 40
     }
 
-    /** `010C` — engine speed in rpm (`((A*256)+B) / 4`). */
-    fun rpm(): Int? {
-        val data = pid("010C", 0x0C, 2500) ?: return null
+    /**
+     * `010C` — engine speed in rpm (`((A*256)+B) / 4`).
+     *
+     * v5.2: the timeout is the fast one by default. This is read in the tight loop that must never
+     * wait on a probe, so a bus that is asleep costs [FAST_TIMEOUT_MS] and not two and a half
+     * seconds — the speed and the revs come back on the next round either way.
+     */
+    fun rpm(timeoutMs: Long = FAST_TIMEOUT_MS): Int? {
+        val data = pid("010C", 0x0C, timeoutMs) ?: return null
         if (data.size < 2) return null
         return ((data[0] shl 8) or data[1]) / 4
     }
 
-    /** `010D` — vehicle speed in km/h (`A`). */
-    fun speed(): Int? {
-        val data = pid("010D", 0x0D, 2500) ?: return null
+    /** `010D` — vehicle speed in km/h (`A`). v5.2: fast timeout, like [rpm]. */
+    fun speed(timeoutMs: Long = FAST_TIMEOUT_MS): Int? {
+        val data = pid("010D", 0x0D, timeoutMs) ?: return null
         if (data.isEmpty()) return null
         return data[0]
     }
 
     /** `010B` — intake manifold absolute pressure in kPa (`A`), the boost figure on the N57. */
-    fun intakeKpa(): Int? {
-        val data = pid("010B", 0x0B, 2500) ?: return null
+    fun intakeKpa(timeoutMs: Long = SLOW_TIMEOUT_MS): Int? {
+        val data = pid("010B", 0x0B, timeoutMs) ?: return null
         if (data.isEmpty()) return null
         return data[0]
     }
 
     /** `0133` — ambient (barometric) pressure in kPa (`A`). v4.21: the boost figure's zero. */
-    fun baroKpa(): Int? {
-        val data = pid("0133", 0x33, 2500) ?: return null
+    fun baroKpa(timeoutMs: Long = SLOW_TIMEOUT_MS): Int? {
+        val data = pid("0133", 0x33, timeoutMs) ?: return null
         if (data.isEmpty()) return null
         return data[0]
     }
 
-    /** `015C` — engine oil temperature in °C (`A - 40`). v4.21. */
-    fun oilTemp(): Int? {
-        val data = pid("015C", 0x5C, 2500) ?: return null
+    /** `015C` — engine oil temperature in °C (`A - 40`). v4.21. v5.2: timeout is the caller's. */
+    fun oilTemp(timeoutMs: Long = SLOW_TIMEOUT_MS): Int? {
+        val data = pid("015C", 0x5C, timeoutMs) ?: return null
         if (data.isEmpty()) return null
         return data[0] - 40
     }
 
-    /** `012F` — fuel tank level in % (`A * 100 / 255`). v4.21. */
-    fun fuelLevel(): Int? {
-        val data = pid("012F", 0x2F, 2500) ?: return null
+    /** `012F` — fuel tank level in % (`A * 100 / 255`). v4.21. v5.2: timeout is the caller's. */
+    fun fuelLevel(timeoutMs: Long = SLOW_TIMEOUT_MS): Int? {
+        val data = pid("012F", 0x2F, timeoutMs) ?: return null
         if (data.isEmpty()) return null
         return (data[0] * 100 / 255).coerceIn(0, 100)
     }
 
-    /** `015E` — engine fuel rate in L/h (`((A*256)+B) / 20`). v4.21. */
-    fun fuelRate(): Double? {
-        val data = pid("015E", 0x5E, 2500) ?: return null
+    /** `015E` — engine fuel rate in L/h (`((A*256)+B) / 20`). v4.21. v5.2: timeout is the caller's. */
+    fun fuelRate(timeoutMs: Long = SLOW_TIMEOUT_MS): Double? {
+        val data = pid("015E", 0x5E, timeoutMs) ?: return null
         if (data.size < 2) return null
         return ((data[0] shl 8) or data[1]) / 20.0
     }
 
     /** `0110` — MAF air flow in g/s (`((A*256)+B) / 100`). v4.21, the fallback for consumption. */
-    fun maf(): Double? {
-        val data = pid("0110", 0x10, 2500) ?: return null
+    fun maf(timeoutMs: Long = SLOW_TIMEOUT_MS): Double? {
+        val data = pid("0110", 0x10, timeoutMs) ?: return null
         if (data.size < 2) return null
         return ((data[0] shl 8) or data[1]) / 100.0
     }
@@ -175,27 +190,45 @@ class Elm327(private val link: ObdLink) {
         /** `ATCEA` extended address, or null for a request without one. */
         val extendedAddress: String? = null,
         /** Address byte written into the payload itself when `ATCEA` is not usable. */
-        val framePrefix: String? = null
+        val framePrefix: String? = null,
+        /**
+         * v5.2 — the 11-bit id the answer comes back on (`ATCRA 612`, `618`, `660`), so the other
+         * modules' chatter on the same bus does not end up in the answer. [null] leaves the
+         * adapter receiving everything.
+         */
+        val filter: String? = null
     )
 
     /**
-     * v5.1 — runs [block] with the adapter pointed at one module and always puts it back.
+     * v5.2 — runs [block] with the adapter pointed at one module and always puts it back.
      *
      * Everything the launcher does afterwards (`010C`, `010D`, the standard PIDs the HUD reads
-     * every second) needs the OBD-II broadcast header, so a route is never left in place: the
-     * `finally` sends `ATSH 7DF` again, and clears an extended address it set. Nothing here throws:
-     * an adapter that answers `?` to `ATCEA` simply sends the request without the address byte, and
-     * the caller sees `NO DATA` and moves to the next route.
+     * many times a second) needs the OBD-II broadcast header, so a route is never left in place.
+     * The `finally` restores in this order, and every one of these is the parameterless form:
+     *
+     *  1. `ATSH 7DF` — back to the functional broadcast;
+     *  2. `ATCRA` with **no argument** — clears the receive filter. (`ATCRA 7FF` is *not* the same
+     *     thing: it leaves a filter that only lets `7FF` through, so the `7E8`/`7E9` answers to
+     *     `010C`/`010D` would be dropped and the speed and revs would go dead — the exact fault
+     *     v5.1 shipped with.);
+     *  3. `ATCEA` with **no argument** — clears the extended address. (`ATCEA 00` makes the adapter
+     *     prepend a `00` address byte to every later request, which is why every standard PID read
+     *     `NO DATA` in the car.)
+     *
+     * Nothing here throws: an adapter that answers `?` to `ATCEA` simply sends the request without
+     * the address byte, and the caller sees `NO DATA` and moves to the next route.
      */
     fun <T> withHeader(header: String, cea: String? = null, cra: String? = null, block: () -> T): T {
         // The plain broadcast needs no setting up and no restoring — that is the fast path the
         // one-second PID poll takes.
         if (header.equals(BROADCAST_HEADER, true) && cea == null && cra == null) return block()
+        // A session that already found this firmware cannot do extended addressing goes straight
+        // to the request: the caller's route list carries the frame-prefix fallback after it.
+        if (cea != null && !extendedAddressSupported) return block()
         var usedCea = false
+        var usedCra = false
         try {
-            if (cra != null) command("ATCRA $cra", 700)
             if (cea != null) {
-                if (!extendedAddressSupported) return block()
                 val answer = command("ATCEA $cea", 700)
                 if (isRefused(answer)) {
                     extendedAddressSupported = false
@@ -204,15 +237,36 @@ class Elm327(private val link: ObdLink) {
                 }
                 usedCea = true
             }
+            if (cra != null) {
+                // v5.2: only this module's answer. The filter alone would silence the HUD's own
+                // PIDs, which is why it is cleared again in the `finally` below.
+                val answer = command("ATCRA $cra", 700)
+                usedCra = !isRefused(answer) && tidy(answer).isNotEmpty()
+            }
             command("ATSH $header", 700)
             return block()
         } finally {
             command("ATSH $BROADCAST_HEADER", 700)
+            if (usedCra) clearReceiveFilter()
             if (usedCea) {
-                command("ATCEA 00", 700)
+                command("ATCEA", 500)
                 verifyBroadcastHeader()
             }
-            if (cra != null) command("ATCRA 7FF", 700)
+        }
+    }
+
+    /**
+     * v5.2 — removes the receive filter with the parameterless `ATCRA`.
+     *
+     * Some clones answer `?` to `ATCRA` alone (their datasheet only documents the set form), so
+     * `ATAR` (automatic receive address) is the second try. A filter left in place is the worst
+     * outcome here, so the return value is only used for the log line.
+     */
+    private fun clearReceiveFilter() {
+        val answer = command("ATCRA", 600)
+        if (isRefused(answer) || tidy(answer).isEmpty()) {
+            val auto = command("ATAR", 600)
+            ObdLog.add("ATCRA 해제 → ATAR ${tidy(auto).ifBlank { "(응답 없음)" }}")
         }
     }
 
@@ -222,16 +276,19 @@ class Elm327(private val link: ObdLink) {
      *
      * If a firmware kept the address byte, every standard PID (`010C`, `010D` and the rest of the
      * HUD) would fail from then on — a far worse fault than a missing oil temperature. The check is
-     * one `0100`, and when it does not parse, the extended route is dropped for the rest of the
-     * session and the protocol is re-detected, so the launcher keeps its speed and revs.
+     * one `0100`; when it does not parse, `ATCEA` and `ATCRA` are sent once more and the extended
+     * route is dropped for the rest of the session, so the launcher keeps its speed and revs.
      */
     private fun verifyBroadcastHeader() {
         if (ceaRestoreChecked) return
         ceaRestoreChecked = true
-        val answer = command("0100", 1500)
-        if (parsePid(answer, 0x00) == null) {
-            extendedAddressSupported = false
-            ObdLog.add("ATCEA 복구를 확인하지 못했습니다 — 이후 표준 주소만 사용합니다")
+        if (pid("0100", 0x00, 1500) != null) return
+        ObdLog.add("ATCEA 복구를 확인하지 못했습니다 — 다시 풀고 이후 표준 주소만 사용합니다")
+        command("ATCEA", 500)
+        clearReceiveFilter()
+        extendedAddressSupported = false
+        if (pid("0100", 0x00, 1500) == null) {
+            ObdLog.add("0100 이 여전히 응답하지 않습니다 — 프로토콜을 다시 잡습니다")
             command("ATSP0", 2000)
         }
     }
@@ -252,9 +309,10 @@ class Elm327(private val link: ObdLink) {
         if (route.extendedAddress != null && !extendedAddressSupported) return null
         val didText = "22%04X".format(did)
         val request = if (route.framePrefix != null) "${route.framePrefix} $didText" else didText
-        val raw = withHeader(route.header, route.extendedAddress) { command(request, timeoutMs) }
-        if (raw.isBlank()) return null
-        return parseDid(raw, did)
+        val raw = withHeader(route.header, route.extendedAddress, route.filter) { command(request, timeoutMs) }
+        val data = if (raw.isBlank()) null else parseDid(raw, did)
+        lastDidOutcome = outcomeOf(raw, data)
+        return data
     }
 
     /**
@@ -268,8 +326,32 @@ class Elm327(private val link: ObdLink) {
     fun readDid(did: Int, timeoutMs: Long = 2500): IntArray? {
         val request = "22%04X".format(did)
         val raw = command(request, timeoutMs)
-        if (raw.isBlank()) return null
-        return parseDid(raw, did)
+        val data = if (raw.isBlank()) null else parseDid(raw, did)
+        lastDidOutcome = outcomeOf(raw, data)
+        return data
+    }
+
+    /**
+     * v5.2 — what happened to one `22 <DID>` read, in the words the log uses.
+     *
+     * `NO DATA` is the adapter/shape of the request (the module never answered); `부정 응답 7F 22 31`
+     * is the module answering "I do not have that DID" — the difference tells the car's own log
+     * whether a route reaches the module at all, without another session.
+     */
+    private fun outcomeOf(raw: String, data: IntArray?): String {
+        if (data != null) return "DATA"
+        if (raw.isBlank()) return "응답 없음"
+        for (line in raw.split('\r', '\n')) {
+            val cleaned = line.replace(">", " ").trim()
+            if (cleaned.isEmpty()) continue
+            val compact = cleaned.replace(" ", "").uppercase(Locale.US)
+            if (compact.contains("NODATA")) return "NO DATA"
+            if (compact.contains("STOPPED")) return "STOPPED"
+            if (compact.startsWith("7F")) return "부정 응답 ${tidy(cleaned)}"
+            if (compact == "?" || compact.contains("ERROR")) return "?"
+            return "해석 불가 (${tidy(cleaned)})"
+        }
+        return "응답 없음"
     }
 
     /** Returns the data bytes of a mode-01 answer, or null when there is no usable answer. */
@@ -284,6 +366,16 @@ class Elm327(private val link: ObdLink) {
 
         /** The OBD-II functional broadcast: where the standard PIDs live. */
         const val BROADCAST_HEADER = "7DF"
+
+        /**
+         * v5.2 — how long the tight loop waits for `010C`/`010D`. Two of these plus the gap is the
+         * worst case between two speed readings that are both on the road, so a silent bus costs a
+         * moment and not the whole thread.
+         */
+        const val FAST_TIMEOUT_MS = 600L
+
+        /** The unhurried values (voltage, coolant, oil/fuel PIDs) — unchanged from v4.21. */
+        const val SLOW_TIMEOUT_MS = 2500L
 
         /** `12.6V` / `12.6 V` → 12.6. */
         fun parseVoltage(raw: String): Double? {
