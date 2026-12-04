@@ -3,7 +3,9 @@ package com.hyteck.bmwf07launcher.media
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadata
+import android.net.Uri
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
@@ -14,6 +16,9 @@ import android.util.Log
 import com.hyteck.bmwf07launcher.LauncherActivity
 import com.hyteck.bmwf07launcher.data.Settings
 import com.hyteck.bmwf07launcher.service.LauncherAccessibilityService
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
 
 /**
  * v5.2 — the real "now playing" behind the iDrive home's media card.
@@ -76,6 +81,12 @@ class NowPlaying(private val context: Context) {
     /** The track the cached art belongs to, so the bitmap is fetched once per song. */
     private var artKey: String? = null
     private var art: Bitmap? = null
+
+    /**
+     * v5.3 — how many cover-URI fetches this song has already had. A player may publish its cover
+     * only as a URI, and a URI that cannot be read must not be fetched on every 500 ms poll.
+     */
+    private var artUriTries = 0
 
     /** One controller and the callback registered on it; only touched on `MN-Media`. */
     private class Bound(val controller: MediaController, val callback: MediaController.Callback)
@@ -257,12 +268,21 @@ class NowPlaying(private val context: Context) {
             ?: ""
         val key = "$pkg|$title"
         if (key != artKey) {
+            // A new song: the old cover goes with it, never shown under another title while the
+            // new one is still on its way.
             artKey = key
-            art = runCatching {
-                metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                    ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-                    ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
-            }.getOrNull()
+            art = null
+            artUriTries = 0
+        }
+        // v5.3 — the player publishes the metadata first and the cover a moment later, so a song
+        // whose art is still null is asked again on every read (a local lookup, cheap); only the
+        // URI fetch is counted, so a cover that never arrives is not fetched forever.
+        if (art == null) {
+            art = bitmapArt(metadata)
+            if (art == null && artUriTries < ART_URI_TRIES) {
+                artUriTries++
+                art = uriArt(metadata)
+            }
         }
         val playing = state != null &&
             state.state in PLAYING_STATES &&
@@ -282,6 +302,99 @@ class NowPlaying(private val context: Context) {
                 hasSession = true
             )
         )
+    }
+
+    /**
+     * The cover as a bitmap in the metadata — what most players still publish.
+     *
+     * All three bitmap keys are tried, because which one a player sets is up to the player (FLO
+     * sets `ALBUM_ART`, some web-view players only `DISPLAY_ICON`).
+     */
+    private fun bitmapArt(metadata: MediaMetadata?): Bitmap? {
+        if (metadata == null) return null
+        return runCatching {
+            metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        }.getOrNull()
+    }
+
+    /**
+     * The cover a player publishes only as a URI (v5.3).
+     *
+     * `content://` and `file://` are opened through the content resolver; `http(s)://` with a two
+     * second timeout. The first network failure ends this attempt — every later key would be the
+     * same cover — and [artUriTries] caps the attempts per song, so a player whose URI never
+     * resolves costs two tries and then nothing.
+     */
+    private fun uriArt(metadata: MediaMetadata?): Bitmap? {
+        if (metadata == null) return null
+        for (key in ART_URI_KEYS) {
+            val text = runCatching { metadata.getString(key) }.getOrNull() ?: continue
+            if (text.isBlank()) continue
+            val network = text.startsWith("http", true)
+            val bitmap = decodeArt(text)
+            if (bitmap != null) return bitmap
+            if (network) return null
+        }
+        return null
+    }
+
+    private fun decodeArt(text: String): Bitmap? = try {
+        val uri = Uri.parse(text)
+        when (uri.scheme?.lowercase(Locale.US)) {
+            "content", "file" ->
+                context.contentResolver.openInputStream(uri)?.use { decodeCover(it.readBytes()) }
+
+            "http", "https" -> httpArt(text)
+            else -> null
+        }
+    } catch (t: Throwable) {
+        Log.w(TAG, "cover unreadable (${t.javaClass.simpleName})")
+        null
+    }
+
+    private fun httpArt(text: String): Bitmap? {
+        val connection = (URL(text).openConnection() as HttpURLConnection).apply {
+            connectTimeout = ART_TIMEOUT_MS
+            readTimeout = ART_TIMEOUT_MS
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "BMW-MN-Launcher")
+        }
+        return try {
+            if (connection.responseCode !in 200..299) return null
+            connection.inputStream.use { decodeCover(it.readBytes()) }
+        } catch (t: Throwable) {
+            Log.w(TAG, "cover download failed (${t.javaClass.simpleName})")
+            null
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** Decodes a cover at a size the card can use, never the full-resolution file. */
+    private fun decodeCover(bytes: ByteArray): Bitmap? {
+        if (bytes.isEmpty() || bytes.size > ART_MAX_BYTES) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = coverSample(bounds.outWidth, bounds.outHeight)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    }
+
+    private fun coverSample(width: Int, height: Int): Int {
+        var sample = 1
+        var w = width
+        var h = height
+        while (w / 2 >= ART_MAX_PX && h / 2 >= ART_MAX_PX) {
+            w /= 2
+            h /= 2
+            sample *= 2
+        }
+        return sample
     }
 
     private fun publish(next: Snapshot) {
@@ -356,6 +469,25 @@ class NowPlaying(private val context: Context) {
          */
         private const val INTERVAL_MS = 500L
         private const val TOGGLE_SETTLE_MS = 350L
+
+        /** v5.3 — cover URIs a player publishes instead of a bitmap. */
+        private val ART_URI_KEYS = arrayOf(
+            MediaMetadata.METADATA_KEY_ALBUM_ART_URI,
+            MediaMetadata.METADATA_KEY_ART_URI,
+            MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI
+        )
+
+        /** How many URI fetches one song gets before the card settles for the placeholder. */
+        private const val ART_URI_TRIES = 2
+
+        /** A cover that takes longer than this is not worth the card's next update. */
+        private const val ART_TIMEOUT_MS = 2000
+
+        /** The card draws its art at 140 design px; a 320 px cover is sharp and small. */
+        private const val ART_MAX_PX = 320
+
+        /** Refuse an absurd download rather than hold the media thread on it. */
+        private const val ART_MAX_BYTES = 4 * 1024 * 1024
 
         private val PLAYING_STATES = intArrayOf(
             PlaybackState.STATE_PLAYING,

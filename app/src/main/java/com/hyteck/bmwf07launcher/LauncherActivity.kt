@@ -62,6 +62,7 @@ import com.hyteck.bmwf07launcher.touch.VirtualTouchRouter
 import com.hyteck.bmwf07launcher.ui.HudReading
 import com.hyteck.bmwf07launcher.ui.PanePanel
 import com.hyteck.bmwf07launcher.ui.RatioMenu
+import com.hyteck.bmwf07launcher.ui.SportClusterView
 import com.hyteck.bmwf07launcher.ui.TopHud
 import com.hyteck.bmwf07launcher.ui.toHudReading
 import com.hyteck.bmwf07launcher.util.applyImmersive
@@ -438,6 +439,17 @@ class LauncherActivity : ScaledActivity() {
 
         val sport = binding.sportLayer
         sport.onRailPick = { item -> onRailPick(item) }
+        // v5.3 (2026-12-04): the cluster's own three shortcuts and its media pill. Until now the
+        // cluster's `onTouchEvent` accepted every touch and wired none of them, so `HOME`,
+        // `SPLIT v4.21` and `NAVER MAP` were painted but dead ("이거 버튼 안되고").
+        sport.onShortcut = { shortcut ->
+            when (shortcut) {
+                SportClusterView.Shortcut.HOME -> setMode(LauncherMode.IDRIVE_HOME)
+                SportClusterView.Shortcut.SPLIT -> setMode(LauncherMode.SPLIT)
+                SportClusterView.Shortcut.NAVER -> openNaverFullScreen()
+            }
+        }
+        sport.onMediaToggle = { nowPlaying?.toggle() }
 
         nowPlaying = NowPlaying(this).also { source ->
             source.onChanged = { snapshot ->

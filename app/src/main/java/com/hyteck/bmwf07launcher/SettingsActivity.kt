@@ -1015,6 +1015,7 @@ class SettingsActivity : ScaledActivity() {
         status.econKmL?.let { lines.add("연비: %.1f km/L".format(it)) }
         status.gear?.let { lines.add("기어: ${it} (${status.gearSource ?: "-"})") }
         status.dpfGrams?.let { lines.add("DPF: ${it} g" + if (status.dpfRegen) " · 재생 중" else "") }
+        status.torqueNm?.let { lines.add("토크: ${it} Nm") }
         if (status.message.isNotBlank()) lines.add(status.message)
         binding.tvObdStatus.text = lines.joinToString("\n")
         hud?.setReading(if (settings.obdHud) status.toHudReading() else HudReading())

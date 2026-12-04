@@ -53,6 +53,8 @@ data class ObdStatus(
     val dpfTempC: Int? = null,
     /** True while the filter is regenerating — `DPF REGEN` on the bar (v4.21). */
     val dpfRegen: Boolean = false,
+    /** Engine torque in Nm as the DDE reports it (`22 4500`, v5.3), or null when it does not. */
+    val torqueNm: Int? = null,
     /** Gear as `P`, `R`, `N`, `D1`~`D8`, `S1`~`S8` (v4.21). */
     val gear: String? = null,
     /** Where [gear] came from: `EGS` (the transmission answered) or `RPM` (estimated). */
@@ -75,7 +77,7 @@ data class ObdStatus(
         get() = phase == ObdPhase.READY && (
             voltage != null || coolant != null || oil != null || atf != null ||
                 boostBar != null || fuelPct != null || econKmL != null || dpfGrams != null ||
-                gear != null || rpm != null || speed != null
+                gear != null || rpm != null || speed != null || torqueNm != null
             )
 
     val phaseLabel: String

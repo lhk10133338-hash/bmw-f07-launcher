@@ -193,10 +193,14 @@ class ModeRail @JvmOverloads constructor(
         if (slot <= 0f) return true
         val index = (event.y / slot).toInt().coerceIn(0, Item.entries.size - 1)
         val item = Item.entries[index]
-        if (item != selected) {
-            selected = item
-            onPick?.invoke(item)
-        }
+        // v5.3 (2026-12-04) — every tap is handed over, even on the entry already highlighted.
+        //
+        // Until v5.2 this set `selected = item` and skipped the callback when the value did not
+        // change. APPS, SET and the full-screen NAVI leave to another screen and come back to this
+        // same rail, so the first tap worked and every tap after it was swallowed — the user's
+        // report "독 두 번째 터치 무반응". The highlight belongs to the screen the launcher is on
+        // ([selected], set from `setRailSelected`), not to the last thing pressed.
+        onPick?.invoke(item)
         return true
     }
 

@@ -23,6 +23,8 @@ data class HudReading(
     val dpfGrams: Int? = null,
     /** 재생 중이면 `DPF REGEN` 라벨과 주황색 값. */
     val regen: Boolean = false,
+    /** 엔진 토크 Nm (DDE `22 4500`). 값이 없으면 클러스터가 회전수로 추정한다. */
+    val torqueNm: Int? = null,
     /** 실시간 연비 km/L (연료 유량 `015E` 또는 `0110` + 차속). */
     val econKmL: Double? = null,
     /** 연료 잔량 % (`012F`). */
@@ -50,6 +52,7 @@ fun ObdStatus.toHudReading(): HudReading = HudReading(
     boostBar = boostBar,
     dpfGrams = dpfGrams,
     regen = dpfRegen,
+    torqueNm = torqueNm,
     econKmL = econKmL,
     fuelPct = fuelPct,
     gear = gear,

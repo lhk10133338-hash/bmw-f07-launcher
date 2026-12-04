@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import com.hyteck.bmwf07launcher.data.Settings
+import kotlin.math.roundToInt
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -74,6 +75,10 @@ class ObdManager private constructor(context: Context) {
     private var lastFuelFlow: Double? = null
     private var lastDpfGrams: Int? = null
     private var lastDpfTemp: Int? = null
+    /** v5.3 — the filter state the DDE reports (`22 4038`/`4039`), 0..3; 1 and above is a burn. */
+    private var lastDpfState: Int? = null
+    /** v5.3 — engine torque in Nm as the DDE reports it (`22 4500`), when the car answers. */
+    private var lastTorqueNm: Int? = null
     private var lastGear: String? = null
     private var lastGearSource: String? = null
 
@@ -91,6 +96,9 @@ class ObdManager private constructor(context: Context) {
     private var gearPlan: DidPlan? = null
     private var dpfSootPlan: DidPlan? = null
     private var dpfTempPlan: DidPlan? = null
+    private var dpfStatePlan: DidPlan? = null
+    private var torquePlan: DidPlan? = null
+    private var mafPlan: DidPlan? = null
     private var fuelPlan: DidPlan? = null
 
     /** The rotating index of the slow PIDs — see [pollExtra]. */
@@ -421,7 +429,12 @@ class ObdManager private constructor(context: Context) {
         gearPlan = null
         dpfSootPlan = null
         dpfTempPlan = null
+        dpfStatePlan = null
+        torquePlan = null
+        mafPlan = null
         fuelPlan = null
+        lastDpfState = null
+        lastTorqueNm = null
         stdOil.reset()
         stdFuel.reset()
         stdFlow.reset()
@@ -459,6 +472,9 @@ class ObdManager private constructor(context: Context) {
         if (round % VOLTAGE_EVERY_ROUNDS == 0) {
             session.voltage(VOLTAGE_TIMEOUT)?.let { lastVoltage = it }
         }
+        // v5.3: the cluster's torque card follows the pedal, so it rides the fast loop — but only
+        // once a DID has answered, and only every few rounds, so the speedo keeps its pace.
+        if (torquePlan != null && round % TORQUE_EVERY_ROUNDS == 0) readTorque(session)
 
         if (!probeReady) {
             // v5.2: coolant once, so the HUD's third number is there; the modules are asked only
@@ -503,7 +519,9 @@ class ObdManager private constructor(context: Context) {
         } else {
             null
         }
-        val regen = lastDpfTemp?.let { it >= DPF_REGEN_C } ?: (lastDpfGrams?.let { it >= DPF_SOOT_REGEN_G } ?: false)
+        val regen = lastDpfState?.let { it >= DPF_BURN_STATE }
+            ?: lastDpfTemp?.let { it >= DPF_REGEN_C }
+            ?: (lastDpfGrams?.let { it >= DPF_SOOT_REGEN_G } ?: false)
         return ObdStatus(
             phase = ObdPhase.READY,
             transport = status.transport,
@@ -519,6 +537,7 @@ class ObdManager private constructor(context: Context) {
             dpfGrams = lastDpfGrams,
             dpfTempC = lastDpfTemp,
             dpfRegen = regen,
+            torqueNm = lastTorqueNm,
             gear = lastGear,
             gearSource = lastGearSource,
             rpm = lastRpm,
@@ -553,11 +572,11 @@ class ObdManager private constructor(context: Context) {
     }
 
     /**
-     * v5.2 — the route probe, at most [PROBES_PER_ROUND] candidate per call.
+     * The DID probe, at most [PROBES_PER_ROUND] candidate per call.
      *
-     * Each candidate is one `22 <DID>` with the probe's own short timeout, so a route that does
-     * not answer costs half a second and the fast loop is back on the next round. When the queue
-     * runs out the one summary line is written.
+     * Each candidate is one `22 <DID>` on the broadcast with the probe's own short timeout, so a
+     * DID the car does not hold costs a third of a second and the fast loop owns the next round.
+     * When the queue runs out the one summary line is written.
      */
     private fun probeOnce(session: Elm327) {
         var steps = 0
@@ -570,7 +589,7 @@ class ObdManager private constructor(context: Context) {
             ObdLog.add(
                 "프로빙 완료 · 오일=${oilPlan?.tag ?: "--"} · ATF=${atfPlan?.tag ?: "--"} · " +
                     "기어=${gearPlan?.tag ?: "--"} · DPF=${dpfSootPlan?.tag ?: "--"} · " +
-                    "연료=${fuelPlan?.tag ?: "--"}"
+                    "연료=${fuelPlan?.tag ?: "--"} · 토크=${torquePlan?.tag ?: "--"}"
             )
         }
     }
@@ -578,34 +597,23 @@ class ObdManager private constructor(context: Context) {
     // ----------------------------------------------------- v5.1 extended values
 
     /**
-     * v5.1 — the DDE (engine), EGS (gearbox) and KOMBI (cluster), on every route this car may
-     * answer them on.
+     * v5.3 — every module is asked on the OBD-II functional broadcast, and on nothing else.
      *
-     * A 2016 F07 does not answer a `22 xx xx` read on the OBD-II broadcast the way an E-series did,
-     * which is why `ENG OIL`, `ATF`, `DPF`, `GEAR` and `FUEL LEVEL` stood at `--` in the car photo
-     * of 2026-12-04 while the standard PIDs (`ATRV`, `0105`, `010C`, `010B`) all worked. The probe
-     * asks each module through the routes in the order the unit is most likely to accept, and
-     * keeps the first one that answers twice with a value that makes sense.
+     * The car's own probe log of 2026-12-04 settled the route question: `DDE 6F1+12`, `DDE 6F1 12`
+     * and `DDE 7E0` all came back `NO DATA`, while `DDE 7DF 5824` came back `부정 응답 7F 22 22` —
+     * the ZGW gateway refuses the routed headers on this unit and passes Mode 22 only on the
+     * broadcast, where the module itself answered (it simply does not hold that DID).
+     *
+     * Keeping the three dead headers cost two things: a `ATCEA`/`ATSH`/`ATCRA` dance around every
+     * candidate, and a `NO DATA` wait for each one — the probe took ten seconds to say what one
+     * broadcast read says in a third of a second. Only the `7DF` route remains for probing; the
+     * extended-address machinery in [Elm327] stays where it is, unused by the default probe.
      */
-    private val ddeRoutes = listOf(
-        Elm327.Route("DDE 6F1+12", "6F1", extendedAddress = "12", filter = "612"),
-        Elm327.Route("DDE 6F1 12", "6F1", framePrefix = "12"),
-        Elm327.Route("DDE 7E0", "7E0"),
-        Elm327.Route("DDE 7DF", Elm327.BROADCAST_HEADER)
-    )
+    private val ddeRoutes = listOf(Elm327.Route("DDE 7DF", Elm327.BROADCAST_HEADER))
 
-    private val egsRoutes = listOf(
-        Elm327.Route("EGS 6F1+18", "6F1", extendedAddress = "18", filter = "618"),
-        Elm327.Route("EGS 6F1 18", "6F1", framePrefix = "18"),
-        Elm327.Route("EGS 7E1", "7E1"),
-        Elm327.Route("EGS 7DF", Elm327.BROADCAST_HEADER)
-    )
+    private val egsRoutes = listOf(Elm327.Route("EGS 7DF", Elm327.BROADCAST_HEADER))
 
-    private val kombiRoutes = listOf(
-        Elm327.Route("KOMBI 6F1+60", "6F1", extendedAddress = "60", filter = "660"),
-        Elm327.Route("KOMBI 6F1 60", "6F1", framePrefix = "60"),
-        Elm327.Route("KOMBI 7DF", Elm327.BROADCAST_HEADER)
-    )
+    private val kombiRoutes = listOf(Elm327.Route("KOMBI 7DF", Elm327.BROADCAST_HEADER))
 
     /** One question the probe can ask: a module, a DID, and how its answer is read. */
     private data class DidPlan(
@@ -613,7 +621,7 @@ class ObdManager private constructor(context: Context) {
         val did: Int,
         val decode: (IntArray) -> Int?
     ) {
-        /** `DDE 6F1+12 5806` — what the log line names. */
+        /** `DDE 7DF 4402` — what the log line names. */
         val tag: String get() = "${route.label} ${"%04X".format(did)}"
     }
 
@@ -651,10 +659,13 @@ class ObdManager private constructor(context: Context) {
                 Probe("GEAR", egsCandidates(GEAR_DIDS), tolerance = 0),
                 Probe("DPF", ddeCandidates(DPF_SOOT_DIDS), tolerance = 2),
                 Probe("DPF TEMP", ddeCandidates(DPF_TEMP_DIDS), tolerance = 6),
+                Probe("DPF STATE", ddeCandidates(DPF_STATE_DIDS), tolerance = 0),
+                Probe("TORQUE", ddeCandidates(TORQUE_DIDS), tolerance = 60),
+                Probe("MAF", ddeCandidates(MAF_DIDS), tolerance = 20),
                 Probe("FUEL LEVEL", kombiCandidates(FUEL_DIDS), tolerance = 3)
             )
         )
-        ObdLog.add("확장 주소 프로빙 시작 · 후보 ${probeQueue.sumOf { it.candidates.size }}개")
+        ObdLog.add("7DF 방송 프로빙 시작 · 후보 ${probeQueue.sumOf { it.candidates.size }}개")
     }
 
     private fun ddeCandidates(dids: IntArray): List<DidPlan> =
@@ -716,6 +727,9 @@ class ObdManager private constructor(context: Context) {
             "GEAR" -> gearPlan = candidate
             "DPF" -> dpfSootPlan = candidate
             "DPF TEMP" -> dpfTempPlan = candidate
+            "DPF STATE" -> dpfStatePlan = candidate
+            "TORQUE" -> torquePlan = candidate
+            "MAF" -> mafPlan = candidate
             "FUEL LEVEL" -> fuelPlan = candidate
         }
         probeQueue.removeFirst()
@@ -725,14 +739,90 @@ class ObdManager private constructor(context: Context) {
      * The decoders, one per DID family. Each returns null unless the bytes can be the value this
      * field claims to be, so a wrong DID is rejected instead of shown.
      */
-    private fun decodeDid(did: Int, data: IntArray): Int? = when {
-        did in OIL_DIDS -> decodeTemperature(data)
-        did in ATF_DIDS -> decodeAtf(data)
-        did in GEAR_DIDS -> decodeGear(data)
-        did in DPF_SOOT_DIDS -> decodeSoot(data)
-        did in DPF_TEMP_DIDS -> decodeFilterTemperature(data)
-        did in FUEL_DIDS -> decodeFuel(data)
+    private fun decodeDid(did: Int, data: IntArray): Int? = when (did) {
+        // v5.3 — the DIDs the F-series modules answer carry their own scale, which is not the
+        // E-series one the family readers below were written for; each has its reader.
+        0x4402 -> decodeOil4402(data)
+        0x4408 -> decodeTenthsCelsius(data)
+        0x4001 -> decodeQuarterCelsius(data)
+        0x403B -> decodeByteGrams(data)
+        0x4500 -> decodeTorque(data)
+        0x4077 -> decodeMafKgPerHour(data)
+        0xDA12 -> decodeAtf(data)
+        0xDA0A, 0xD031 -> decodeGear(data)
+        in OIL_DIDS -> decodeTemperature(data)
+        in ATF_DIDS -> decodeAtf(data)
+        in GEAR_DIDS -> decodeGear(data)
+        in DPF_SOOT_DIDS -> decodeSoot(data)
+        in DPF_TEMP_DIDS -> decodeFilterTemperature(data)
+        in DPF_STATE_DIDS -> decodeDpfState(data)
+        in FUEL_DIDS -> decodeFuel(data)
         else -> null
+    }
+
+    /** The 16-bit value of an answer, signed — BMW writes most of these as `s16`, not `u16`. */
+    private fun s16(data: IntArray): Int {
+        if (data.isEmpty()) return 0
+        val raw = ((data[0] and 0xFF) shl 8) or (data.getOrElse(1) { 0 } and 0xFF)
+        return if (raw and 0x8000 != 0) raw - 0x10000 else raw
+    }
+
+    /**
+     * Engine oil, `22 4402` as the F10/F07 DDE answers it: a byte of `A * 0.75 - 48`, and on a
+     * two-byte answer the 16-bit value in tenths of a degree (a two-byte answer read as its high
+     * byte alone would be a different number altogether).
+     */
+    private fun decodeOil4402(data: IntArray): Int? {
+        if (data.isEmpty()) return null
+        if (data.size >= 2) {
+            val tenths = s16(data) * 0.1f
+            if (tenths in -40f..170f) return tenths.roundToInt()
+        }
+        val scaled = (data[0] * 0.75 - 48).toInt()
+        return scaled.takeIf { it in -40..170 }
+    }
+
+    /** `22 4408` — tenths of a degree (`936` → `93.6 °C`), or tenths of a kelvin. */
+    private fun decodeTenthsCelsius(data: IntArray): Int? {
+        if (data.size < 2) return null
+        val tenths = s16(data) * 0.1f
+        if (tenths in -40f..170f) return tenths.roundToInt()
+        val kelvin = tenths - 273.14f
+        if (kelvin in -40f..170f) return kelvin.roundToInt()
+        return null
+    }
+
+    /** `22 4001` — quarter degrees (`336` → `84 °C`). */
+    private fun decodeQuarterCelsius(data: IntArray): Int? {
+        if (data.size < 2) return null
+        val celsius = s16(data) / 4.0f
+        return if (celsius in -40f..170f) celsius.roundToInt() else null
+    }
+
+    /** `22 403B` — soot load as one byte, grams or the 0..3 step the N57 reports. */
+    private fun decodeByteGrams(data: IntArray): Int? {
+        if (data.isEmpty()) return null
+        return data[0].takeIf { it in 0..80 }
+    }
+
+    /** `22 4038` / `22 4039` — DPF state, 0 (idle) to 3; 1 and above means it is burning. */
+    private fun decodeDpfState(data: IntArray): Int? {
+        if (data.isEmpty()) return null
+        return data[0].takeIf { it in 0..3 }
+    }
+
+    /** `22 4500` — engine torque in hundredths of a Nm (`45000` → `450 Nm`). */
+    private fun decodeTorque(data: IntArray): Int? {
+        if (data.size < 2) return null
+        val nm = s16(data) / 100.0f
+        return if (nm in -300f..800f) nm.roundToInt() else null
+    }
+
+    /** `22 4077` — MAF in hundredths of a kg/h (`8000` → `80.0 kg/h`). */
+    private fun decodeMafKgPerHour(data: IntArray): Int? {
+        if (data.size < 2) return null
+        val kgPerHour = ((data[0] and 0xFF) shl 8) or (data[1] and 0xFF)
+        return (kgPerHour / 100.0f).roundToInt().takeIf { it in 0..600 }
     }
 
     /**
@@ -896,24 +986,42 @@ class ObdManager private constructor(context: Context) {
                 if (steady(lastDpfTemp, celsius, DPF_TEMP_STEP)) lastDpfTemp = celsius
             }
         }
+        dpfStatePlan?.let { plan -> readPlan(session, plan)?.let { lastDpfState = it } }
     }
 
-    /** `015E` fuel rate, or `0110` air flow turned into litres per hour (diesel AFR ≈ 14.5). */
+    /** v5.3 — the torque the engine actually delivers, for the cluster's left card. */
+    private fun readTorque(session: Elm327) {
+        val plan = torquePlan ?: return
+        val value = readPlan(session, plan) ?: return
+        if (steady(lastTorqueNm, value, TORQUE_STEP)) lastTorqueNm = value
+    }
+
+    /**
+     * `015E` fuel rate, or `0110` air flow turned into litres per hour (diesel AFR ≈ 14.5).
+     *
+     * v5.3: when the car answers neither standard PID, the DDE's own `22 4077` MAF is read over the
+     * broadcast instead — kg/h straight into the same litres-per-hour figure the bar's ECONOMY
+     * cell has always used.
+     */
     private fun readFuelFlow(session: Elm327) {
-        if (!stdFlow.usable) return
-        val rate = session.fuelRate(EXTRA_STD_TIMEOUT)
-        if (rate != null && rate > 0.05) {
-            lastFuelFlow = rate
-            stdFlow.answered()
-            return
+        if (stdFlow.usable) {
+            val rate = session.fuelRate(EXTRA_STD_TIMEOUT)
+            if (rate != null && rate > 0.05) {
+                lastFuelFlow = rate
+                stdFlow.answered()
+                return
+            }
+            val maf = session.maf(EXTRA_STD_TIMEOUT)
+            if (maf != null && maf > 0.5) {
+                lastFuelFlow = maf * 3.6 / (DIESEL_AFR * DIESEL_DENSITY)
+                stdFlow.answered()
+                return
+            }
+            if (rate == null && maf == null) stdFlow.missed()
         }
-        val maf = session.maf(EXTRA_STD_TIMEOUT)
-        if (maf != null && maf > 0.5) {
-            lastFuelFlow = maf * 3.6 / (DIESEL_AFR * DIESEL_DENSITY)
-            stdFlow.answered()
-            return
-        }
-        if (rate == null && maf == null) stdFlow.missed()
+        val plan = mafPlan ?: return
+        val kgPerHour = readPlan(session, plan)?.toDouble() ?: return
+        if (kgPerHour > 0.5) lastFuelFlow = kgPerHour / (DIESEL_AFR * DIESEL_DENSITY)
     }
 
     /**
@@ -1074,18 +1182,29 @@ class ObdManager private constructor(context: Context) {
          * that makes sense (see [decodeDid]). A candidate that does not answer costs one short
          * read and leaves the field at `--`.
          */
-        private val OIL_DIDS = intArrayOf(0x5806, 0x4600, 0xD116, 0x5805)
-        private val ATF_DIDS = intArrayOf(0x4650)
-        private val GEAR_DIDS = intArrayOf(0x5881)
-        private val DPF_SOOT_DIDS = intArrayOf(0x5774, 0x5870)
+        /**
+         * v5.3 — the car-verified DIDs first, the older guesses after them.
+         *
+         * `4402`, `4408` and `4001` are the oil temperatures an F10/F07 DDE and an N57 answer;
+         * `403B`/`4038`/`4039` its soot load and burn state; `4500` its torque; `4077` its MAF;
+         * `DA12` the gearbox oil; `DA0A`/`D031` the engaged gear. The E-series DIDs that came
+         * before (`5806`, `4600`, `5774`, …) stay in the list as the fallback order.
+         */
+        private val OIL_DIDS = intArrayOf(0x4402, 0x4408, 0x4001, 0x5806, 0x4600, 0xD116, 0x5805)
+        private val ATF_DIDS = intArrayOf(0x4650, 0xDA12)
+        private val GEAR_DIDS = intArrayOf(0x5881, 0xDA0A, 0xD031)
+        private val DPF_SOOT_DIDS = intArrayOf(0x5774, 0x403B, 0x5870)
         private val DPF_TEMP_DIDS = intArrayOf(0x579B, 0xD130)
+        private val DPF_STATE_DIDS = intArrayOf(0x4038, 0x4039)
+        private val TORQUE_DIDS = intArrayOf(0x4500)
+        private val MAF_DIDS = intArrayOf(0x4077)
         private val FUEL_DIDS = intArrayOf(0x5824)
 
         /** How many probe candidates a poll call may try — one, so the fast loop keeps the rest. */
         private const val PROBES_PER_ROUND = 1
 
-        /** Every how many rounds a probe candidate is tried. */
-        private const val PROBE_EVERY_ROUNDS = 2
+        /** Every how many rounds a probe candidate is tried — one short 7DF read, no switching. */
+        private const val PROBE_EVERY_ROUNDS = 1
 
         /** Every how many rounds one slow value is read. */
         private const val EXTRA_EVERY_ROUNDS = 3
@@ -1105,8 +1224,11 @@ class ObdManager private constructor(context: Context) {
         /** [Probe.tolerance] value that reads a candidate once, without the second confirmation. */
         private const val NO_CONFIRM = -1
 
-        /** The probe's own timeout: short, because it asks several candidates before one answers. */
-        private const val PROBE_TIMEOUT = 500L
+        /**
+         * The probe's own timeout. On the broadcast a module answers in tens of milliseconds or not
+         * at all, so 350 ms is a generous wait and 22 candidates still finish in a few seconds.
+         */
+        private const val PROBE_TIMEOUT = 350L
 
         /** A confirmed value's poll timeout — the module is known to answer here. */
         private const val EXTENDED_TIMEOUT = 600L
@@ -1120,6 +1242,9 @@ class ObdManager private constructor(context: Context) {
         /** The battery voltage is read rarely; it may take a little longer. */
         private const val VOLTAGE_TIMEOUT = 800L
 
+        /** Every how many rounds the DDE's torque is read — the cluster's card, not the speedo. */
+        private const val TORQUE_EVERY_ROUNDS = 4
+
         /** How far a temperature may move between two polls before it is taken as a misread. */
         private const val TEMP_STEP = 12
         private const val DPF_STEP = 6
@@ -1131,6 +1256,12 @@ class ObdManager private constructor(context: Context) {
 
         /** Above this filter temperature the car is burning soot (active regeneration). */
         private const val DPF_REGEN_C = 500
+
+        /** From this `22 4038`/`4039` state on, the filter is being burned. */
+        private const val DPF_BURN_STATE = 1
+
+        /** A torque jump larger than this between two reads is taken as a misread byte pair. */
+        private const val TORQUE_STEP = 150
 
         /** No filter temperature at all: a full filter is taken as "regenerating". */
         private const val DPF_SOOT_REGEN_G = 24

@@ -1280,7 +1280,9 @@ class IdriveHomeView @JvmOverloads constructor(
                 }
             }
         }
-        if (x in (COL_L + 18f)..(COL_L + 158f) && y in (CARD_B_T + 22f)..(CARD_B_T + 162f)) {
+        // v5.3: the whole card body opens the player, not only the album art — the user's habit
+        // is to tap the song, and the three buttons above have already returned by here.
+        if (x in COL_L..COL_R && y in CARD_B_T..CARD_B_B) {
             onOpenPlayer?.invoke()
             return true
         }

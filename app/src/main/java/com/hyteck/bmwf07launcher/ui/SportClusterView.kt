@@ -168,9 +168,24 @@ class SportClusterView @JvmOverloads constructor(
         )
     }
 
+    /** The three one-touch shortcuts on the media bar's right (v5.3 — they are real buttons). */
+    enum class Shortcut { HOME, SPLIT, NAVER }
+
     val rail = ModeRail(context)
 
     var onRailPick: ((ModeRail.Item) -> Unit)? = null
+    var onShortcut: ((Shortcut) -> Unit)? = null
+
+    /** The pill on the media bar: play / pause, the same as the home card's middle button. */
+    var onMediaToggle: (() -> Unit)? = null
+
+    /**
+     * Where each drawn shortcut and the media pill sit, in design px. [drawMediaBar] fills these
+     * while it paints (the chips are as wide as their measured label), and [onTouchEvent] answers
+     * a tap from the same numbers — so a chip that is drawn is a chip that can be pressed.
+     */
+    private val shortcutRects = HashMap<Shortcut, RectF>()
+    private val mediaToggleRect = RectF()
 
     private var reading: HudReading = HudReading()
     private var clockMain = ""
@@ -1148,7 +1163,12 @@ class SportClusterView @JvmOverloads constructor(
         angledCard(
             canvas, TORQUE_L, TORQUE_T, TORQUE_R, TORQUE_B, 0x553B6BC4, 0xF00A0E15.toInt()
         )
-        label(canvas, "SPORT DISPLAYS (EST.)", TORQUE_L + 26f, TORQUE_T + 32f)
+        label(
+            canvas,
+            if (reading.torqueNm != null) "SPORT DISPLAYS (DDE)" else "SPORT DISPLAYS (EST.)",
+            TORQUE_L + 26f,
+            TORQUE_T + 32f
+        )
         label(canvas, "TORQUE", TORQUE_L + 26f, TORQUE_T + 58f)
         label(canvas, "POWER", TORQUE_L + 196f, TORQUE_T + 58f)
 
@@ -1219,6 +1239,8 @@ class SportClusterView @JvmOverloads constructor(
         if (hasSession) {
             val pillX = MEDIA_R - 46f
             val pillY = (MEDIA_T + MEDIA_B) / 2f
+            // The pill is a button: a tap there plays or pauses the session the card shows.
+            mediaToggleRect.set(pillX - 26f, pillY - 26f, pillX + 26f, pillY + 26f)
             fill.shader = null
             fill.color = 0x1FFFFFFF
             canvas.drawCircle(pillX, pillY, 18f, fill)
@@ -1236,18 +1258,24 @@ class SportClusterView @JvmOverloads constructor(
             }
         }
 
-        val shortcuts = listOf("HOME", "SPLIT v4.21", "NAVER MAP")
+        val shortcuts = listOf(
+            Shortcut.HOME to "HOME",
+            Shortcut.SPLIT to "SPLIT v4.21",
+            Shortcut.NAVER to "NAVER MAP"
+        )
         var x = 1930f
         text.typeface = orbitronBold
         text.textSize = 17f
         text.letterSpacing = 0.08f
         text.textSkewX = F1.SKEW
-        for (chip in shortcuts) {
+        for ((shortcut, chip) in shortcuts) {
             val width = text.measureText(chip) + 44f
             angledCard(canvas, x, MEDIA_T + 8f, x + width, MEDIA_B - 8f, 0x33FFFFFF, 0x00000000)
             text.textAlign = Paint.Align.LEFT
             text.color = 0xFFD6DEE8.toInt()
             F1.centeredText(canvas, text, chip, x + width / 2f, (MEDIA_T + MEDIA_B) / 2f)
+            shortcutRects.getOrPut(shortcut) { RectF() }
+                .set(x, MEDIA_T + 8f, x + width, MEDIA_B - 8f)
             x += width + 14f
         }
     }
@@ -1260,15 +1288,23 @@ class SportClusterView @JvmOverloads constructor(
      * `Nm × rpm / 7127`, so the two always agree with each other.
      */
     private fun torqueAndPower(): Pair<String?, String?> {
-        val rpm = reading.rpm ?: return null to null
+        val rpm = reading.rpm
+        // v5.3: when the DDE reports its own torque (`22 4500`), the card shows that number and
+        // the power that follows from it; the curve below is only the fallback.
+        val measured = reading.torqueNm
+        if (measured != null) {
+            val hp = if (rpm != null) (measured * rpm / 7127f).roundToInt() else null
+            return "$measured" to hp?.toString()
+        }
+        val sweptRpm = rpm ?: return null to null
         val nm = when {
-            rpm < 700 -> 0f
-            rpm < 1500 -> 560f * (rpm - 700) / 800f
-            rpm <= 3000 -> 560f
-            else -> (560f - (rpm - 3000) * 0.09f).coerceAtLeast(180f)
+            sweptRpm < 700 -> 0f
+            sweptRpm < 1500 -> 560f * (sweptRpm - 700) / 800f
+            sweptRpm <= 3000 -> 560f
+            else -> (560f - (sweptRpm - 3000) * 0.09f).coerceAtLeast(180f)
         }
         val sweptNm = nm.roundToInt()
-        val hp = (sweptNm * rpm / 7127f).roundToInt()
+        val hp = (sweptNm * sweptRpm / 7127f).roundToInt()
         return "$sweptNm" to "$hp"
     }
 
@@ -1355,8 +1391,30 @@ class SportClusterView @JvmOverloads constructor(
 
     // ------------------------------------------------------------------- touch
 
+    /**
+     * v5.3 — the media bar's pill and its three shortcuts answer a tap.
+     *
+     * Until v5.2 this returned `true` and did nothing: the chips were drawn but never wired, which
+     * is the user's "홈 스플릿 네이버맵 이거 버튼 안되고". The tap is converted back out of the design
+     * transform ([offX], [offY], [scale]) and tested against the same rectangles the last frame drew
+     * ([shortcutRects], [mediaToggleRect]). The rail is a child view, so its own touches arrive at
+     * `ModeRail` first and never reach here.
+     */
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        // The cluster itself has no buttons; the rail is a child and handles its own touches.
+        if (event.actionMasked != MotionEvent.ACTION_UP) return true
+        if (scale <= 0f) return true
+        val x = (event.x - offX) / scale
+        val y = (event.y - offY) / scale
+        for ((shortcut, rect) in shortcutRects) {
+            if (rect.contains(x, y)) {
+                onShortcut?.invoke(shortcut)
+                return true
+            }
+        }
+        if (mediaToggleRect.contains(x, y)) {
+            onMediaToggle?.invoke()
+            return true
+        }
         return true
     }
 
