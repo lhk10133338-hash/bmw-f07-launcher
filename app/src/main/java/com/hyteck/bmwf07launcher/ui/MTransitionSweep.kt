@@ -10,15 +10,23 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Shader
 import android.view.View
-import android.view.animation.PathInterpolator
+import android.view.animation.AccelerateDecelerateInterpolator
 
 /**
  * v5.0 — the BMW M light that runs across the screen when it changes (2026-12-04).
  *
  * Three thick bands in the M colours (cyan blue, dark blue, red), lying at the ///M logo's own
  * ~30° (`skew = height × 0.57`), sweep from the left edge to the right in
- * 800 ms as the outgoing screen gives way to the incoming one. Each band fades to nothing at
+ * 1,400 ms as the outgoing screen gives way to the incoming one. Each band fades to nothing at
  * both ends, so it reads as neon light passing over the glass rather than as painted stripes.
+ *
+ * v5.8 (2026-12-05): the user's *"화면 넘어갈 때 M빛이 안 보인다"*. At 800 ms with the 0.22/1/0.36/1
+ * curve almost all of the travel happened in the first ~200 ms — a blink at the edge of sight.
+ * The sweep now takes 1,400 ms and eases in and out, so the three bands cross the screen slowly
+ * enough to be followed and still land rather than crawl. The screen's own crossfade is still
+ * `MODE_FADE_MS` (800 ms) in [com.hyteck.bmwf07launcher.LauncherActivity]; the beam is the
+ * longer of the two on purpose, so it is still crossing the finished screen instead of ending
+ * with the fade.
  *
  * It is a purely decorative overlay: not clickable, not focusable, and it draws nothing at all
  * between transitions.
@@ -50,8 +58,8 @@ class MTransitionSweep(context: Context) : View(context) {
         progress = 0f
         invalidate()
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 800L
-            interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            duration = 1400L
+            interpolator = AccelerateDecelerateInterpolator()
             addUpdateListener {
                 progress = it.animatedValue as Float
                 invalidate()

@@ -25,8 +25,8 @@ android {
         applicationId = "com.hyteck.bmwf07launcher"
         minSdk = 26
         targetSdk = 34
-        versionCode = 38
-        versionName = "5.7"
+        versionCode = 39
+        versionName = "5.8"
     }
 
     /**
@@ -80,6 +80,8 @@ android {
 
     buildFeatures {
         viewBinding = true
+        // v5.8: the settings footer prints BuildConfig.VERSION_NAME instead of a typed v5.0.
+        buildConfig = true
         // v3.4: Shizuku user service, so a shell-UID process can inject touch into the panes'
         // virtual displays (IShizukuControl.aidl).
         aidl = true

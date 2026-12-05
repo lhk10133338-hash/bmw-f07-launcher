@@ -197,8 +197,16 @@ class SportClusterView @JvmOverloads constructor(
         /** The frame clock's period while the needle or a pulse is moving. */
         private const val FRAME_MS = 16L
 
-        /** How quickly the needle eases onto a new reading (~0.22 s to settle). */
-        private const val NEEDLE_EASE_S = 0.22f
+        /**
+         * How quickly the needle eases onto a new reading (~0.55 s to settle).
+         *
+         * v5.8 (2026-12-05): the user's *"바늘이 뚝뚝 끊긴다"*. The adapter polls about once a
+         * second, so at 0.22 s the needle reached the new value in a fifth of a poll interval and
+         * then stood still until the next one arrived — motion, a pause, motion. At 0.55 s the
+         * sweep is still finishing when the next reading lands, so the needle moves continuously
+         * and the gear-change revs read as a rise rather than a series of steps.
+         */
+        internal const val NEEDLE_EASE_S = 0.55f
 
         private const val SHIFT_COUNT = 30
 
@@ -259,6 +267,21 @@ class SportClusterView @JvmOverloads constructor(
 
         private const val RPM_MAX = 5500f
         private val RPM_TICKS = arrayOf("0", "1", "2", "3", "4", "5", "5.5")
+
+        /**
+         * The rev-ribbon ticks the eased needle passes between two frames (v5.8).
+         *
+         * Extracted so a test can hold the ×1000: the labels are `0` … `5.5` and the reading is
+         * revs, and the crossing test has to use the same [RPM_TICK_SCALE] the gauge paints with.
+         */
+        internal fun rpmTicksCrossed(previous: Float, next: Float): List<Int> =
+            RPM_TICKS.indices.filter { index ->
+                val tick = RPM_TICKS[index].toFloat() * RPM_TICK_SCALE
+                previous < tick && next >= tick
+            }
+
+        /** The rev ribbon's labels are in thousands; this is what turns them into revs (v5.8). */
+        private const val RPM_TICK_SCALE = 1000f
 
         /**
          * v5.4 — both ribbons fill with the one eight-stop spectrum the user asked for, laid out
@@ -326,7 +349,7 @@ class SportClusterView @JvmOverloads constructor(
      *
      * The adapter polls about once a second, so a reading can jump 20 km/h at a time; the ticks
      * between the old and the new value were simply skipped. These ease towards each new reading
-     * (~0.22 s), so the needle sweeps through them and every number it passes pulses, whether the
+     * (~0.55 s, v5.8), so the needle sweeps through them and every number it passes pulses, whether the
      * car is crawling or the reading arrives in one jump. Null means "no reading" (`--`).
      */
     private var displaySpeed: Float? = null
@@ -577,10 +600,10 @@ class SportClusterView @JvmOverloads constructor(
         val previousRpm = shownRpm
         if (rpm != null) {
             if (previousRpm != null) {
-                for (index in RPM_TICKS.indices) {
-                    val tick = RPM_TICKS[index].toFloat()
-                    if (previousRpm < tick && rpm >= tick) rpmPulseAt[index] = now
-                }
+                // v5.8: the labels are thousands (`0` … `5.5`), the reading is revs, so the
+                // comparison needs the same ×1000 the gauge draws its ticks with — without it only
+                // the `0` tick could ever be crossed and no number on the rev ribbon pulsed.
+                for (index in rpmTicksCrossed(previousRpm, rpm)) rpmPulseAt[index] = now
             }
             shownRpm = rpm
         } else {
@@ -675,6 +698,12 @@ class SportClusterView @JvmOverloads constructor(
         canvas.translate(offX, offY)
         canvas.scale(scale, scale)
 
+        // v5.8: the smoothed readings advance once, here, before anything is painted — the shift
+        // lights in the top bar and both ribbons then come from the same frame's needle. Before
+        // this the bar drew from the previous frame's value (and on the first frame after a
+        // reading arrived it drew nothing at all, because the needle had not moved yet).
+        advanceNeedles()
+
         fill.shader = null
         fill.color = BG
         canvas.drawRect(0f, 0f, DESIGN_W, DESIGN_H, fill)
@@ -767,7 +796,9 @@ class SportClusterView @JvmOverloads constructor(
         stroke.strokeWidth = 1f
         canvas.drawRoundRect(rect, 9f, 9f, stroke)
 
-        val rpm = reading.rpm
+        // v5.8: the bar follows the eased needle, not the raw poll — the slivers then climb with
+        // the needle through a gear change instead of jumping a whole band once a second.
+        val rpm = displayRpm
         val redLine = rpm != null && rpm >= SHIFT_BLINK_RPM
         // The red end flashes above 2,800 rpm: on for one phase, dimmed for the next. The frame
         // clock keeps running at that reading (see frameNeeded), so the phase really moves.
@@ -814,7 +845,6 @@ class SportClusterView @JvmOverloads constructor(
     // ------------------------------------------------------------- the gauges
 
     private fun drawSpeedSide(canvas: Canvas) {
-        advanceNeedles()
         val ratio = displaySpeed?.let { (it / SPEED_MAX).coerceIn(0f, 1f) } ?: 0f
         val speed = displaySpeed?.roundToInt()
         drawRibbonGauge(
@@ -850,7 +880,7 @@ class SportClusterView @JvmOverloads constructor(
             canvas,
             RPM_OUTER,
             RPM_INNER,
-            ratio, RPM_COLORS, RPM_TICKS, RPM_MAX, rpmPulseAt, 1000f,
+            ratio, RPM_COLORS, RPM_TICKS, RPM_MAX, rpmPulseAt, RPM_TICK_SCALE,
             0xFFFF6A5A.toInt()
         )
 
@@ -1175,10 +1205,11 @@ class SportClusterView @JvmOverloads constructor(
             }
             canvas.save()
             canvas.clipPath(cardShape)
-            // v5.5 — the header cards own the top of this frame now, and the watermark's pale
-            // diagonal showing between and above them read as a leftover of the old `GEAR` band.
-            // It is kept only under the header, where the six cells live.
-            canvas.clipRect(GEAR_L, HEADER_B + 2f, GEAR_R + skew, GEAR_B)
+            // v5.8 (2026-12-05): the user's *"v5.4에는 스트라이프가 카드 전체를 채웠는데 지금은 위가
+            // 잘려 있다"*. v5.5 had clipped the watermark to the area under the two header cards
+            // (`clipRect(GEAR_L, HEADER_B + 2, …)`), which left a bare strip behind `GEAR` and
+            // `TPMS`. The card's own shape is the only clip again, so the stripes fill it edge to
+            // edge and the two header cards simply sit on top of them.
             rect.set(GEAR_L, GEAR_T, GEAR_R + skew, GEAR_B)
             bitmapPaint.alpha = 210
             canvas.drawBitmap(bitmap, null, rect, bitmapPaint)

@@ -686,6 +686,26 @@
                 android:textColor="@color/text_primary"
                 android:textSize="12sp" />
 
+            <!--
+                v5.8: the last DID scan's own result. It sits outside the scrolling log box because
+                the scan writes hundreds of lines into that box, and the one line the user wants to
+                photograph was always pushed out of it.
+            -->
+            <TextView
+                android:id="@+id/tvDidScanResult"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_ratio_btn"
+                android:fontFamily="monospace"
+                android:paddingLeft="8dp"
+                android:paddingTop="6dp"
+                android:paddingRight="8dp"
+                android:paddingBottom="6dp"
+                android:text="마지막 DID 스캔 결과: 아직 없음"
+                android:textColor="#FF8AC8FF"
+                android:textSize="10sp" />
+
             <ScrollView
                 android:id="@+id/obdLogScroll"
                 android:layout_width="match_parent"
@@ -738,10 +758,11 @@
             </LinearLayout>
 
             <TextView
+                android:id="@+id/tvVersion"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="18dp"
-                android:text="BMW MN-Launcher v5.0 · 2560×720 / Android 14"
+                android:text="BMW MN-Launcher"
                 android:textColor="#FF4A4A4A"
                 android:textSize="10sp" />
         </LinearLayout>

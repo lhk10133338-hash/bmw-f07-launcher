@@ -188,6 +188,19 @@ class ObdManager private constructor(context: Context) {
     var isDidScanning = false
         private set
 
+    /**
+     * v5.8 (2026-12-05) — the last DID scan's result, kept out of the log ring.
+     *
+     * The user's *"DID 스캔하면 결과가 금방 사라진다"*: the scan writes every answer and every 64th
+     * question into `ObdLog`, a 120-line ring, so by the time it finished the header and the list of
+     * answered DIDs had been pushed out. This string is written once per scan (and on each progress
+     * step while it runs) and the settings screen paints it in its own box above the log, where no
+     * amount of log traffic can move it.
+     */
+    @Volatile
+    var lastDidScanSummary: String = ""
+        private set
+
     /** A probe candidate whose answer has already been written to the log, so each is logged once. */
     private val probeNotesLogged = HashSet<String>()
 
@@ -319,6 +332,10 @@ class ObdManager private constructor(context: Context) {
                         val session = elm
                         if (session == null || link?.isOpen() != true) {
                             ObdLog.add("DID 스캔 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)")
+                            // v5.8: the pinned box says why there is no result, instead of leaving
+                            // the previous scan's numbers up as if they were this one's.
+                            lastDidScanSummary =
+                                "DID 스캔 안 함 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)"
                         } else {
                             runDidScan(session)
                         }
@@ -1377,12 +1394,14 @@ class ObdManager private constructor(context: Context) {
         var answered = 0
         var stopped = false
         val answeredDids = ArrayList<String>()
+        val targets = DID_SCAN_TARGETS.joinToString(" · ") { target ->
+            "${target.label} ${target.ranges.joinToString(", ") { range ->
+                "%04X~%04X".format(range.first, range.last)
+            }}"
+        }
+        lastDidScanSummary = "DID 스캔 진행 중 · $targets"
         ObdLog.add(
-            "DID 스캔 시작 · " + DID_SCAN_TARGETS.joinToString(" · ") { target ->
-                "${target.label} ${target.ranges.joinToString(", ") { range ->
-                    "%04X~%04X".format(range.first, range.last)
-                }}"
-            } + " · 타임아웃 ${Elm327.SCAN_TIMEOUT_MS}ms"
+            "DID 스캔 시작 · " + targets + " · 타임아웃 ${Elm327.SCAN_TIMEOUT_MS}ms"
         )
         try {
             for (target in DID_SCAN_TARGETS) for (range in target.ranges) {
@@ -1408,6 +1427,10 @@ class ObdManager private constructor(context: Context) {
                             "DID 스캔 진행 ${target.label} %04X · ${asked}개 질의 · 응답 ${answered}개"
                                 .format(did)
                         )
+                        // v5.8: the pinned box keeps up while the scan runs, so its progress is
+                        // visible without reading the moving log.
+                        lastDidScanSummary = "DID 스캔 진행 중 · ${target.label} %04X · "
+                            .format(did) + "${asked}개 질의 · 응답 ${answered}개"
                     }
                     did++
                 }
@@ -1428,8 +1451,19 @@ class ObdManager private constructor(context: Context) {
         ObdLog.add(
             "$head · ${asked}개 질의 · 응답 ${answered}개 · %.1f초".format(seconds)
         )
+        // v5.8: the result as one fixed block — the head line and the answered DIDs, in the same
+        // compact list the log prints, so the settings screen's own box is the whole outcome.
+        lastDidScanSummary = buildString {
+            append("%s · %d개 질의 · 응답 %d개 · %.1f초".format(head, asked, answered, seconds))
+            if (answeredDids.isEmpty()) {
+                append("\n응답한 DID 없음")
+            } else {
+                answeredDids.chunked(DID_SCAN_LIST_PER_LINE).forEach { chunk ->
+                    append("\n응답 · ").append(chunk.joinToString(", "))
+                }
+            }
+        }
     }
-
     private fun fail(message: String) {        ObdLog.add("실패 · $message")
         publish(status.copy(phase = ObdPhase.ERROR, transport = null, message = message))
     }
@@ -1652,8 +1686,15 @@ class ObdManager private constructor(context: Context) {
         /** Every how many rounds a probe candidate is tried — one short 7DF read, no switching. */
         private const val PROBE_EVERY_ROUNDS = 1
 
-        /** Every how many rounds one slow value is read. */
-        private const val EXTRA_EVERY_ROUNDS = 3
+        /**
+         * Every how many rounds one slow value is read.
+         *
+         * v5.8 (2026-12-05): the user's *"RPM·속도가 1초에 하나씩밖에 안 움직인다"*. A slow PID
+         * costs its own 60~200 ms of adapter time, and at every third round it was taking a third
+         * of the fast loop away from revs and speed. Every sixth round leaves two thirds of the
+         * rounds to the fast pair; a coolant or fuel figure does not need more.
+         */
+        private const val EXTRA_EVERY_ROUNDS = 6
 
         /** Every how many rounds the battery voltage is read. */
         private const val VOLTAGE_EVERY_ROUNDS = 15
@@ -1728,8 +1769,15 @@ class ObdManager private constructor(context: Context) {
         /** A gear the transmission reported is trusted for this long after its last answer. */
         private const val GEAR_EGS_TTL_MS = 60_000L
 
-        /** The gap between fast-loop rounds: two PIDs plus this is one HUD update. */
-        private const val POLL_GAP_MS = 100L
+        /**
+         * The gap between fast-loop rounds: two PIDs plus this is one HUD update.
+         *
+         * v5.8 (2026-12-05): 100 ms was the waiting half of the user's *"바늘이 뚝뚝 끊긴다"* — two
+         * PIDs answer in 20~40 ms, so the loop then sat idle for more than twice as long as it
+         * worked. 25 ms keeps the adapter from being flooded (the next round still starts only
+         * after this one's answer) while the cluster gets a fresh reading about four times a second.
+         */
+        private const val POLL_GAP_MS = 25L
 
         private const val MAX_BACKOFF_MS = 30_000L
 

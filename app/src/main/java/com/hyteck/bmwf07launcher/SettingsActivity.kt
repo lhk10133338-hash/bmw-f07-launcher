@@ -14,6 +14,7 @@ import android.view.View
 import android.provider.Settings as AndroidSettings
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -123,15 +124,45 @@ class SettingsActivity : ScaledActivity() {
     /** The engine posts on the main thread already; this only paints the row. */
     private val obdListener: (ObdStatus) -> Unit = { status -> updateObdUi(status) }
 
-    /** Keeps the log box fresh while this screen is open (the engine writes off the UI thread). */
+    /**
+     * Keeps the log box fresh while this screen is open (the engine writes off the UI thread).
+     *
+     * v5.8 (2026-12-05): the user's *"로그를 위로 올려서 보려고 하면 자꾸 밑으로 내려간다"*. The tick
+     * used to `fullScroll` to the bottom once a second whether anything had been added or not, so a
+     * line further up could never be read. Two things changed: the box is only rewritten when the
+     * text really differs, and it only scrolls down when it was already at the bottom ([logPinned]) —
+     * a reader who scrolled up stays where they are until they scroll back down themselves.
+     */
     private val obdLogTick = object : Runnable {
         override fun run() {
             if (!::binding.isInitialized) return
-            val lines = ObdLog.snapshot().takeLast(LOG_LINES)
-            binding.tvObdLog.text = lines.joinToString("\n")
-            binding.obdLogScroll.post { binding.obdLogScroll.fullScroll(View.FOCUS_DOWN) }
+            val text = ObdLog.snapshot().takeLast(LOG_LINES).joinToString("\n")
+            if (text != lastLogText) {
+                lastLogText = text
+                binding.tvObdLog.text = text
+                if (logPinned) {
+                    binding.obdLogScroll.post { binding.obdLogScroll.fullScroll(View.FOCUS_DOWN) }
+                }
+            }
+            binding.tvDidScanResult.text = didScanResultText()
             mainHandler.postDelayed(this, LOG_TICK_MS)
         }
+    }
+
+    /** The log text painted last, so an unchanged ring does not touch the view (v5.8). */
+    private var lastLogText: String? = null
+
+    /**
+     * Whether the log box follows new lines. Set from the box's own scroll events (v5.8): the box is
+     * "pinned" while it sits at the bottom, and every scroll that leaves it there keeps that true —
+     * including this screen's own `fullScroll`, which is why no user/programmatic flag is needed.
+     */
+    private var logPinned = true
+
+    /** The DID scan's own box, kept out of the ring so it cannot be pushed away (v5.8). */
+    private fun didScanResultText(): String {
+        val summary = ObdManager.get(this).lastDidScanSummary
+        return if (summary.isBlank()) "마지막 DID 스캔 결과: 아직 없음" else summary
     }
 
     /** Set while the "모든 파일 접근" settings screen is in front, so its return opens the browser. */
@@ -182,6 +213,9 @@ class SettingsActivity : ScaledActivity() {
         setupPermissions()
 
         updateVideoName()
+        // v5.8: the footer reads the build's own version instead of the v5.0 it was typed as.
+        binding.tvVersion.text =
+            "BMW MN-Launcher v${BuildConfig.VERSION_NAME} · 2560×720 / Android 14"
     }
 
     /** Leaving the drawer must not animate over the launcher's panes. */
@@ -1002,7 +1036,17 @@ class SettingsActivity : ScaledActivity() {
         }
 
         updateObdUi(manager.statusNow())
-        binding.tvObdLog.text = ObdLog.snapshot().takeLast(LOG_LINES).joinToString("\n")
+        lastLogText = ObdLog.snapshot().takeLast(LOG_LINES).joinToString("\n")
+        binding.tvObdLog.text = lastLogText
+        binding.tvDidScanResult.text = didScanResultText()
+
+        // v5.8: the log box decides for itself whether to keep following new lines. The child's
+        // bottom is the whole text's height, so "at the bottom" is scrollY + height reaching it
+        // (with a few px of slack for the box's padding).
+        binding.obdLogScroll.setOnScrollChangeListener { view, _, _, _, _ ->
+            val child = (view as? ScrollView)?.getChildAt(0) ?: return@setOnScrollChangeListener
+            logPinned = view.scrollY + view.height >= child.bottom - LOG_BOTTOM_SLACK_PX
+        }
     }
 
     private fun updateObdUi(status: ObdStatus) {
@@ -1091,9 +1135,12 @@ class SettingsActivity : ScaledActivity() {
         /** Request code of Shizuku's permission dialog. */
         const val REQUEST_SHIZUKU = 4201
 
-        /** Lines of OBD log kept on screen (the ring itself holds 120). */
-        const val LOG_LINES = 16
+        /** Lines of OBD log kept on screen (the ring itself holds 120, so this shows all of it). */
+        const val LOG_LINES = 160
         const val LOG_TICK_MS = 1_000L
+
+        /** Pixels of slack when asking whether the log box still sits at its bottom (v5.8). */
+        const val LOG_BOTTOM_SLACK_PX = 24
 
         /** The code printed on the vLinker BM+ start guide. */
         const val PAIRING_PIN = ObdManager.PAIRING_PIN
