@@ -188,18 +188,6 @@ class LauncherActivity : ScaledActivity() {
      */
     private var autoPlayKeyCount = 0
 
-    /**
-     * v5.5 — the boot's own music request.
-     *
-     * The counter invalidates the steps of a previous boot request (the activity is `singleTask`,
-     * so a second HOME press runs the same instance) exactly like [autoPlayToken] does for the
-     * v4.19 chain.
-     */
-    private var bootMusicToken = 0
-
-    /** How many times the boot request has asked a session to play (never a second key). */
-    private var bootPlayCount = 0
-
     /** The `MediaBrowser` connection in flight, if any (v4.19 — see [browseForPlayer]). */
     private var autoPlayBrowser: MediaBrowser? = null
 
@@ -438,7 +426,8 @@ class LauncherActivity : ScaledActivity() {
             } else {
                 startSessionIfSplit()
                 // v5.4: the home and the cluster have no panes to cold-start, so the music app has
-                // to be asked for its playback here (see startStartupMusic).
+                // to be asked for its playback here (see startStartupMusic — since v5.10 that is
+                // the media-session watch alone, with no activity start).
                 startStartupMusic()
             }
         }
@@ -808,11 +797,12 @@ class LauncherActivity : ScaledActivity() {
      * scheduled and the car booted into silence, which is what the user reported on 2026-12-04
      * (*"음악 자동 재생 기능이 안 먹히는 것 같은데"*).
      *
-     * v5.5 (2026-12-04): watching for a session was not enough on its own — at the boot `FLO`'s
-     * process is not running at all, so there is no session to find and a media key goes into a
-     * process that does not exist (*"v5.4에서 부팅 시 FLO 프로세스가 꺼져 있어 미디어 키만으로는
-     * 재생이 안 됨"*). The boot therefore wakes the app first ([wakeStartupMusic]) and only then asks
-     * it to play.
+     * v5.10 (2026-12-05): the v5.5 wake-up is gone — the launcher no longer starts the player's
+     * activity at the boot. The user runs the music app himself in a split pane, and the activity
+     * that was started only to wake the process put its own screen in front of the home for a
+     * moment. What is left is the v4.19 chain and nothing else: the player's own `MediaSession` is
+     * watched and then asked to play ([scheduleAutoPlay]). A player that is already up takes the
+     * request; one that is dead is left alone instead of being dragged onto the screen.
      *
      * Nothing is started when the split screen is the first one (its panes do it themselves).
      */
@@ -826,172 +816,8 @@ class LauncherActivity : ScaledActivity() {
         }
         handler.postDelayed({
             if (isFinishing || isDestroyed) return@postDelayed
-            wakeStartupMusic(pkg)
+            scheduleAutoPlay(pkg, AutoPlayReason.OPEN)
         }, STARTUP_AUTO_PLAY_DELAY_MS)
-    }
-
-    /**
-     * v5.5 — the boot's music: wake the player's process, then ask it to play.
-     *
-     * The order is the whole fix, and it is the order v4.21 proved on the panes:
-     *
-     *  1. is the app **already playing** (a remembered queue, the radio, the user's own tap)? Then
-     *     nothing is launched and nothing is sent — the v4.19 watch takes over as usual;
-     *  2. otherwise its `launchIntent` is started for a moment ([launchMusicIntent]). That is the
-     *     only call that brings a dead process up, and a media key into a dead process does
-     *     nothing at all;
-     *  3. [BOOT_WAKE_MS] later the player is asked to play — through its own session if it has
-     *     raised one, else with one `KEYCODE_MEDIA_PLAY` — and the launcher comes back to the
-     *     front ([returnToLauncher]), so the screen the user sees stays the home screen they
-     *     booted into while the music plays behind it.
-     *
-     * If the app has no launchable activity at all, the v4.19 chain is scheduled instead: it asks
-     * the session and then the `MediaBrowserService`, which is the only way in without an activity.
-     */
-    private fun wakeStartupMusic(pkg: String) {
-        val token = ++bootMusicToken
-        bootPlayCount = 0
-        postToMediaThread {
-            val playing = sessionsOf(pkg).any { controller ->
-                val state = runCatching { controller.playbackState?.state }.getOrNull()
-                state != null && state in PLAYING_STATES
-            }
-            // v5.5 — the mixer is read on the same thread, and for the same reason as the v4.19
-            // chain: the radio, a navigation prompt or a second player that already holds the
-            // audio must not be talked over by a launcher starting a song at the boot.
-            val mixerLive = mixerHasStartedPlayer()
-            handler.post {
-                if (token != bootMusicToken || isFinishing || isDestroyed) return@post
-                if (playing || mixerLive) {
-                    Log.i(
-                        TAG,
-                        "startup music: $pkg is already playing" +
-                            (if (mixerLive) " (the unit's mixer is live)" else "") +
-                            "; not waking it"
-                    )
-                    scheduleAutoPlay(pkg, AutoPlayReason.OPEN)
-                    return@post
-                }
-                if (!launchMusicIntent(pkg)) {
-                    Log.i(TAG, "startup music: $pkg has no launch activity; watching its session")
-                    scheduleAutoPlay(pkg, AutoPlayReason.OPEN)
-                    return@post
-                }
-                Log.i(TAG, "startup music: woke $pkg; playing it in ${BOOT_WAKE_MS}ms")
-                handler.postDelayed({
-                    if (token != bootMusicToken || isFinishing || isDestroyed) return@postDelayed
-                    startBootPlayback(token, pkg)
-                }, BOOT_WAKE_MS)
-            }
-        }
-    }
-
-    /**
-     * v5.5 — asks the freshly woken player to play, then puts the launcher back in front.
-     *
-     * A session the app has just raised is driven directly (`transportControls.play()`, one binder
-     * call into the app's own process); when it has not raised one yet, the one media key is sent
-     * exactly the way v4.21 did. Either way the request is counted, and [verifyBootPlayback] looks
-     * once more so a player that was still loading is asked a second time through its session —
-     * never a second key.
-     */
-    private fun startBootPlayback(token: Int, pkg: String) {
-        if (token != bootMusicToken) return
-        postToMediaThread {
-            val controller = sessionsOf(pkg).firstOrNull()
-            val state = controller?.let { runCatching { it.playbackState?.state }.getOrNull() }
-            handler.post {
-                if (token != bootMusicToken || isFinishing || isDestroyed) return@post
-                if (controller != null && (state == null || state !in PLAYING_STATES)) {
-                    val sent = runCatching { controller.transportControls.play() }.isSuccess
-                    if (sent) bootPlayCount++
-                    Log.i(TAG, "startup music: play via session for $pkg (state=$state, sent=$sent)")
-                } else if (controller == null) {
-                    sendBootMediaKey(pkg)
-                } else {
-                    Log.i(TAG, "startup music: $pkg woke up playing")
-                }
-                returnToLauncher()
-                handler.postDelayed({ verifyBootPlayback(token, pkg) }, BOOT_VERIFY_MS)
-            }
-        }
-    }
-
-    /** One `KEYCODE_MEDIA_PLAY` for a player that has woken but raised no session yet. */
-    private fun sendBootMediaKey(pkg: String) {
-        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        Log.i(TAG, "startup music: one PLAY key for $pkg (no session after the wake)")
-        try {
-            audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
-            audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
-            bootPlayCount++
-        } catch (t: Throwable) {
-            Log.w(TAG, "startup music: the media key was refused (${t.javaClass.simpleName})")
-        }
-    }
-
-    /**
-     * v5.5 — one look after the boot request: still paused? ask the session once more.
-     *
-     * A cold player takes a few seconds to open its stream, so the request that went out with the
-     * wake can land while it is still loading. This second look goes through the session only, and
-     * only once, so the boot still cannot flood a player with keys.
-     */
-    private fun verifyBootPlayback(token: Int, pkg: String) {
-        if (token != bootMusicToken) return
-        if (bootPlayCount >= MAX_BOOT_PLAYS) {
-            Log.i(TAG, "startup music: $pkg has had its ${bootPlayCount} request(s)")
-            return
-        }
-        postToMediaThread {
-            val controller = sessionsOf(pkg).firstOrNull()
-            val state = controller?.let { runCatching { it.playbackState?.state }.getOrNull() }
-            handler.post {
-                if (token != bootMusicToken || isFinishing || isDestroyed) return@post
-                if (controller == null) return@post
-                if (state != null && state in PLAYING_STATES) {
-                    Log.i(TAG, "startup music: $pkg is playing")
-                    return@post
-                }
-                val sent = runCatching { controller.transportControls.play() }.isSuccess
-                if (sent) bootPlayCount++
-                Log.i(TAG, "startup music: second request for $pkg (state=$state, sent=$sent)")
-            }
-        }
-    }
-
-    /** Starts the player's own activity for a moment — the only call that wakes a dead process. */
-    private fun launchMusicIntent(pkg: String): Boolean {
-        val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-        return try {
-            startActivity(intent)
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "startup music: could not launch $pkg (${t.javaClass.simpleName})")
-            false
-        }
-    }
-
-    /**
-     * v5.5 — back to the launcher without killing the player.
-     *
-     * The launcher is `singleTask`, so this brings the same instance (and the screen it was on) to
-     * the front; the player keeps playing behind it. `moveTaskToBack` would have taken the launcher
-     * out of the way instead and left the player's UI on the screen.
-     */
-    private fun returnToLauncher() {
-        if (isFinishing || isDestroyed) return
-        val intent = Intent(this, LauncherActivity::class.java).addFlags(
-            Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-        )
-        try {
-            startActivity(intent)
-        } catch (t: Throwable) {
-            Log.w(TAG, "startup music: could not return to the launcher (${t.javaClass.simpleName})")
-        }
     }
 
     private fun updateModeClocks() {
@@ -2718,6 +2544,17 @@ class LauncherActivity : ScaledActivity() {
         // opens). Coming back puts it in its rectangle again — [HomeMapDisplay.start] is a no-op
         // while it is already running.
         startHomeMap()
+
+        // v5.10 (2026-12-05): the two screens without panes keep their media card alive on every
+        // return. A player can be started by the user (or by a split pane) while the launcher is
+        // behind another window, and its session — and its new track — is raised only then. The
+        // watch is started again (a no-op while it is already running) and read once at once, so
+        // the card is current the moment the screen comes back instead of waiting for the next
+        // poll or the next resume.
+        if (mode == LauncherMode.IDRIVE_HOME || mode == LauncherMode.SPORT) {
+            nowPlaying?.start()
+            nowPlaying?.refresh()
+        }
     }
 
     /**
@@ -3038,19 +2875,6 @@ class LauncherActivity : ScaledActivity() {
 
         /** v5.4 — how long after the screen is up the boot's music request is made. */
         private const val STARTUP_AUTO_PLAY_DELAY_MS = 1_500L
-
-        /**
-         * v5.5 — how long the boot leaves the woken player before asking it to play. Long enough
-         * for FLO's splash and its stream to come up, short enough that the player's own screen is
-         * only a flash on the way back to the home screen.
-         */
-        private const val BOOT_WAKE_MS = 1_000L
-
-        /** One more look at a cold player, through its session only. */
-        private const val BOOT_VERIFY_MS = 3_000L
-
-        /** The boot request never sends more than this: one ask, one verification. */
-        private const val MAX_BOOT_PLAYS = 2
 
         /** v5.4 — PLAY keys one request may send, and how long the session it starts is awaited. */
         private const val MAX_AUTO_PLAY_KEYS = 1

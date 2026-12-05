@@ -198,15 +198,85 @@ class SportClusterView @JvmOverloads constructor(
         private const val FRAME_MS = 16L
 
         /**
-         * How quickly the needle eases onto a new reading (~0.55 s to settle).
+         * How quickly the needle eases onto its target (~0.28 s to settle).
          *
          * v5.8 (2026-12-05): the user's *"바늘이 뚝뚝 끊긴다"*. The adapter polls about once a
          * second, so at 0.22 s the needle reached the new value in a fifth of a poll interval and
-         * then stood still until the next one arrived — motion, a pause, motion. At 0.55 s the
-         * sweep is still finishing when the next reading lands, so the needle moves continuously
-         * and the gear-change revs read as a rise rather than a series of steps.
+         * then stood still until the next one arrived — motion, a pause, motion. 0.55 s made the
+         * sweep run on past the next reading, which smoothed the steps but left the needle behind
+         * the car: the user's *"반응이 굼뜨다"* (v5.10).
+         *
+         * v5.10 (2026-12-05): 0.28 s, with the gap between readings no longer left to the ease
+         * alone. The needle aims at [predictedNeedle] — the last reading plus what its own slope
+         * promises for the time since it arrived — so it keeps moving between two readings without
+         * having to be slow, and it still lands on the real figure the moment that figure changes.
          */
-        internal const val NEEDLE_EASE_S = 0.55f
+        internal const val NEEDLE_EASE_S = 0.28f
+
+        /**
+         * v5.10 — how far ahead a reading's slope may carry the needle, in seconds.
+         *
+         * The fast loop answers several times a second, so this only has to cover the space
+         * between two of its rounds; any longer and the needle would be showing a guess, not the
+         * car. Past this window the lead fades back to the reading itself.
+         */
+        internal const val NEEDLE_PREDICT_S = 0.25f
+
+        /** How far one forecast may push the needle off its reading — a visible overshoot limit. */
+        private const val SPEED_LEAD_MAX = 10f
+        private const val RPM_LEAD_MAX = 400f
+
+        /**
+         * The steepest change a reading may honestly carry, per second.
+         *
+         * A F07 diesel accelerates at roughly 15 km/h per second and pulls 800 → 3,000 rpm in
+         * well under a second; anything past these is a bad frame from the adapter and is not
+         * allowed to throw the needle across the gauge.
+         */
+        internal const val SPEED_RATE_MAX = 60f
+        internal const val RPM_RATE_MAX = 5000f
+
+        /** A longer gap than this is a pause, not a slope — no rate is taken across it. */
+        private const val RATE_GAP_MAX_S = 2f
+
+        /**
+         * v5.10 — the slope between two readings, in units per second.
+         *
+         * Two guards, both of which a sensor reading needs: a slope is only taken when the two
+         * readings are close enough in time to be one change (a pause between them is not a rate),
+         * and an implausible jump is cut at [max] rather than drawn as a needle flying across the
+         * gauge. It is extracted here so the tests can hold the arithmetic without a screen.
+         */
+        internal fun needleRate(previous: Float?, next: Float?, dtS: Float, max: Float): Float {
+            if (previous == null || next == null) return 0f
+            if (dtS <= 0.001f || dtS > RATE_GAP_MAX_S) return 0f
+            return ((next - previous) / dtS).coerceIn(-max, max)
+        }
+
+        /**
+         * v5.10 — where the needle aims between two readings.
+         *
+         * The reading, plus what its slope promises for the time since it arrived ([elapsedS]), for
+         * at most [NEEDLE_PREDICT_S] and at most [leadMax] away from the reading. Past that window
+         * the lead fades back to the reading itself over the same span, so an adapter that stops
+         * answering leaves the needle on the last figure the car really gave — never on a guess it
+         * keeps extrapolating.
+         */
+        internal fun predictedNeedle(
+            reading: Float,
+            ratePerSecond: Float,
+            elapsedS: Float,
+            max: Float,
+            leadMax: Float
+        ): Float {
+            val current = reading.coerceIn(0f, max)
+            if (elapsedS <= 0f || ratePerSecond == 0f) return current
+            val horizon = elapsedS.coerceAtMost(NEEDLE_PREDICT_S)
+            val fade = if (elapsedS <= NEEDLE_PREDICT_S) 1f
+            else ((2f * NEEDLE_PREDICT_S - elapsedS) / NEEDLE_PREDICT_S).coerceIn(0f, 1f)
+            val lead = (ratePerSecond * horizon).coerceIn(-leadMax, leadMax) * fade
+            return (current + lead).coerceIn(0f, max)
+        }
 
         private const val SHIFT_COUNT = 30
 
@@ -356,6 +426,25 @@ class SportClusterView @JvmOverloads constructor(
     private var displayRpm: Float? = null
     private var shownSpeed: Float? = null
     private var shownRpm: Float? = null
+
+    /**
+     * v5.10 (2026-12-05) — what the needle aims at this frame, and the slope it comes from.
+     *
+     * The user's *"반응이 굼뜨다"*: at an ease long enough to bridge two readings the needle also
+     * lags the car. The way out is to keep the ease short and let the needle run on the **rate**
+     * of the readings ([speedRate], [rpmRate]) instead: each reading sets a slope, and every frame
+     * in between aims at [predictedNeedle] — the reading plus what that slope promises for
+     * [readingAt]'s age. [targetSpeed]/[targetRpm] are that aim, kept so [frameNeeded] can tell
+     * "the needle has arrived" from "the reading is still far" without recomputing it.
+     */
+    private var speedRate = 0f
+    private var rpmRate = 0f
+    private var readingAt = 0L
+    private var lastSpeedRaw: Float? = null
+    private var lastRpmRaw: Float? = null
+    private var lastRawAt = 0L
+    private var targetSpeed: Float? = null
+    private var targetRpm: Float? = null
     private var lastFrameAt = 0L
     private var frameClockRunning = false
 
@@ -456,6 +545,19 @@ class SportClusterView @JvmOverloads constructor(
 
     fun setReading(next: HudReading) {
         if (reading == next) return
+        // v5.10 — the slope between the last two readings, taken here because this is where both
+        // the old value and the time it arrived are still known. The needle itself only ever sees
+        // the result ([speedRate]/[rpmRate]), never the jump.
+        val now = SystemClock.elapsedRealtime()
+        val dt = if (lastRawAt == 0L) 0f else (now - lastRawAt) / 1000f
+        val nextSpeed = next.speedKph?.toFloat()
+        val nextRpm = next.rpm?.toFloat()
+        speedRate = needleRate(lastSpeedRaw, nextSpeed, dt, SPEED_RATE_MAX)
+        rpmRate = needleRate(lastRpmRaw, nextRpm, dt, RPM_RATE_MAX)
+        lastSpeedRaw = nextSpeed
+        lastRpmRaw = nextRpm
+        lastRawAt = now
+        readingAt = now
         reading = next
         invalidate()
     }
@@ -485,6 +587,11 @@ class SportClusterView @JvmOverloads constructor(
         removeCallbacks(blinkTick)
         frameClockRunning = false
         lastFrameAt = 0L
+        // v5.10: a slope taken across the time this screen was away is not a rate — the next
+        // reading starts a fresh one.
+        lastRawAt = 0L
+        speedRate = 0f
+        rpmRate = 0f
         speedCeremony = -1f
         rpmCeremony = -1f
         super.onDetachedFromWindow()
@@ -576,11 +683,22 @@ class SportClusterView @JvmOverloads constructor(
         val dt = if (lastFrameAt == 0L) 0f else ((now - lastFrameAt) / 1000f).coerceIn(0f, 0.2f)
         lastFrameAt = now
 
+        // v5.10 — the aim of this frame: the reading plus the slope it came with, for the time it
+        // has been standing. Between two readings the needle therefore keeps moving along the
+        // car's own rate instead of waiting for the next number.
+        val sinceReading = if (readingAt == 0L) 0f else ((now - readingAt) / 1000f).coerceAtLeast(0f)
+        targetSpeed = reading.speedKph?.let { kph ->
+            predictedNeedle(kph.toFloat(), speedRate, sinceReading, SPEED_MAX, SPEED_LEAD_MAX)
+        }
+        targetRpm = reading.rpm?.let { revs ->
+            predictedNeedle(revs.toFloat(), rpmRate, sinceReading, RPM_MAX, RPM_LEAD_MAX)
+        }
+
         // The ceremony is already a smooth 950 ms animation — it drives the needle directly.
         displaySpeed = if (speedCeremony >= 0f) SPEED_MAX * speedCeremony
-        else ease(displaySpeed, reading.speedKph?.toFloat(), dt)
+        else ease(displaySpeed, targetSpeed, dt)
         displayRpm = if (rpmCeremony >= 0f) RPM_MAX * rpmCeremony
-        else ease(displayRpm, reading.rpm?.toFloat(), dt)
+        else ease(displayRpm, targetRpm, dt)
 
         val speed = displaySpeed
         val previousSpeed = shownSpeed
@@ -622,18 +740,27 @@ class SportClusterView @JvmOverloads constructor(
         return if (kotlin.math.abs(target - next) < 0.5f) target else next
     }
 
-    /** True while the needle still has to reach its reading or a tick is still pulsing. */
+    /**
+     * True while the needle still has to reach the value it is aiming at, or a tick is pulsing.
+     *
+     * v5.10: the distance is measured to [targetSpeed]/[targetRpm], not to the raw reading. The
+     * target is what the ease is chasing, so this is what says "arrived" — compared against the
+     * reading instead, a steady car with a rate on it would keep the 60 fps clock alive for as
+     * long as the forecast lead was more than half a unit.
+     */
     private fun frameNeeded(): Boolean {
         if (hasPulseRunning()) return true
         val speed = displaySpeed
         val rpm = displayRpm
-        if (speed != null && reading.speedKph != null &&
-            kotlin.math.abs(speed - reading.speedKph!!) > 0.5f && speedCeremony < 0f
+        val speedTarget = targetSpeed
+        val rpmTarget = targetRpm
+        if (speed != null && speedTarget != null &&
+            kotlin.math.abs(speed - speedTarget) > 0.5f && speedCeremony < 0f
         ) {
             return true
         }
-        if (rpm != null && reading.rpm != null &&
-            kotlin.math.abs(rpm - reading.rpm!!) > 0.5f && rpmCeremony < 0f
+        if (rpm != null && rpmTarget != null &&
+            kotlin.math.abs(rpm - rpmTarget) > 0.5f && rpmCeremony < 0f
         ) {
             return true
         }

@@ -182,11 +182,19 @@ class NowPlaying(private val context: Context) {
     // ------------------------------------------------------------- session hooks
 
     /**
-     * Registers [activeListener] for the first component the system accepts.
+     * Registers [activeListener] for the first listener the system accepts.
      *
-     * An accessibility service and the launcher activity are both components this app owns, which
-     * is enough for the public API; the SystemUID build then also has `MEDIA_CONTENT_CONTROL`, and
-     * the listener with no component at all is the one that works there.
+     * v5.10 (2026-12-05): the no-component listener is tried **first**. On the platform-signed
+     * SystemUID build the app holds `MEDIA_CONTENT_CONTROL`, and that is the registration the
+     * media service answers without asking who is listening; it is also the one a player's own
+     * session changes reach without an extra hop. Until v5.9 the launcher's own components were
+     * tried before it, so on this unit the listener could be held by a component that has no such
+     * privilege — the session list then went stale, and a song change was noticed only by the
+     * 500 ms poll, which is what the user saw as *"음악정보가 바로 안 바뀐다"*.
+     *
+     * A build that may not ask falls back to its own components, which is enough for the public
+     * API (the accessibility service and the launcher activity are both this app's), and finally
+     * keeps the plain poll.
      */
     private fun attachSessionListener() {
         if (activeListener != null) return
@@ -197,6 +205,16 @@ class NowPlaying(private val context: Context) {
             val sessions = controllers ?: emptyList()
             rebind(sessions)
             read(sessions)
+        }
+        // v5.10: the SystemUID path first — no component, no notification listener needed.
+        val privileged = runCatching {
+            manager.addOnActiveSessionsChangedListener(listener, null, worker)
+        }.isSuccess
+        if (privileged) {
+            activeListener = listener
+            listenerManager = manager
+            Log.i(TAG, "active-session listener: no component (MEDIA_CONTENT_CONTROL)")
+            return
         }
         val candidates = listOf(
             ComponentName(context, LauncherAccessibilityService::class.java),
@@ -209,16 +227,9 @@ class NowPlaying(private val context: Context) {
             if (ok) {
                 activeListener = listener
                 listenerManager = manager
+                Log.i(TAG, "active-session listener: ${component.className}")
                 return
             }
-        }
-        val ok = runCatching {
-            manager.addOnActiveSessionsChangedListener(listener, null, worker)
-        }.isSuccess
-        if (ok) {
-            activeListener = listener
-            listenerManager = manager
-            return
         }
         Log.w(TAG, "active-session listener unavailable; polling only")
     }
@@ -397,14 +408,31 @@ class NowPlaying(private val context: Context) {
         return sample
     }
 
+    /**
+     * Hands the finished snapshot to the card.
+     *
+     * v5.10 (2026-12-05): the delivery is main-thread-explicit. `read` runs on `MN-Media`, and the
+     * launcher's screens are plain `View`s whose `setNowPlaying` calls `invalidate()`; calling that
+     * from another thread is not a redraw the system promises. The snapshot therefore always
+     * reaches `onChanged` on the main thread — directly when the caller already is there (a
+     * controller callback delivered on the main looper, a button's own `refresh`), posted when it
+     * is not — so `IdriveHomeView` and `SportClusterView` are repainted by the thread that owns
+     * them.
+     */
     private fun publish(next: Snapshot) {
-        main.post {
-            val previous = snapshot
-            snapshot = next
-            val same = previous.copy(art = null) == next.copy(art = null) &&
-                previous.art === next.art
-            if (!same) onChanged?.invoke(next)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applySnapshot(next)
+        } else {
+            main.post { applySnapshot(next) }
         }
+    }
+
+    private fun applySnapshot(next: Snapshot) {
+        val previous = snapshot
+        snapshot = next
+        val same = previous.copy(art = null) == next.copy(art = null) &&
+            previous.art === next.art
+        if (!same) onChanged?.invoke(next)
     }
 
     private fun send(work: (MediaController) -> Unit) {

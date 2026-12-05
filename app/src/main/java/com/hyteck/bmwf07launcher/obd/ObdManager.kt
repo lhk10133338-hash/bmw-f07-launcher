@@ -110,6 +110,15 @@ class ObdManager private constructor(context: Context) {
     private var mafPlan: DidPlan? = null
     private var fuelPlan: DidPlan? = null
 
+    /**
+     * v5.10 — whether this session's raw `4034` fuel answer has been written to the log.
+     *
+     * The user's report of 2026-12-05 (*"연료가 69 %인데 79 %로 나온다"*) cannot be settled from the
+     * decoded percentage: the same byte read with another scale gives another plausible figure, and
+     * the car's answer is the only thing that says which. See [logFuelRaw].
+     */
+    private var fuelRawLogged = false
+
     /** v5.5 — the RDC DID that answered with four plausible pressures, if one did. */
     private var tpmsPlan: TpmsPlan? = null
 
@@ -521,6 +530,7 @@ class ObdManager private constructor(context: Context) {
         torquePlan = null
         mafPlan = null
         fuelPlan = null
+        fuelRawLogged = false
         tpmsPlan = null
         tpmsCursor = 0
         tpmsExhaustedLogged = false
@@ -764,6 +774,16 @@ class ObdManager private constructor(context: Context) {
 
     private val egsRoutes = listOf(Elm327.Route("EGS 7DF", Elm327.BROADCAST_HEADER))
 
+    /**
+     * v5.10 — the gearbox's own header, asked **before** the broadcast.
+     *
+     * The user's DID scan on 2026-12-05 found the ZF 8HP answering 131 DIDs of the `41xx`~`46xx`
+     * block on `7E1` while the same broadcast asked nothing back, so its `60xx` block — gear and
+     * transmission oil temperature — is asked there first. The `7DF` route stays behind it as the
+     * fallback for a firmware that does pass the gearbox's answers through.
+     */
+    private val egsOwnRoute = Elm327.Route("EGS 7E1", "7E1")
+
     private val kombiRoutes = listOf(Elm327.Route("KOMBI 7DF", Elm327.BROADCAST_HEADER))
 
     /** One question the probe can ask: a module, a DID, and how its answer is read. */
@@ -833,7 +853,7 @@ class ObdManager private constructor(context: Context) {
         }
 
     private fun egsCandidates(dids: IntArray): List<DidPlan> =
-        egsRoutes.flatMap { route ->
+        (listOf(egsOwnRoute) + egsRoutes).flatMap { route ->
             dids.map { did -> DidPlan(route, did) { data -> decodeDid(did, data) } }
         }
 
@@ -869,6 +889,9 @@ class ObdManager private constructor(context: Context) {
             return
         }
         val first = candidate.decode(data) ?: return
+        // v5.10 — the fuel DID's own bytes, once a session: which scale the cluster's 69 % is read
+        // with cannot be decided from the decoded figure (see [logFuelRaw]).
+        if (candidate.did == 0x4034) logFuelRaw(data)
         if (probe.tolerance > NO_CONFIRM) {
             val again = session.readDid(candidate.route, candidate.did, PROBE_TIMEOUT) ?: return
             val second = candidate.decode(again) ?: return
@@ -980,6 +1003,10 @@ class ObdManager private constructor(context: Context) {
         0x4500 -> decodeTorque(data)
         0x4077 -> decodeMafKgPerHour(data)
         0xDA12 -> decodeAtf(data)
+        // v5.10 — the EGS's own `6000`/`600C` on `7E1`. Both bytes are read before the E-series
+        // family readers, because those would take the same byte and scale it another way.
+        0x6000 -> decodeAtf6000(data)
+        0x600C -> decodeGear600C(data)
         0xDA0A, 0xD031 -> decodeGear(data)
         // v5.5 — `4034` is the DDE's fuel level as the car's own DID scan on 2026-12-04 found it;
         // its scale is its own, so it is read before the E-series `5824` reader below.
@@ -1100,6 +1127,29 @@ class ObdManager private constructor(context: Context) {
         return null
     }
 
+    /**
+     * v5.10 — `22 6000` on the ZF 8HP's `7E1` header: transmission oil temperature as
+     * `data[0] - 40` °C, the offset form every compact BMW temperature byte uses. The E-series
+     * `0.75x - 48` scale is not tried here: this DID is documented as the offset one, and a byte
+     * read with the wrong scale is a plausible-looking lie (`90` → `50 °C` vs `19 °C`).
+     */
+    private fun decodeAtf6000(data: IntArray): Int? {
+        if (data.isEmpty()) return null
+        return (data[0] - 40).takeIf { it in -40..180 }
+    }
+
+    /**
+     * v5.10 — `22 600C` on `7E1` (`_AKTUELLER_GANG`): `0` = P/N, `1`~`8` = D1~D8.
+     *
+     * Nothing above 8 is a gear this gearbox has, so a byte outside `0`~`8` is rejected instead of
+     * being drawn as a gear that does not exist. `0x602E` (`_ANZEIGE_IST_UND_ZIELGANG`) carries the
+     * same scale with the target gear beside it; `600C` is the one the HUD needs.
+     */
+    private fun decodeGear600C(data: IntArray): Int? {
+        if (data.isEmpty()) return null
+        return data[0].takeIf { it in 0..8 }
+    }
+
     private fun decodeGear(data: IntArray): Int? {
         if (data.isEmpty()) return null
         return data[0].takeIf { it in 1..8 }
@@ -1125,6 +1175,20 @@ class ObdManager private constructor(context: Context) {
         if (data.isEmpty()) return null
         val percent = data[0] * 100 / 255
         return percent.takeIf { it in 0..100 }
+    }
+
+    /**
+     * v5.10 — one line per session with the `4034` answer exactly as the cluster sent it.
+     *
+     * `연료 4034 raw: 62 40 34 7F` — the head, the DID and its bytes, so the next report of a
+     * percentage that disagrees with the car's gauge can be settled by reading the byte instead of
+     * guessing at its scale. It is the first accepted read of the session only: the poll repeats
+     * the same answer every few seconds and the log is for the diagnosis, not for the drive.
+     */
+    private fun logFuelRaw(raw: IntArray) {
+        if (fuelRawLogged) return
+        fuelRawLogged = true
+        ObdLog.add("연료 4034 raw: " + raw.joinToString(" ") { "%02X".format(it) })
     }
 
     /** One read through a probed route, or null when the module stops answering (bus asleep). */
@@ -1201,17 +1265,26 @@ class ObdManager private constructor(context: Context) {
     /**
      * BMW UDS `22 5881` — the gear the transmission reports.
      *
-     * The value is only taken when it is an unambiguous gear (`1`~`8` → `D1`~`D8`); anything else
-     * falls through to [updateGearEstimate], which reads the gear off the speed and the revs. The
-     * gear the bar shows always says where it came from (`EGS` or `RPM`) in the settings screen.
+     * The value is only taken when it is a gear the transmission can be in: `1`~`8` → `D1`~`D8`.
+     * v5.10: `0` from the gearbox's own `22 600C` is its P/N position, which the badge shows as
+     * `N` (the car itself does not tell P from N over this DID). Anything else falls through to
+     * [updateGearEstimate], which reads the gear off the speed and the revs. The gear the bar shows
+     * always says where it came from (`EGS` or `RPM`) in the settings screen.
      */
     private fun readGear(session: Elm327) {
         val plan = gearPlan ?: return
         val raw = readPlan(session, plan) ?: return
-        if (raw in 1..8) {
-            lastGear = "D$raw"
-            lastGearSource = "EGS"
-            lastGearEgsAt = SystemClock.elapsedRealtime()
+        when (raw) {
+            0 -> {
+                lastGear = "N"
+                lastGearSource = "EGS"
+                lastGearEgsAt = SystemClock.elapsedRealtime()
+            }
+            in 1..8 -> {
+                lastGear = "D$raw"
+                lastGearSource = "EGS"
+                lastGearEgsAt = SystemClock.elapsedRealtime()
+            }
         }
     }
 
@@ -1591,8 +1664,19 @@ class ObdManager private constructor(context: Context) {
             0x4002, 0x4004, 0x4506, 0x5817, 0x58EB,
             0x5806, 0x4600, 0xD116, 0x5805
         )
-        private val ATF_DIDS = intArrayOf(0x4650, 0xDA12)
-        private val GEAR_DIDS = intArrayOf(0x5881, 0xDA0A, 0xD031)
+        private val ATF_DIDS = intArrayOf(
+            // v5.10 — the ZF 8HP's `_GETRIEBEOELTEMPERATUR` on the gearbox's own `7E1` header:
+            // one byte, `data[0] - 40` °C. The car's DID scan found the `60xx` block's neighbours
+            // answering there (2026-12-05), so this is asked before the E-series guesses.
+            0x6000,
+            0x4650, 0xDA12
+        )
+        private val GEAR_DIDS = intArrayOf(
+            // v5.10 — `_AKTUELLER_GANG` on `7E1`: one byte, `0` = P/N and `1`~`8` = D1~D8, the
+            // `0`-based scale the 8HP's EGS keeps on this header.
+            0x600C,
+            0x5881, 0xDA0A, 0xD031
+        )
         private val DPF_SOOT_DIDS = intArrayOf(0x5774, 0x403B, 0x5870)
         private val DPF_TEMP_DIDS = intArrayOf(0x579B, 0xD130)
         private val DPF_STATE_DIDS = intArrayOf(0x4038, 0x4039)
@@ -1672,6 +1756,9 @@ class ObdManager private constructor(context: Context) {
                 listOf(
                     0x4000..0x43FF,
                     0x4600..0x46FF,
+                    // v5.10 — the `60xx` block the gearbox keeps its gear (`600C`) and its oil
+                    // temperature (`6000`) in; the user's scan answered all around it on 7E1.
+                    0x6000..0x60FF,
                     0x5800..0x58FF
                 )
             )
@@ -1691,10 +1778,14 @@ class ObdManager private constructor(context: Context) {
          *
          * v5.8 (2026-12-05): the user's *"RPM·속도가 1초에 하나씩밖에 안 움직인다"*. A slow PID
          * costs its own 60~200 ms of adapter time, and at every third round it was taking a third
-         * of the fast loop away from revs and speed. Every sixth round leaves two thirds of the
-         * rounds to the fast pair; a coolant or fuel figure does not need more.
+         * of the fast loop away from revs and speed.
+         *
+         * v5.10 (2026-12-05): back to every fourth round. v5.8's sixth left the slow values —
+         * coolant, fuel, torque — changing too rarely to watch, and it was the fast loop's 25 ms
+         * gap that made the rounds cheap enough to pay for them; with the gap restored to 75 ms a
+         * fourth round still leaves three quarters of the loop to the fast pair.
          */
-        private const val EXTRA_EVERY_ROUNDS = 6
+        private const val EXTRA_EVERY_ROUNDS = 4
 
         /** Every how many rounds the battery voltage is read. */
         private const val VOLTAGE_EVERY_ROUNDS = 15
@@ -1774,10 +1865,17 @@ class ObdManager private constructor(context: Context) {
          *
          * v5.8 (2026-12-05): 100 ms was the waiting half of the user's *"바늘이 뚝뚝 끊긴다"* — two
          * PIDs answer in 20~40 ms, so the loop then sat idle for more than twice as long as it
-         * worked. 25 ms keeps the adapter from being flooded (the next round still starts only
-         * after this one's answer) while the cluster gets a fresh reading about four times a second.
+         * worked. 25 ms kept the adapter from being flooded (the next round still starts only
+         * after this one's answer) while the cluster got a fresh reading about four times a second.
+         *
+         * v5.10 (2026-12-05): restored to 75 ms. On the car the vLinker BLE adapter is loaded by
+         * the standard PIDs, the UDS DIDs, the probe and the voltage round together, and at 25 ms
+         * between rounds its answers started arriving late and then stopping altogether — the HUD
+         * froze instead of stuttering. 75 ms gives each answer room to be read before the next
+         * request, which is what keeps the adapter alive for a whole drive; the fast pair still
+         * lands several times a second.
          */
-        private const val POLL_GAP_MS = 25L
+        private const val POLL_GAP_MS = 75L
 
         private const val MAX_BACKOFF_MS = 30_000L
 
