@@ -162,10 +162,10 @@ class SportClusterView @JvmOverloads constructor(
          * rear-left, rear-right in the order the asset draws them (nose at the left of the car).
          */
         private val TPMS_WHEELS = arrayOf(
-            PointF(0.175f, 0.570f), // FR (upper-left wheel)
-            PointF(0.365f, 0.800f), // FL (lower-left wheel)
-            PointF(0.585f, 0.430f), // RR (upper-right wheel)
-            PointF(0.790f, 0.620f)  // RL (lower-right wheel)
+            PointF(0.115f, 0.560f), // FR (upper-left wheel)
+            PointF(0.320f, 0.780f), // FL (lower-left wheel)
+            PointF(0.545f, 0.430f), // RR (upper-right wheel)
+            PointF(0.895f, 0.570f)  // RL (lower-right wheel)
         )
 
         /** The media bar and the three shortcuts. */
@@ -377,9 +377,30 @@ class SportClusterView @JvmOverloads constructor(
         BitmapFactory.decodeResource(resources, R.drawable.hud_m_only)
     }
 
-    /** v5.5 — the transparent x-ray F07 the TPMS card puts its four tires on. */
+    /** v5.7 — transparent x-ray body (neutral wheels) + 4 individual wheel masks for status tinting. */
     private val tpmsXray: Bitmap? by lazy {
-        BitmapFactory.decodeResource(resources, R.drawable.bmw_tpms_xray)
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_tpms_body)
+    }
+    private val wheelFr: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_tpms_wheel_fr)
+    }
+    private val wheelFl: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_tpms_wheel_fl)
+    }
+    private val wheelRr: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_tpms_wheel_rr)
+    }
+    private val wheelRl: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_tpms_wheel_rl)
+    }
+    private val wheelGreenFilter by lazy {
+        android.graphics.PorterDuffColorFilter(TPMS_GREEN, android.graphics.PorterDuff.Mode.MULTIPLY)
+    }
+    private val wheelAmberFilter by lazy {
+        android.graphics.PorterDuffColorFilter(TPMS_AMBER, android.graphics.PorterDuff.Mode.MULTIPLY)
+    }
+    private val wheelRedFilter by lazy {
+        android.graphics.PorterDuffColorFilter(TPMS_RED, android.graphics.PorterDuff.Mode.MULTIPLY)
     }
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1316,8 +1337,14 @@ class SportClusterView @JvmOverloads constructor(
             imageLeft = cx - width / 2f
             imageRight = cx + width / 2f
             bitmapPaint.alpha = 225
+            bitmapPaint.colorFilter = null
             rect.set(imageLeft, imageTop, imageRight, imageBottom)
             canvas.drawBitmap(image, null, rect, bitmapPaint)
+            drawWheelMask(canvas, wheelFr, reading.tpms.fr.bar)
+            drawWheelMask(canvas, wheelFl, reading.tpms.fl.bar)
+            drawWheelMask(canvas, wheelRr, reading.tpms.rr.bar)
+            drawWheelMask(canvas, wheelRl, reading.tpms.rl.bar)
+            bitmapPaint.colorFilter = null
             bitmapPaint.alpha = 255
         }
 
@@ -1336,38 +1363,19 @@ class SportClusterView @JvmOverloads constructor(
         tireBlock(canvas, reading.tpms.rr, "RR", false, edgeX(topLabel, false), topLabel)
         tireBlock(canvas, reading.tpms.rl, "RL", false, edgeX(bottomLabel, false), bottomLabel)
 
-        if (image != null && imageRight > imageLeft) {
-            val bounds = ImageBox(imageLeft, imageTop, imageRight, imageBottom)
-            leader(canvas, reading.tpms.fr, bounds, TPMS_WHEELS[0], true, topLabel)
-            leader(canvas, reading.tpms.fl, bounds, TPMS_WHEELS[1], true, bottomLabel)
-            leader(canvas, reading.tpms.rr, bounds, TPMS_WHEELS[2], false, topLabel)
-            leader(canvas, reading.tpms.rl, bounds, TPMS_WHEELS[3], false, bottomLabel)
-        }
         stroke.strokeWidth = 1f
     }
 
-    /** The picture's own rectangle, passed to the four leaders. */
-    private class ImageBox(val left: Float, val top: Float, val right: Float, val bottom: Float)
-
-    /** A hair-thin leader from one readout to its wheel, with a dot where it lands. */
-    private fun leader(
-        canvas: Canvas,
-        tire: TireReading,
-        image: ImageBox,
-        at: PointF,
-        fromLeft: Boolean,
-        labelBaseline: Float
-    ) {
-        val fromX = if (fromLeft) image.left - 5f else image.right + 5f
-        val fromY = labelBaseline + 12f
-        val x = image.left + (image.right - image.left) * at.x
-        val y = image.top + (image.bottom - image.top) * at.y
-        stroke.color = if (tire.known) 0x8837EB96.toInt() else 0x44FFFFFF
-        stroke.strokeWidth = 0.8f
-        canvas.drawLine(fromX, fromY, x, y, stroke)
-        fill.shader = null
-        fill.color = if (tire.known) 0xCC37EB96.toInt() else 0x55FFFFFF
-        canvas.drawCircle(x, y, 2.2f, fill)
+    /** Tints the actual wheel bitmap mask to match its BMW TPMS status (green/amber/red, dim if unknown). */
+    private fun drawWheelMask(canvas: Canvas, wheel: Bitmap?, bar: Float?) {
+        if (wheel == null || bar == null) return
+        bitmapPaint.colorFilter = when {
+            bar < TIRE_DANGER_LOW || bar > TIRE_DANGER_HIGH -> wheelRedFilter
+            bar < TIRE_NORMAL_LOW || bar > TIRE_NORMAL_HIGH -> wheelAmberFilter
+            else -> wheelGreenFilter
+        }
+        bitmapPaint.alpha = 255
+        canvas.drawBitmap(wheel, null, rect, bitmapPaint)
     }
 
     /** One wheel's three lines, starting at [x] on the left or ending there on the right. */
@@ -1803,11 +1811,11 @@ class SportClusterView @JvmOverloads constructor(
     private val TPMS_AMBER = 0xFFFFB932.toInt()
     private val TPMS_RED = 0xFFFF3B4E.toInt()
 
-    /** Normal tire pressure band (bar) — green between these two. */
+    /** BMW F07 normal tire pressure band (bar): ~30–42 psi — green. */
     private val TIRE_NORMAL_LOW = 2.1f
-    private val TIRE_NORMAL_HIGH = 2.7f
+    private val TIRE_NORMAL_HIGH = 2.9f
 
-    /** Outside this a tire is losing air (or is over the P-zero pressure): red. */
-    private val TIRE_DANGER_LOW = 1.9f
-    private val TIRE_DANGER_HIGH = 3.1f
+    /** Below 1.8 bar (26 psi, puncture/flat) or above 3.2 bar (46 psi) — red danger. */
+    private val TIRE_DANGER_LOW = 1.8f
+    private val TIRE_DANGER_HIGH = 3.2f
 }
