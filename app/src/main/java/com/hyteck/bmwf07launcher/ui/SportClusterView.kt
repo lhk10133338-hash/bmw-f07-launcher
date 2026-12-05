@@ -86,9 +86,9 @@ class SportClusterView @JvmOverloads constructor(
          * 30 px clear of the card on its left and [RPM_HERO_SIZE] never reaches the ribbon on its
          * right (the ribbon's inner edge at the number's own height is ≈ 2200).
          */
-        private const val RPM_HERO_X = 2070f
+        private const val RPM_HERO_X = 2068f
         private const val RPM_HERO_Y = 300f
-        private const val RPM_HERO_SIZE = 84f
+        private const val RPM_HERO_SIZE = 96f
 
         /**
          * The SPEED column: the hero number, its label and its unit.
@@ -100,7 +100,7 @@ class SportClusterView @JvmOverloads constructor(
          */
         private const val SPEED_HERO_X = 568f
         private const val SPEED_HERO_Y = 302f
-        private const val SPEED_HERO_SIZE = 190f
+        private const val SPEED_HERO_SIZE = 206f
 
 
         /**
@@ -162,10 +162,10 @@ class SportClusterView @JvmOverloads constructor(
          * rear-left, rear-right in the order the asset draws them (nose at the left of the car).
          */
         private val TPMS_WHEELS = arrayOf(
-            PointF(0.130f, 0.530f),
-            PointF(0.390f, 0.795f),
-            PointF(0.675f, 0.346f),
-            PointF(0.906f, 0.507f)
+            PointF(0.175f, 0.570f), // FR (upper-left wheel)
+            PointF(0.365f, 0.800f), // FL (lower-left wheel)
+            PointF(0.585f, 0.430f), // RR (upper-right wheel)
+            PointF(0.790f, 0.620f)  // RL (lower-right wheel)
         )
 
         /** The media bar and the three shortcuts. */
@@ -185,11 +185,11 @@ class SportClusterView @JvmOverloads constructor(
         /** Cards the entrance staggers. */
         private const val CARD_COUNT = 7
 
-        /** A tick's pulse: 300 ms, 1.0 → 1.75 → 1.0 (the user's v5.1 request). */
-        private const val PULSE_MS = 300L
+        /** A tick's pulse: 520 ms, 1.0 → 2.05 → 1.0 so passing a tick stands out while driving. */
+        private const val PULSE_MS = 520L
 
         /** How much a tick grows at the peak of its pulse. */
-        private const val PULSE_GROW = 0.75f
+        private const val PULSE_GROW = 1.05f
 
         /** `Long` value meaning "this tick has never pulsed". 0 cannot be a real uptime stamp. */
         private const val NEVER = 0L
@@ -973,9 +973,6 @@ class SportClusterView @JvmOverloads constructor(
         text.textSkewX = F1.SKEW
         text.textAlign = Paint.Align.CENTER
         for (index in ticks.indices) {
-            // v5.0 fix (2026-12-04): the rev labels are written in thousands ("1" … "5.5"); before
-            // the scale was applied they were read as 1 … 5.5 rpm and all seven piled up at the
-            // bottom end of the band, so the rev counter showed no numbers at all.
             val label = ticks[index]
             val t = valueToT(label.toFloat() * tickScale, maxValue)
             val outer = pathPoint(out, t)
@@ -985,15 +982,18 @@ class SportClusterView @JvmOverloads constructor(
             stroke.color = 0x88FFFFFF.toInt()
             stroke.strokeWidth = 1.4f
             canvas.drawLine(tickFrom.x, tickFrom.y, tickTo.x, tickTo.y, stroke)
-            val labelAt = lerp(outer, inner, 0.42f)
             val amount = pulseAmount(pulses.getOrElse(index) { NEVER })
-            text.textSize = 15f * (1f + PULSE_GROW * amount)
-            text.color = F1.blend(0xFFAAB3BF.toInt(), pulseNeon, amount)
-            val metrics = text.fontMetrics
-            canvas.drawText(label, labelAt.x, labelAt.y - (metrics.ascent + metrics.descent) / 2f, text)
+            if (amount <= 0.01f) {
+                val tLabel = t.coerceIn(0.035f, 0.965f)
+                val labelAt = lerp(pathPoint(out, tLabel), pathPoint(inn, tLabel), 0.45f)
+                text.textSize = 22f
+                text.color = 0xFFDCE3EC.toInt()
+                val metrics = text.fontMetrics
+                canvas.drawText(label, labelAt.x, labelAt.y - (metrics.ascent + metrics.descent) / 2f, text)
+            }
         }
-        text.color = 0xFFAAB3BF.toInt()
-        text.textSize = 15f
+        text.color = 0xFFDCE3EC.toInt()
+        text.textSize = 22f
 
         // The needle: a soft neon blade clipped to the ribbon, from 3% to 72% of the band. Each
         // layer fades out towards the inner end (a LinearGradient from bright to fully
@@ -1002,8 +1002,8 @@ class SportClusterView @JvmOverloads constructor(
         if (ratio > 0.001f) {
             val outer = pathPoint(out, ratio)
             val inner = pathPoint(inn, ratio)
-            val from = lerp(outer, inner, 0.02f)
-            val to = lerp(outer, inner, 0.80f)
+            val from = outer
+            val to = inner
             canvas.save()
             canvas.clipPath(whole)
 
@@ -1026,6 +1026,27 @@ class SportClusterView @JvmOverloads constructor(
             canvas.drawCircle(from.x, from.y, 16f, fill)
             canvas.restore()
         }
+
+        // Pulsing tick numbers sit ABOVE the lightsabre blade so the scale-up glow isn't covered.
+        text.typeface = orbitronBold
+        text.letterSpacing = 0.02f
+        text.textSkewX = F1.SKEW
+        text.textAlign = Paint.Align.CENTER
+        for (index in ticks.indices) {
+            val amount = pulseAmount(pulses.getOrElse(index) { NEVER })
+            if (amount > 0.01f) {
+                val label = ticks[index]
+                val t = valueToT(label.toFloat() * tickScale, maxValue)
+                val tLabel = t.coerceIn(0.035f, 0.965f)
+                val labelAt = lerp(pathPoint(out, tLabel), pathPoint(inn, tLabel), 0.45f)
+                text.textSize = 22f * (1f + PULSE_GROW * amount)
+                text.color = F1.blend(0xFFDCE3EC.toInt(), pulseNeon, amount)
+                val metrics = text.fontMetrics
+                canvas.drawText(label, labelAt.x, labelAt.y - (metrics.ascent + metrics.descent) / 2f, text)
+            }
+        }
+        text.color = 0xFFDCE3EC.toInt()
+        text.textSize = 22f
     }
 
     /**
@@ -1045,7 +1066,7 @@ class SportClusterView @JvmOverloads constructor(
         stroke.shader = LinearGradient(
             from.x, from.y, to.x, to.y,
             intArrayOf(color, color, faded),
-            floatArrayOf(0f, 0.72f, 1f),
+            floatArrayOf(0f, 0.85f, 1f),
             Shader.TileMode.CLAMP
         )
         stroke.strokeWidth = width
@@ -1268,28 +1289,30 @@ class SportClusterView @JvmOverloads constructor(
         val b = HEADER_B
         angledCard(canvas, l, t, r, b, 0x5537EB96, 0xF0081013.toInt())
 
+        val headerY = t + 26f
+        val headerX = l + (b - headerY) * SKEW_RATIO + 14f
         text.typeface = orbitronBold
-        text.textSize = 16f
-        text.letterSpacing = 0.18f
+        text.textSize = 15f
+        text.letterSpacing = 0.16f
         text.textSkewX = F1.SKEW
         text.textAlign = Paint.Align.LEFT
         text.color = TPMS_GREEN
-        canvas.drawText("TPMS", l + 18f, t + 26f, text)
+        canvas.drawText("TPMS", headerX, headerY, text)
         val titleWidth = text.measureText("TPMS")
         text.textSize = 10.5f
         text.letterSpacing = 0.10f
         text.color = MUTED
-        canvas.drawText(" / TIRE PRESSURE", l + 18f + titleWidth, t + 26f, text)
+        canvas.drawText(" / TIRE PRESSURE", headerX + titleWidth, headerY, text)
 
-        val imageTop = t + 34f
-        val imageBottom = b - 10f
+        val imageTop = t + 36f
+        val imageBottom = b - 12f
         val image = tpmsXray
         var imageLeft = 0f
         var imageRight = 0f
         if (image != null && image.height > 0) {
             val height = imageBottom - imageTop
             val width = height * image.width / image.height
-            val cx = (l + r) / 2f
+            val cx = (l + r) / 2f + (b - (imageTop + imageBottom) / 2f) * SKEW_RATIO
             imageLeft = cx - width / 2f
             imageRight = cx + width / 2f
             bitmapPaint.alpha = 225
@@ -1301,10 +1324,12 @@ class SportClusterView @JvmOverloads constructor(
         // The readouts: two on each side, front pair left, rear pair right. The card leans, so
         // each row's padding is taken at that row's own height — the same trick the six cells use.
         val topLabel = t + 46f
-        val bottomLabel = t + 118f
+        val bottomLabel = t + 112f
         fun edgeX(baseline: Float, left: Boolean): Float {
-            val lean = (b - baseline) * SKEW_RATIO
-            return if (left) l + lean + 12f else r + lean - 12f
+            // Left column's widest/lowest edge is at baseline+39; right column's top edge is at baseline.
+            val refY = if (left) baseline else baseline + 24f
+            val lean = (b - refY) * SKEW_RATIO
+            return if (left) l + lean + 16f else r + lean - 16f
         }
         tireBlock(canvas, reading.tpms.fr, "FR", true, edgeX(topLabel, true), topLabel)
         tireBlock(canvas, reading.tpms.fl, "FL", true, edgeX(bottomLabel, true), bottomLabel)
@@ -1364,16 +1389,16 @@ class SportClusterView @JvmOverloads constructor(
         canvas.drawText(name, x, labelBaseline, text)
 
         val bar = tire.bar
-        val value = bar?.let { "%.1f".format(it) } ?: "--"
+        val value = bar?.let { kotlin.math.round(it * 14.5038f).toInt().toString() } ?: "--"
         val valueBaseline = labelBaseline + 24f
         text.textSize = 22f
         text.letterSpacing = 0f
         text.color = tireColor(bar)
         val valueWidth = text.measureText(value)
         text.textSize = 10f
-        val unitWidth = text.measureText("bar")
+        val unitWidth = text.measureText("psi")
         // The number and its unit are one block, so the unit always follows the number outwards
-        // from the card's edge — `2.5 bar`, never `bar 2.5`.
+        // from the card's edge — `36 psi`, never `psi 36`.
         val block = valueWidth + 3f + unitWidth
         val startX = if (left) x else x - block
         text.textSize = 22f
@@ -1382,7 +1407,7 @@ class SportClusterView @JvmOverloads constructor(
         canvas.drawText(value, startX, valueBaseline, text)
         text.textSize = 10f
         text.color = MUTED
-        canvas.drawText("bar", startX + valueWidth + 3f, valueBaseline - 1f, text)
+        canvas.drawText("psi", startX + valueWidth + 3f, valueBaseline - 1f, text)
 
         text.textAlign = align
         text.textSize = 10f
