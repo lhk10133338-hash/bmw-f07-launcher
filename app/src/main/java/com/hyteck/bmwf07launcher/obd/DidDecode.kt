@@ -159,3 +159,34 @@ internal fun decodeFuelLevel4034(data: IntArray): Int? {
     }
     return (data[0] and 0xFF).takeIf { it in 0..100 }
 }
+
+/**
+ * v5.11 — `22 6000` on the ZF 8HP's own `7E1` header: transmission oil temperature as
+ * `data[0] - 40` °C, the offset form every compact BMW temperature byte uses.
+ *
+ * A `00` is refused. It is what a module answers for a DID it does not hold — and `0 - 40` is a
+ * perfectly plausible `-40 °C`, which is how a gearbox that holds no value at that address put a
+ * `-40 °C` on the cluster (2026-12-05). The answer itself is not lost: the probe records it in
+ * [ProbeFinding] so the settings screen can show `EGS 7E1 6000 × 00`, which is what says whether
+ * the DID or the route is the problem.
+ */
+internal fun decodeAtf6000(data: IntArray): Int? {
+    if (data.isEmpty()) return null
+    if (data[0] == 0) return null
+    return (data[0] - 40).takeIf { it in -40..180 }
+}
+
+/**
+ * The E-series gearbox oil temperature (`22 4650`, `22 DA12`): `A * 0.75 - 48`, with the plain
+ * `A - 40` offset as the fallback for a firmware that answers the same DID with one byte.
+ *
+ * v5.11: a `00` is refused here too — same reason as [decodeAtf6000], the offset fallback would
+ * turn it into a `-40 °C` that no gearbox is at.
+ */
+internal fun decodeAtfEseries(data: IntArray): Int? {
+    if (data.isEmpty()) return null
+    if (data[0] == 0) return null
+    val scaled = (data[0] * 0.75 - 48).toInt()
+    if (scaled in -40..180) return scaled
+    return (data[0] - 40).takeIf { it in -40..180 }
+}

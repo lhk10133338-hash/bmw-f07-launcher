@@ -210,6 +210,37 @@ class ObdManager private constructor(context: Context) {
     var lastDidScanSummary: String = ""
         private set
 
+    /**
+     * v5.11 (2026-12-05) — what this session's probe has taken, and the answers it refused.
+     *
+     * The user's *"`ATF -40°C`"* and *"기어가 `N`에서 안 넘어간다"* both came from an answer nobody
+     * could see: the decoded number was all the screen showed, so a `00` from a DID that holds no
+     * value was indistinguishable from a real reading. Each entry keeps the route, the DID and the
+     * bytes it answered with ([ProbeFinding]), and the settings screen pins the block above the
+     * log so it can be read without scrolling. Cleared on every new connection.
+     */
+    @Volatile
+    private var probeFindings: List<ProbeFinding> = emptyList()
+
+    /** v5.11 — the `4034` answer exactly as the DDE sent it, for the same fixed box. */
+    @Volatile
+    private var fuelRawHex: String? = null
+
+    /** The percentage this session's `4034` answer decodes to, beside [fuelRawHex]. */
+    @Volatile
+    private var fuelRawPct: Int? = null
+
+    /**
+     * The settings screen's fixed probe block: what this session took, and from which answer.
+     *
+     * Empty until the probe has something to report, so the screen can leave it out rather than
+     * paint a heading with nothing under it.
+     */
+    fun probeSummaryText(): String {
+        val fuel = fuelRawHex?.let { hex -> fuelRawPct?.let { "$hex ($it%)" } ?: hex }
+        return ProbeSummary.text(probeFindings, fuel)
+    }
+
     /** A probe candidate whose answer has already been written to the log, so each is logged once. */
     private val probeNotesLogged = HashSet<String>()
 
@@ -531,6 +562,9 @@ class ObdManager private constructor(context: Context) {
         mafPlan = null
         fuelPlan = null
         fuelRawLogged = false
+        fuelRawHex = null
+        fuelRawPct = null
+        probeFindings = emptyList()
         tpmsPlan = null
         tpmsCursor = 0
         tpmsExhaustedLogged = false
@@ -888,10 +922,38 @@ class ObdManager private constructor(context: Context) {
             }
             return
         }
-        val first = candidate.decode(data) ?: return
-        // v5.10 — the fuel DID's own bytes, once a session: which scale the cluster's 69 % is read
-        // with cannot be decided from the decoded figure (see [logFuelRaw]).
+        // v5.11 — the fuel DID's own bytes are taken before the decode, so a `4034` that answers
+        // something the fuel reader refuses still ends up in the fixed box (`연료 4034 raw: …`).
         if (candidate.did == 0x4034) logFuelRaw(data)
+        val first = candidate.decode(data)
+        if (first == null) {
+            // v5.11 — an answer the decoder refused is a finding of its own: the `00` behind the
+            // `-40 °C` ATF and the `N` that never left is exactly this case (see [ProbeFinding]).
+            if (data.isNotEmpty() && data[0] == 0 && candidate.did in ATF_DIDS) {
+                recordFinding(
+                    ProbeFinding(
+                        probe.name, candidate.route.label, candidate.did, hexOf(data),
+                        null, adopted = false, note = "0x00 → -40°C, 무효"
+                    )
+                )
+                if (probeNotesLogged.add("ZERO ${candidate.tag}")) {
+                    ObdLog.add(
+                        "${probe.name} · ${candidate.tag} ← ${hexOf(data)} · " +
+                            "0x00은 -40°C로 읽히지만 온도가 아니므로 건너뜁니다"
+                    )
+                }
+            } else if (probeFindings.none { it.name == probe.name }) {
+                recordFinding(
+                    ProbeFinding(
+                        probe.name, candidate.route.label, candidate.did, hexOf(data),
+                        null, adopted = false, note = "값 해석 불가"
+                    )
+                )
+            }
+            return
+        }
+        var settled = first
+        var verdict = ""
         if (probe.tolerance > NO_CONFIRM) {
             val again = session.readDid(candidate.route, candidate.did, PROBE_TIMEOUT) ?: return
             val second = candidate.decode(again) ?: return
@@ -899,10 +961,18 @@ class ObdManager private constructor(context: Context) {
                 ObdLog.add("${probe.name} · ${candidate.tag} 값이 흔들립니다 ($first/$second) — 건너뜁니다")
                 return
             }
+            settled = second
+            verdict = "2회 확인"
             ObdLog.add("${probe.name} · ${candidate.tag} = $second (2회 확인)")
         } else {
             ObdLog.add("${probe.name} · ${candidate.tag} = $first")
         }
+        recordFinding(
+            ProbeFinding(
+                probe.name, candidate.route.label, candidate.did, hexOf(data),
+                settled, adopted = true, note = verdict
+            )
+        )
         when (probe.name) {
             "ENG OIL" -> oilPlan = candidate
             "ATF" -> atfPlan = candidate
@@ -1002,7 +1072,7 @@ class ObdManager private constructor(context: Context) {
         0x403B -> decodeByteGrams(data)
         0x4500 -> decodeTorque(data)
         0x4077 -> decodeMafKgPerHour(data)
-        0xDA12 -> decodeAtf(data)
+        0xDA12 -> decodeAtfEseries(data)
         // v5.10 — the EGS's own `6000`/`600C` on `7E1`. Both bytes are read before the E-series
         // family readers, because those would take the same byte and scale it another way.
         0x6000 -> decodeAtf6000(data)
@@ -1012,7 +1082,7 @@ class ObdManager private constructor(context: Context) {
         // its scale is its own, so it is read before the E-series `5824` reader below.
         0x4034 -> decodeFuelLevel4034(data)
         in OIL_DIDS -> decodeTemperature(data)
-        in ATF_DIDS -> decodeAtf(data)
+        in ATF_DIDS -> decodeAtfEseries(data)
         in GEAR_DIDS -> decodeGear(data)
         in DPF_SOOT_DIDS -> decodeSoot(data)
         in DPF_TEMP_DIDS -> decodeFilterTemperature(data)
@@ -1101,17 +1171,6 @@ class ObdManager private constructor(context: Context) {
     }
 
     /**
-     * The EGS writes its oil temperature as `A * 0.75 - 48`; the offset form is the fallback for a
-     * firmware that answers the same DID with a plain byte.
-     */
-    private fun decodeAtf(data: IntArray): Int? {
-        if (data.isEmpty()) return null
-        val scaled = (data[0] * 0.75 - 48).toInt()
-        if (scaled in -40..180) return scaled
-        return (data[0] - 40).takeIf { it in -40..180 }
-    }
-
-    /**
      * A temperature byte: BMW's DDE writes most of them as `A - 40`, the climate and cluster blocks
      * as tenths of a kelvin. Both conventions are tried, and both must land inside the range of a
      * working engine or gearbox oil.
@@ -1125,17 +1184,6 @@ class ObdManager private constructor(context: Context) {
             if (kelvin in -40.0..170.0) return kelvin.toInt()
         }
         return null
-    }
-
-    /**
-     * v5.10 — `22 6000` on the ZF 8HP's `7E1` header: transmission oil temperature as
-     * `data[0] - 40` °C, the offset form every compact BMW temperature byte uses. The E-series
-     * `0.75x - 48` scale is not tried here: this DID is documented as the offset one, and a byte
-     * read with the wrong scale is a plausible-looking lie (`90` → `50 °C` vs `19 °C`).
-     */
-    private fun decodeAtf6000(data: IntArray): Int? {
-        if (data.isEmpty()) return null
-        return (data[0] - 40).takeIf { it in -40..180 }
     }
 
     /**
@@ -1186,9 +1234,22 @@ class ObdManager private constructor(context: Context) {
      * the same answer every few seconds and the log is for the diagnosis, not for the drive.
      */
     private fun logFuelRaw(raw: IntArray) {
+        fuelRawHex = hexOf(raw)
+        fuelRawPct = decodeFuelLevel4034(raw)
         if (fuelRawLogged) return
         fuelRawLogged = true
-        ObdLog.add("연료 4034 raw: " + raw.joinToString(" ") { "%02X".format(it) })
+        ObdLog.add("연료 4034 raw: " + hexOf(raw))
+    }
+
+    /** `5A` / `45 00` — the bytes of one answer, the way every log line prints them. */
+    private fun hexOf(data: IntArray): String = data.joinToString(" ") { "%02X".format(it) }
+
+    /**
+     * Keeps one finding per value of this session's probe (v5.11): a later candidate that answers
+     * replaces the earlier one, and the block keeps the probe's own order when it is printed.
+     */
+    private fun recordFinding(finding: ProbeFinding) {
+        probeFindings = probeFindings.filterNot { it.name == finding.name } + finding
     }
 
     /** One read through a probed route, or null when the module stops answering (bus asleep). */

@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.provider.Settings as AndroidSettings
 import android.widget.EditText
@@ -161,8 +162,13 @@ class SettingsActivity : ScaledActivity() {
 
     /** The DID scan's own box, kept out of the ring so it cannot be pushed away (v5.8). */
     private fun didScanResultText(): String {
-        val summary = ObdManager.get(this).lastDidScanSummary
-        return if (summary.isBlank()) "마지막 DID 스캔 결과: 아직 없음" else summary
+        val manager = ObdManager.get(this)
+        val summary = manager.lastDidScanSummary.ifBlank { "마지막 DID 스캔 결과: 아직 없음" }
+        // v5.11: what this session's probe took, with the DID and the bytes each value came from —
+        // the `ATF`/`GEAR` figure beside the answer that produced it, in the same pinned box, so
+        // the log does not have to be scrolled at all to see it.
+        val probe = manager.probeSummaryText()
+        return if (probe.isBlank()) summary else "$summary\n\n$probe"
     }
 
     /** Set while the "모든 파일 접근" settings screen is in front, so its return opens the browser. */
@@ -234,6 +240,11 @@ class SettingsActivity : ScaledActivity() {
             updateObdUi(ObdManager.get(this).statusNow())
             mainHandler.removeCallbacks(obdLogTick)
             mainHandler.post(obdLogTick)
+            // v5.11: this screen opens at the newest line, so the last thing the car said is in
+            // view without a drag — the old code only followed new lines and started at the top.
+            if (logPinned) {
+                binding.obdLogScroll.post { binding.obdLogScroll.fullScroll(View.FOCUS_DOWN) }
+            }
         }
         // v4.3: back from the "모든 파일 접근" screen — open the browser the user was after.
         if (waitingStorageReturn) {
@@ -1039,6 +1050,25 @@ class SettingsActivity : ScaledActivity() {
         lastLogText = ObdLog.snapshot().takeLast(LOG_LINES).joinToString("\n")
         binding.tvObdLog.text = lastLogText
         binding.tvDidScanResult.text = didScanResultText()
+
+        // v5.11: the log window opens at its bottom. The text was laid out at build time, so the
+        // scroll is posted — by then the box has a height and the last line is reachable.
+        binding.obdLogScroll.post { binding.obdLogScroll.fullScroll(View.FOCUS_DOWN) }
+
+        // v5.11 (2026-12-05): the user's *"로그 창을 위로 못 올린다 / 안 내려간다"*. This screen is
+        // one ScrollView, and the log box is another one inside it: every drag inside the box was
+        // claimed by the outer scroll, so the inner one never moved. While the finger is in the
+        // box the outer scroll is told not to intercept, and the release gives it back.
+        binding.obdLogScroll.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            false
+        }
 
         // v5.8: the log box decides for itself whether to keep following new lines. The child's
         // bottom is the whole text's height, so "at the bottom" is scrollY + height reaching it

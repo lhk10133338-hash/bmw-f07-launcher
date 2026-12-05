@@ -25,8 +25,8 @@ android {
         applicationId = "com.hyteck.bmwf07launcher"
         minSdk = 26
         targetSdk = 34
-        versionCode = 41
-        versionName = "5.10"
+        versionCode = 42
+        versionName = "5.11"
     }
 
     /**
