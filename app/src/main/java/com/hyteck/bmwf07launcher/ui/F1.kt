@@ -32,6 +32,12 @@ internal object F1 {
     /** Where each of [STOPS] sits on the scale (0..1) — the stops are not evenly spaced. */
     val STOP_POSITIONS = floatArrayOf(0f, 0.14f, 0.28f, 0.42f, 0.56f, 0.72f, 0.86f, 1f)
 
+    /** Speed ribbon (0..260 km/h): enters orange at 80 km/h (0.31) and red by 117 km/h (0.45). */
+    val SPEED_STOP_POSITIONS = floatArrayOf(0f, 0.07f, 0.14f, 0.20f, 0.25f, 0.31f, 0.45f, 1f)
+
+    /** RPM ribbon (0..5500 rpm): enters orange at 2,500 rpm (0.45) and red by 3,300 rpm (0.60). */
+    val RPM_STOP_POSITIONS = floatArrayOf(0f, 0.10f, 0.20f, 0.29f, 0.37f, 0.45f, 0.60f, 1f)
+
     /**
      * The forward lean of every label and number (the user's `textSkewX` request of 2026-12-04):
      * the sport face reads as an M gauge instead of a system font.
@@ -44,12 +50,12 @@ internal object F1 {
      * The stops sit where [STOP_POSITIONS] puts them, not at a fixed step, so the tint moves with
      * the reading the way the spectrum above was laid out.
      */
-    fun gradient(t: Float): Int {
+    fun gradient(t: Float, positions: FloatArray = STOP_POSITIONS): Int {
         val clamped = t.coerceIn(0f, 1f)
         var index = 0
-        while (index < STOP_POSITIONS.size - 2 && clamped > STOP_POSITIONS[index + 1]) index++
-        val span = STOP_POSITIONS[index + 1] - STOP_POSITIONS[index]
-        val local = if (span <= 0f) 0f else (clamped - STOP_POSITIONS[index]) / span
+        while (index < positions.size - 2 && clamped > positions[index + 1]) index++
+        val span = positions[index + 1] - positions[index]
+        val local = if (span <= 0f) 0f else (clamped - positions[index]) / span
         return blend(STOPS[index], STOPS[index + 1], local)
     }
 

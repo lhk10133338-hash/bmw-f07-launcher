@@ -851,7 +851,7 @@ class SportClusterView @JvmOverloads constructor(
             canvas,
             SPEED_OUTER,
             SPEED_INNER,
-            ratio, SPEED_COLORS, SPEED_TICKS, SPEED_MAX, speedPulseAt, 1f,
+            ratio, SPEED_COLORS, F1.SPEED_STOP_POSITIONS, SPEED_TICKS, SPEED_MAX, speedPulseAt, 1f,
             0xFF6FE8FF.toInt()
         )
 
@@ -880,7 +880,7 @@ class SportClusterView @JvmOverloads constructor(
             canvas,
             RPM_OUTER,
             RPM_INNER,
-            ratio, RPM_COLORS, RPM_TICKS, RPM_MAX, rpmPulseAt, RPM_TICK_SCALE,
+            ratio, RPM_COLORS, F1.RPM_STOP_POSITIONS, RPM_TICKS, RPM_MAX, rpmPulseAt, RPM_TICK_SCALE,
             0xFFFF6A5A.toInt()
         )
 
@@ -951,6 +951,7 @@ class SportClusterView @JvmOverloads constructor(
         inn: Array<PointF>,
         ratio: Float,
         colors: IntArray,
+        positions: FloatArray,
         ticks: Array<String>,
         maxValue: Float,
         pulses: LongArray,
@@ -967,7 +968,7 @@ class SportClusterView @JvmOverloads constructor(
             val from = pathPoint(out, 0f)
             val to = pathPoint(out, 1f)
             fill.shader = LinearGradient(
-                from.x, from.y, to.x, to.y, colors, F1.STOP_POSITIONS, Shader.TileMode.CLAMP
+                from.x, from.y, to.x, to.y, colors, positions, Shader.TileMode.CLAMP
             )
             canvas.drawPath(lit, fill)
             fill.shader = null
