@@ -4,7 +4,6 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -222,15 +221,16 @@ class SportClusterView @JvmOverloads constructor(
         internal const val MAX_POLL_S = 0.90f
 
         /**
-         * `smoothTime = emaPollSec × 0.25` — the spring arrives well inside one poll interval.
+         * `smoothTime = emaPollSec × 0.20` — the spring arrives well inside one poll interval.
          *
          * v5.12 fitted the spring to the whole poll (0.85 × 0.45 s), so a new reading took ~1.15 s
          * to reach 95 % of the change. The user's report of 2026-12-06 — *"너무 느리게 올라갔다
          * 내려옴"* — is exactly that: the car moved, the needle took more than a second to say so.
-         * At 0.25 the same spring settles in about 0.34 s: still one S-curve from rest, with no
-         * overshoot and no step, but the sweep is over before the driver can watch it lag.
+         * v5.13 brought it to 0.25 (95 % in ~0.27 s); v5.14 takes it to 0.20 — 95 % in ~0.21 s —
+         * because the needle still looked a touch behind the car. It is the same spring and the
+         * same S-curve, only stiffer: no overshoot, no step, nothing that jumps.
          */
-        internal const val POLL_SMOOTH_FACTOR = 0.25f
+        internal const val POLL_SMOOTH_FACTOR = 0.20f
 
         /** How much of each new interval the average takes: three tenths, so a few readings set it. */
         private const val POLL_EMA = 0.3f
@@ -244,7 +244,7 @@ class SportClusterView @JvmOverloads constructor(
          *
          * `omega = 2 / smoothTime`, with `smoothTime = pollSec × [POLL_SMOOTH_FACTOR]`: a
          * critically damped spring reaches ~95 % of a step in about three `smoothTime`s, which at
-         * v5.13's 0.25 is ~0.34 s for the 0.45 s poll this car answers at — comfortably inside the
+         * v5.14's 0.20 is ~0.21 s for the 0.45 s poll this car answers at — well inside the
          * interval it is chasing, so the needle is on the value before the next reading lands.
          * Extracted so [NeedleSmoothnessTest] can hold it without a screen.
          */
@@ -506,10 +506,14 @@ class SportClusterView @JvmOverloads constructor(
 
     init {
         setWillNotDraw(false)
-        // The needle's glow uses a BlurMaskFilter, which a hardware canvas silently ignores; the
-        // cluster is a mostly static screen (it repaints on a reading, a tick pulse or a 340/450 ms
-        // animation), so drawing it in software is cheap and the glow is real on the unit.
-        setLayerType(LAYER_TYPE_SOFTWARE, null)
+        // v5.14 (2026-12-06) — the view draws on the GPU.
+        //
+        // v5.13 and earlier forced LAYER_TYPE_SOFTWARE so the needle's BlurMaskFilter glow would
+        // survive, because a hardware canvas ignores a mask filter. The cost was the whole
+        // 2560×720 cluster rasterised on the car unit's CPU on every frame of a needle sweep or a
+        // tick pulse — which is exactly where the frames were being lost. Every glow is now drawn
+        // as stacked translucent strokes (see [blade] and [drawShiftLights]), which a hardware
+        // canvas renders as cheap geometry, so the layer type is left at the default.
         setBackgroundColor(0xFF05070A.toInt())
         rail.selected = ModeRail.Item.CAR
         rail.onPick = { item -> onRailPick?.invoke(item) }
@@ -940,15 +944,17 @@ class SportClusterView @JvmOverloads constructor(
             if (lit && !(blinkOff && threshold >= SHIFT_RED_RPM)) {
                 // Three layers make the LED look lit: a wide halo that spills out of the capsule,
                 // a strong glow around the sliver, and a bright near-white core.
-                fill.color = color and 0x3FFFFFFF
-                fill.maskFilter = BlurMaskFilter(12f, BlurMaskFilter.Blur.NORMAL)
-                rect.set(x - 7f, top - 7f, x + cellW + 7f, top + height + 7f)
+                //
+                // v5.14 — the halo and the glow were two BlurMaskFilters, which only exist on a
+                // software canvas. They are now two translucent rectangles that grow further out
+                // with each step, the same light falling off in three visible bands; the GPU
+                // draws them as plain fills.
+                fill.color = color and 0x22FFFFFF
+                rect.set(x - 10f, top - 10f, x + cellW + 10f, top + height + 10f)
                 canvas.drawRect(rect, fill)
-                fill.color = color and 0xAAFFFFFF.toInt()
-                fill.maskFilter = BlurMaskFilter(5f, BlurMaskFilter.Blur.NORMAL)
-                rect.set(x - 2f, top - 2f, x + cellW + 2f, top + height + 2f)
+                fill.color = color and 0x55FFFFFF
+                rect.set(x - 3f, top - 3f, x + cellW + 3f, top + height + 3f)
                 canvas.drawRect(rect, fill)
-                fill.maskFilter = null
                 fill.color = color
                 canvas.drawRoundRect(x, top, x + cellW, top + height, 2.5f, 2.5f, fill)
                 fill.color = F1.blend(color, 0xFFFFFFFF.toInt(), 0.55f)
@@ -963,7 +969,6 @@ class SportClusterView @JvmOverloads constructor(
                 canvas.drawRoundRect(x, top, x + cellW, top + height, 2.5f, 2.5f, fill)
             }
         }
-        fill.maskFilter = null
         if (redLine) {
             removeCallbacks(blinkTick)
             postDelayed(blinkTick, SHIFT_BLINK_MS / 2)
@@ -1192,15 +1197,14 @@ class SportClusterView @JvmOverloads constructor(
             //    lightsabre that read clearly on that darker band drowned in it — so the three
             //    layers keep the v5.0 geometry (same from/to, same clip, same length) and are
             //    strengthened in colour, opacity and width instead.
-            blade(canvas, from, to, 0xE6FF001A.toInt(), 52f, 18f)
+            blade(canvas, from, to, 0xE6FF001A.toInt(), 52f)
             // 2) the red-coral light inside it
-            blade(canvas, from, to, 0xFFFF3344.toInt(), 24f, 7f)
-            // 3) the white core — thin, nearly opaque, only a touch of blur, so the red never
-            //    swallows it
-            blade(canvas, from, to, 0xFFFFFFFF.toInt(), 9f, 1.5f)
+            blade(canvas, from, to, 0xFFFF3344.toInt(), 24f)
+            // 3) the white core — thin, nearly opaque, so the red never swallows it
+            blade(canvas, from, to, 0xFFFFFFFF.toInt(), 9f)
 
             stroke.shader = null
-            stroke.maskFilter = null
+            stroke.alpha = 255
             fill.shader = null
             fill.color = 0x66FF2238
             canvas.drawCircle(from.x, from.y, 16f, fill)
@@ -1230,8 +1234,16 @@ class SportClusterView @JvmOverloads constructor(
     }
 
     /**
-     * One layer of the needle: a line from [from] to [to] in [color], softened by a blur of [blur]
-     * px.
+     * One layer of the needle: a line from [from] to [to] in [color] with [width] px of core, its
+     * light falling off over two more strokes round it.
+     *
+     * v5.14 (2026-12-06) — the softening was a BlurMaskFilter on a software layer until v5.13,
+     * which meant the whole cluster was rasterised on the CPU every frame. A hardware canvas
+     * ignores a mask filter, so the fall-off is drawn instead: the same line twice more before the
+     * core, each wider and fainter (1.35× at 40 % of the colour's alpha, then 1.9× at 16 %). Two
+     * extra strokes cost nothing on the GPU, and the pair gives the core the same soft edge the
+     * blur did — the sabre's own two cores (the 24 px red-coral inside the 52 px red, and the 9 px
+     * white inside that) are unchanged, because each is still one [blade] call at its own colour.
      *
      * v5.5 (2026-12-04): the line, its length, its angle and the ribbon clip are the v5.0 ones to
      * the pixel; what changed is how the light falls along it. The original gradient ran straight
@@ -1241,7 +1253,7 @@ class SportClusterView @JvmOverloads constructor(
      * only the last quarter fades out — a light sabre whose whole length is visible, with a soft
      * tip where it dies into the band.
      */
-    private fun blade(canvas: Canvas, from: PointF, to: PointF, color: Int, width: Float, blur: Float) {
+    private fun blade(canvas: Canvas, from: PointF, to: PointF, color: Int, width: Float) {
         val faded = color and 0x00FFFFFF
         stroke.shader = LinearGradient(
             from.x, from.y, to.x, to.y,
@@ -1249,10 +1261,19 @@ class SportClusterView @JvmOverloads constructor(
             floatArrayOf(0f, 0.85f, 1f),
             Shader.TileMode.CLAMP
         )
-        stroke.strokeWidth = width
-        stroke.maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
+        val alpha = (color ushr 24) and 0xFF
+        // The glow: two wider, fainter copies of the same line under the core.
+        stroke.strokeWidth = width * 1.9f
+        stroke.alpha = (alpha * 0.16f).toInt()
         canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
-        stroke.maskFilter = null
+        stroke.strokeWidth = width * 1.35f
+        stroke.alpha = (alpha * 0.40f).toInt()
+        canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
+        // The core, at the colour and opacity the caller asked for.
+        stroke.strokeWidth = width
+        stroke.alpha = alpha
+        canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
+        stroke.alpha = 255
         stroke.shader = null
     }
 

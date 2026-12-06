@@ -190,6 +190,49 @@ internal fun decodeAtf6000(data: IntArray): Int? {
  * answer keeps the E-series `0.75x - 48` byte. `00 00` is still no value at all, and a 16-bit
  * value outside a gearbox's range is refused rather than folded back onto its high byte.
  */
+/**
+ * v5.14 (2026-12-06) — `22 4023`, the first engine oil temperature the car's own dump found.
+ *
+ * With the coolant at 71 °C and the ATF at 46~47 °C, the `응답 DID 값 읽기` run answered
+ * `7DF 4023 = 6A 80 59` and `7DF 4050 = 26 6D 06`. On the `A - 40` scale every compact BMW
+ * temperature byte uses, `4023`'s first byte is `0x6A - 40` = 66 °C and `4050`'s second is
+ * `0x6D - 40` = 69 °C: two oil-warm figures six degrees apart, right beside the coolant's own,
+ * which is what the engine's oil reads a few minutes after a cold start. The byte each DID keeps
+ * its value in differs, so each has its own reader; anything outside `-40..160 °C` is refused.
+ */
+internal fun decodeOil4023(data: IntArray): Int? {
+    if (data.isEmpty()) return null
+    return ((data[0] and 0xFF) - 40).takeIf { it in -40..160 }
+}
+
+/** `22 4050`, the second oil temperature — its second byte, same `A - 40` scale. */
+internal fun decodeOil4050(data: IntArray): Int? {
+    if (data.size < 2) return null
+    return ((data[1] and 0xFF) - 40).takeIf { it in -40..160 }
+}
+
+/** `22 4008`'s `BF` — the selector is in D; the DID carries no gear number. */
+internal const val GEAR4008_DRIVE = -1
+
+/**
+ * v5.14 (2026-12-06) — `22 4008` on the ZF 8HP's own `7E1`: the selector position.
+ *
+ * It is the one DID that followed the selector in the car's dump: `7E1 4008 = 22 7F 22` in P
+ * became `22 BF 22` in D (`4009` moved with it, `01 7F 22` → `01 BF 22`). The second byte is
+ * therefore `7F` for P/N (`0`) and `BF` for D ([GEAR4008_DRIVE]); every other value is refused
+ * rather than guessed at, and the raw bytes stay in [ProbeSummary] so the next dump on the road can
+ * say whether the rest of the byte moves with the gear — which is what would turn this into a real
+ * gear figure.
+ */
+internal fun decodeGear4008(data: IntArray): Int? {
+    if (data.size < 2) return null
+    return when (data[1] and 0xFF) {
+        0x7F -> 0
+        0xBF -> GEAR4008_DRIVE
+        else -> null
+    }
+}
+
 internal fun decodeAtfEseries(data: IntArray): Int? {
     if (data.isEmpty()) return null
     if (data.size >= 2) {

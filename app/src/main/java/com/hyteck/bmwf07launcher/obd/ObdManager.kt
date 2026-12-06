@@ -825,6 +825,10 @@ class ObdManager private constructor(context: Context) {
         // They are asked one per [TPMS_PROBE_EVERY_ROUNDS] rounds and **only while the car is
         // standing**: at the boot that is every stop, and on the motorway the speedo never waits
         // a third of a second for a DID nobody needs at 100 km/h.
+        //
+        // v5.14 — [TPMS_CANDIDATES] is empty, so this branch never runs: every route the unit can
+        // address came back `NO DATA` / `7F 22 22` (see the list's own note). The code is kept as
+        // the one place a working candidate would be tried from.
         if (probeQueue.isEmpty() && tpmsPlan == null &&
             tpmsCursor < TPMS_CANDIDATES.size && !tpmsExhaustedLogged &&
             round % TPMS_PROBE_EVERY_ROUNDS == 0 && standingStill()
@@ -931,6 +935,9 @@ class ObdManager private constructor(context: Context) {
             )
         )
         ObdLog.add("7DF 방송 프로빙 시작 · 후보 ${probeQueue.sumOf { it.candidates.size }}개")
+        // v5.14 — said once per session, so the settings log answers why the tire card stays at
+        // `-- bar` instead of leaving the user to wonder whether the probe is still trying.
+        ObdLog.add("TPMS 프로빙 비활성(v5.14) · 7DF·6F1 계열 모두 응답 없음 — 타이어 카드는 -- bar 유지")
     }
 
     private fun ddeCandidates(dids: IntArray): List<DidPlan> =
@@ -1119,8 +1126,8 @@ class ObdManager private constructor(context: Context) {
     /**
      * v5.13 — the tires as one line in the pinned probe box.
      *
-     * The probe tries up to 40 RDC candidates, so keeping one finding per candidate would bury the
-     * oil and gear lines the box exists for. Instead the TPMS entry is replaced each time: it shows
+     * A working probe could try up to 40 RDC candidates (v5.14 stopped trying: the list is empty),
+     * so keeping one finding per candidate would bury the oil and gear lines the box exists for. Instead the TPMS entry is replaced each time: it shows
      * the candidate being tried and why it failed, or — once one answers — the route, the DID and the
      * four pressures that came back.
      */
@@ -1170,6 +1177,9 @@ class ObdManager private constructor(context: Context) {
         // degrees, and `4506` came back as a plain byte of °C in the F-series logs.
         0x4002, 0x4004 -> decodeQuarterCelsius(data)
         0x4506 -> decodeRawCelsius(data)
+        // v5.14 (2026-12-06) — the two engine oil bytes the car's own dump found (see [OIL_DIDS]).
+        0x4023 -> decodeOil4023(data)
+        0x4050 -> decodeOil4050(data)
         0x403B -> decodeByteGrams(data)
         0x4500 -> decodeTorque(data)
         0x4077 -> decodeMafKgPerHour(data)
@@ -1180,6 +1190,8 @@ class ObdManager private constructor(context: Context) {
         // `7DF` broadcast answered `00 00` for it, which took the gear badge to a false `N`.
         0x6000 -> decodeAtf6000(data)
         0xDA0A, 0xD031 -> decodeGear(data)
+        // v5.14 — the gearbox's `4008` names the selector position, not a gear (see [GEAR_DIDS]).
+        0x4008 -> decodeGear4008(data)
         // v5.5 — `4034` is the DDE's fuel level as the car's own DID scan on 2026-12-04 found it;
         // its scale is its own, so it is read before the E-series `5824` reader below.
         0x4034 -> decodeFuelLevel4034(data)
@@ -1423,6 +1435,14 @@ class ObdManager private constructor(context: Context) {
         val plan = gearPlan ?: return
         val raw = readPlan(session, plan) ?: return
         when (raw) {
+            // v5.14 — `22 4008` answered. It says which way the selector points and nothing more,
+            // so the badge shows `D` and [updateGearEstimate] is left free to put the gear number
+            // on it from the revs; in P/N there is no number to want.
+            GEAR4008_DRIVE -> {
+                lastGear = "D"
+                lastGearSource = "EGS"
+                lastGearEgsAt = SystemClock.elapsedRealtime()
+            }
             0 -> {
                 lastGear = "N"
                 lastGearSource = "EGS"
@@ -1554,8 +1574,11 @@ class ObdManager private constructor(context: Context) {
     private fun updateGearEstimate() {
         val egsFresh = lastGearSource == "EGS" &&
             SystemClock.elapsedRealtime() - lastGearEgsAt < GEAR_EGS_TTL_MS
-        if (egsFresh) return
-        if (lastGearSource == "EGS") {
+        // v5.14 — `22 4008` answers `D` with no gear in it, so while that answer is fresh the
+        // ratio below may write the number on it (`D` → `D6`). Any other EGS figure is a gear.
+        val positionOnly = egsFresh && lastGear == "D"
+        if (egsFresh && !positionOnly) return
+        if (lastGearSource == "EGS" && !positionOnly) {
             // The transmission stopped answering: its last gear is not the current one any more.
             lastGear = null
             lastGearSource = null
@@ -1564,9 +1587,11 @@ class ObdManager private constructor(context: Context) {
         val speed = lastSpeed ?: return
         if (speed < 1) {
             // Standing still: no ratio to read, and a gear left over from the last drive would be
-            // a lie on the bar.
-            lastGear = null
-            lastGearSource = null
+            // a lie on the bar. The gearbox's own `D`/`N` is not a guess and stays.
+            if (lastGearSource != "EGS") {
+                lastGear = null
+                lastGearSource = null
+            }
             return
         }
         if (speed < 20 || rpm < 700) return
@@ -1860,6 +1885,12 @@ class ObdManager private constructor(context: Context) {
          * came before (`5806`, `4600`, `5774`, …) stay in the list as the fallback order.
          */
         private val OIL_DIDS = intArrayOf(
+            // v5.14 (2026-12-06) — the car's own `응답 DID 값 읽기` dump found the engine oil here.
+            // With the coolant at 71 °C and the ATF at 46~47 °C, `7DF 4023` answered `6A 80 59`
+            // (`0x6A - 40` = 66 °C) and `7DF 4050` answered `26 6D 06` (`0x6D - 40` = 69 °C) —
+            // two oil-warm figures six degrees apart, right beside the coolant's own. So the two
+            // DIDs are asked before every guess in the list below.
+            0x4023, 0x4050,
             0x4402, 0x4408, 0x4001,
             // v5.4 — the rest of the F-series oil block, and the two E-series bytes the older
             // probe never reached. `403B` answering on this car says the whole 40xx block is
@@ -1875,6 +1906,12 @@ class ObdManager private constructor(context: Context) {
             0x4650, 0xDA12
         )
         private val GEAR_DIDS = intArrayOf(
+            // v5.14 (2026-12-06) — the one DID that followed the selector in the car's dump: on the
+            // gearbox's own `7E1`, `4008` read `22 7F 22` in P and `22 BF 22` in D (`4009` moved
+            // with it, `01 7F 22` → `01 BF 22`). Its second byte is read as the position — `7F`
+            // P/N, `BF` D — by [decodeGear4008]. That is a provisional reading (the DID carries no
+            // gear number), so the raw bytes stay in [ProbeSummary] for the next dump to compare.
+            0x4008,
             // v5.10 — `_AKTUELLER_GANG` was `600C` on `7E1`: one byte, `0` = P/N, `1`~`8` = D1~D8.
             // v5.12 (2026-12-06) — it is gone from the probe. The car's own `7E1` DID scan answered
             // nothing in `6000`..`60FF`, and the `7DF` fallback answered `00 00` for `600C` twice a
@@ -1897,30 +1934,21 @@ class ObdManager private constructor(context: Context) {
         private const val TPMS_PROBE_MAX_KPH = 5
 
         /**
-         * v5.5 — the RDC's tire pressures, asked on the broadcast first and then on the module's own
-         * `6F1` header, with the D-CAN extended addresses a BMW F-series RDC answers on.
+         * v5.14 (2026-12-06) — the tire probe is off, and this list is empty.
          *
-         * v5.13 (2026-12-06): the car's own probe of 2026-12-05 came back `RDC 7DF` = `7F 22 22`
-         * (the module answered the broadcast but does not hold the DID there) and `RDC 6F1` = `NO
-         * DATA` (no address byte, so the RDC never saw the request). A BMW module addressed with
-         * `ATSH 6F1` also needs its own target address — `ATCEA 60` with the answer filtered to
-         * `660` for the RDC — which is the route this unit's `Elm327` already implements for the
-         * DDE/EGS and the probe never used. The three addresses below are the RDC's own and its
-         * two neighbours in the F-series addressing table; the bare `6F1` stays last as a check.
+         * v5.5 asked the RDC's `50xx` wheel frames on the broadcast and then on the module's own
+         * `6F1` header with the three D-CAN extended addresses beside it (`6F1+60`, `6F1+48`,
+         * `6F1+10`). The car's probe of 2026-12-05 answered all of them with nothing a frame can be
+         * read from: `RDC 7DF` = `7F 22 22` (the module answers the broadcast but does not hold the
+         * DID there) and every `6F1` route = `NO DATA`. Each of those was a timeout spent inside
+         * the poll loop — forty of them a session — while the card stayed at `-- bar` either way.
          *
-         * The candidates are the `50xx` block the F-series RDC writes its wheel frames in; each
-         * answer has to read as four plausible tires (see [TireFrame.decode]).
+         * The list and its reader stay ([TireFrame] and the `50xx` frames are right, it is the
+         * route that is not): the day a dump finds the RDC's real address, filling this list in is
+         * the only change needed. Until then the tire card draws `-- bar` and the fast loop keeps
+         * its time for revs and speed.
          */
-        private val TPMS_CANDIDATES: List<TpmsPlan> = listOf(
-            Elm327.Route("RDC 7DF", Elm327.BROADCAST_HEADER),
-            Elm327.Route("RDC 6F1+60", "6F1", extendedAddress = "60", filter = "660"),
-            Elm327.Route("RDC 6F1+48", "6F1", extendedAddress = "48", filter = "648"),
-            Elm327.Route("RDC 6F1+10", "6F1", extendedAddress = "10", filter = "610"),
-            Elm327.Route("RDC 6F1", "6F1")
-        ).flatMap { route ->
-            intArrayOf(0x5001, 0x5002, 0x5003, 0x5004, 0x5005, 0x5006, 0x5007, 0x500A)
-                .map { did -> TpmsPlan(route, did) }
-        }
+        private val TPMS_CANDIDATES: List<TpmsPlan> = emptyList()
 
         /**
          * v5.13 — the DIDs the `응답 DID 값 읽기` button asks, per route.
@@ -2041,8 +2069,13 @@ class ObdManager private constructor(context: Context) {
          * coolant, fuel, torque — changing too rarely to watch, and it was the fast loop's 25 ms
          * gap that made the rounds cheap enough to pay for them; with the gap restored to 75 ms a
          * fourth round still leaves three quarters of the loop to the fast pair.
+         *
+         * v5.14 (2026-12-06): every sixth round, with the gap at 40 ms. The rounds are shorter
+         * than v5.10's, and the RDC tire probe that used to ride between them is gone, so six
+         * rounds now take about the time four did — the slow values keep their pace while the
+         * fast pair gets more of the loop.
          */
-        private const val EXTRA_EVERY_ROUNDS = 4
+        private const val EXTRA_EVERY_ROUNDS = 6
 
         /** Every how many rounds the battery voltage is read. */
         private const val VOLTAGE_EVERY_ROUNDS = 15
@@ -2131,8 +2164,13 @@ class ObdManager private constructor(context: Context) {
          * froze instead of stuttering. 75 ms gives each answer room to be read before the next
          * request, which is what keeps the adapter alive for a whole drive; the fast pair still
          * lands several times a second.
+         *
+         * v5.14 (2026-12-06): 40 ms. What flooded the adapter in v5.8 was not the gap alone but the
+         * probe and the RDC candidates queued in front of every round; with the tire probe gone and
+         * the slow values on every sixth round, 40 ms leaves each `010C`/`010D` pair room to be
+         * read and still gives the needle a fresh figure about 12 times a second.
          */
-        private const val POLL_GAP_MS = 75L
+        private const val POLL_GAP_MS = 40L
 
         private const val MAX_BACKOFF_MS = 30_000L
 
