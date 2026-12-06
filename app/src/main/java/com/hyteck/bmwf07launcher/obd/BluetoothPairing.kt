@@ -1,5 +1,6 @@
 package com.hyteck.bmwf07launcher.obd
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
@@ -33,7 +34,14 @@ import androidx.core.content.ContextCompat
  * `android.uid.system`, which is exempt from the hidden-API blocklist, and BLUETOOTH_PRIVILEGED is
  * declared in the manifest. Every call still sits in try/catch — a firmware that ignores the
  * request must leave the launcher running, only unpaired.
+ *
+ * v5.17: every Bluetooth call below is made only after the settings screen asked for
+ * `BLUETOOTH_SCAN`/`BLUETOOTH_CONNECT` (or the pre-12 location pair) and each one is wrapped in a
+ * try/catch, so a firmware that still refuses degrades to "found nothing" / "pairing failed". The
+ * suppression tells lint what the runtime already guarantees; the permission flow itself is
+ * unchanged.
  */
+@SuppressLint("MissingPermission")
 class BluetoothPairing(
     private val context: Context,
     private val adapter: BluetoothAdapter,

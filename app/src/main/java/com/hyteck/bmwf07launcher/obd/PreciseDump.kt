@@ -51,6 +51,51 @@ internal object PreciseDump {
     data class Answer(val route: String, val did: Int, val hex: String?)
 
     /**
+     * v5.17 (2026-12-06) — the `7E1` candidates, in the order one press reads them.
+     *
+     * v5.16 asked the ranges block by block (`46xx` whole, then `41xx`, then `43xx`), and a press
+     * could not finish even the first block: 91 DIDs at 150~180 ms each is 14 s on its own, while
+     * the run gives this block about 7 s before the `6F1` attempts. The result was that the gear
+     * block was **never asked**, and which DID was cut depended on how fast the adapter answered —
+     * so two photographs of the same press did not cover the same set.
+     *
+     * The order is now the head of every candidate block first — `46xx` (gearbox oil), `43xx` and
+     * `4320..4327` (where a selector state would sit), `4100..4107` (the status block) — and the
+     * oil block's remaining values after them. With [ROUTE_7E1_MAX] the press reads the same leading
+     * set every time, so a cold and a warm photograph can be compared line by line.
+     */
+    val ROUTE_7E1_DIDS: IntArray = buildList {
+        addAll(0x4600..0x4607)
+        addAll(0x4300..0x4307)
+        addAll(0x4320..0x4327)
+        addAll(0x4100..0x4107)
+        addAll(0x4608..0x460F)
+        addAll(0x4308..0x430F)
+        addAll(0x4108..0x410F)
+        add(0x41A0)
+        add(0x41A1)
+        addAll(0x4610..0x4630)
+    }.toIntArray()
+
+    /**
+     * How many of [ROUTE_7E1_DIDS] one press asks.
+     *
+     * 40 DIDs at the manager's 150 ms each is ~6 s, which leaves the `6F1` block its reserve and
+     * the run its 14 s budget. The rest are reported as left out rather than silently cut, and
+     * because the cap is a count and not a deadline the same 40 are read on every press.
+     */
+    const val ROUTE_7E1_MAX = 40
+
+    /** The `7E1` DIDs one press asks, in order. */
+    fun route7E1(): List<Int> = ROUTE_7E1_DIDS.take(ROUTE_7E1_MAX)
+
+    /** The `7E1` DIDs this press does not ask, because [ROUTE_7E1_MAX] cuts the list. */
+    fun route7E1LeftOver(): Int = (ROUTE_7E1_DIDS.size - ROUTE_7E1_MAX).coerceAtLeast(0)
+
+    /** The last line's word for DIDs the budget did not reach: a count, not a cut. */
+    fun leftOutNote(route: String, count: Int): String = "$route ${count}개는 이번 예산 밖"
+
+    /**
      * The data bytes of a mode-22 answer as spaced hex (`4F 5F 37`), or `--`.
      *
      * [Elm327.scanDid] returns the positive frame starting at `62` — `62 40 34 4F 5F 37` — so the
@@ -108,8 +153,9 @@ internal object PreciseDump {
 
     /**
      * The whole block: a heading with how many DIDs answered and how long it took, the oil and fuel
-     * lines, then each route's values in the order it was asked. [note] carries what the run could
-     * not finish (a deadline, a cancel, an adapter without `ATCEA`).
+     * lines, then each route's values — in DID order, whichever order the press asked them in (v5.17:
+     * the press reads the head of every block first, so the photograph still reads as sorted blocks).
+     * [note] carries what the run could not finish (a deadline, a cancel, an adapter without `ATCEA`).
      */
     fun text(
         answers: List<Answer>,
@@ -125,7 +171,7 @@ internal object PreciseDump {
         builder.append('\n').append(oilLine)
         builder.append('\n').append(fuelLine)
         for ((route, group) in answers.groupBy { it.route }) {
-            for (line in lines(route, group)) builder.append('\n').append(line)
+            for (line in lines(route, group.sortedBy { it.did })) builder.append('\n').append(line)
         }
         if (!note.isNullOrBlank()) builder.append('\n').append(note)
         return builder.toString()

@@ -1049,7 +1049,9 @@ class SportClusterView @JvmOverloads constructor(
             val w = h * bitmap.width / bitmap.height
             val left = BAR_L + 22f
             val top = (BAR_T + BAR_B) / 2f - h / 2f
-            canvas.drawBitmap(bitmap, null, RectF(left, top, left + w, top + h), bitmapPaint)
+            // v5.17: the scratch RectF instead of a new one on every frame of a needle sweep.
+            rect.set(left, top, left + w, top + h)
+            canvas.drawBitmap(bitmap, null, rect, bitmapPaint)
         }
         // The model line sits clear of the mark's own width instead of at a guess: the mark is
         // three stripes and an M and is wider than it looks (v5.0 fix, the M and `BMW` touched).

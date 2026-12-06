@@ -69,6 +69,20 @@ internal object MusicWake {
     fun needsPlay(state: Int?): Boolean = state == null || state !in PLAYING_STATES
 
     /**
+     * v5.17 (2026-12-06) — whether a wake may send anything at all.
+     *
+     * The user's complaint about v5.16 was the opposite of silence: a player that was already
+     * playing got the standard key and the package-scoped media button again, and in several Korean
+     * players any media button — `KEYCODE_MEDIA_PLAY` included — is a **toggle**, so the wake paused
+     * the very playback it was sent to start. A player the probe already reports as playing is
+     * therefore left completely alone: no key, no broadcast, no `MediaBrowser` binding.
+     *
+     * @param appPlaying the designated player's own session is playing, buffering, connecting,
+     *   fast-forwarding or rewinding (the auto-play chain's `PLAYING_STATES`).
+     */
+    fun mayWake(appPlaying: Boolean): Boolean = !appPlaying
+
+    /**
      * v5.13 — the steps a freshly connected player is taken through, in this order.
      *
      * `prepare` and `play` every time; the root subscription only while the browser has not handed

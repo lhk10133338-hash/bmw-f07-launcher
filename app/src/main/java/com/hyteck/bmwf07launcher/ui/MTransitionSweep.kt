@@ -28,6 +28,12 @@ import android.view.animation.AccelerateDecelerateInterpolator
  * longer of the two on purpose, so it is still crossing the finished screen instead of ending
  * with the fade.
  *
+ * v5.17 (2026-12-06): the sweep no longer builds its paint objects on every frame. v5.16 made
+ * three `LinearGradient`s and an `intArrayOf` per frame (about 250 short-lived objects a
+ * transition) on a screen that is also fading. The three gradients are now made once per view
+ * height, in the band's own coordinate space, and each band is drawn by translating the canvas
+ * under them — the same pixels, with nothing for the collector to do mid-transition.
+ *
  * It is a purely decorative overlay: not clickable, not focusable, and it draws nothing at all
  * between transitions.
  */
@@ -44,12 +50,39 @@ class MTransitionSweep(context: Context) : View(context) {
     private val bandGap = 16f
     private val travel = 640f
 
+    /** The three ///M band colours, kept out of `onDraw`. */
+    private val bandColors = intArrayOf(
+        0xFF00A0C8.toInt(),
+        0xFF16588E.toInt(),
+        0xFFE4002B.toInt()
+    )
+
+    /** The height the cached gradients were built for; the view's height is fixed in practice. */
+    private var gradientHeight = -1f
+    private var bandShaders: Array<LinearGradient> = emptyArray()
+
     init {
         setWillNotDraw(false)
         isClickable = false
         isFocusable = false
         isFocusableInTouchMode = false
         alpha = 1f
+    }
+
+    /** The three band gradients for a view [height], built once and reused on every frame. */
+    private fun bandShaders(height: Float): Array<LinearGradient> {
+        if (height == gradientHeight && bandShaders.size == bandColors.size) return bandShaders
+        gradientHeight = height
+        bandShaders = Array(bandColors.size) { index ->
+            val base = bandColors[index]
+            LinearGradient(
+                0f, 0f, bandWidth + height * LEAN, 0f,
+                intArrayOf(base and 0x00FFFFFF, base or 0x55000000, base and 0x00FFFFFF),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        return bandShaders
     }
 
     /** Runs the sweep once. Safe to call while one is already running. */
@@ -81,26 +114,23 @@ class MTransitionSweep(context: Context) : View(context) {
         val slant = h * LEAN
         val total = bandWidth * 3 + bandGap * 2
         val head = -travel - total + progress * (w + travel * 2f + total)
+        val shaders = bandShaders(h)
 
-        val colors = intArrayOf(0xFF00A0C8.toInt(), 0xFF16588E.toInt(), 0xFFE4002B.toInt())
-        for (index in colors.indices) {
+        for (index in bandColors.indices) {
             val left = head + index * (bandWidth + bandGap)
             path.reset()
-            path.moveTo(left, h)
-            path.lineTo(left + bandWidth, h)
-            path.lineTo(left + bandWidth + slant, 0f)
-            path.lineTo(left + slant, 0f)
+            path.moveTo(0f, h)
+            path.lineTo(bandWidth, h)
+            path.lineTo(bandWidth + slant, 0f)
+            path.lineTo(slant, 0f)
             path.close()
-            val base = colors[index]
-            paint.shader = LinearGradient(
-                left, 0f, left + bandWidth + slant, 0f,
-                intArrayOf(base and 0x00FFFFFF, base or 0x55000000, base and 0x00FFFFFF),
-                floatArrayOf(0f, 0.5f, 1f),
-                Shader.TileMode.CLAMP
-            )
+            paint.shader = shaders[index]
+            canvas.save()
+            canvas.translate(left, 0f)
             canvas.drawPath(path, paint)
-            paint.shader = null
+            canvas.restore()
         }
+        paint.shader = null
     }
 
     private companion object {

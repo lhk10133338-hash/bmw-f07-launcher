@@ -1,5 +1,6 @@
 package com.hyteck.bmwf07launcher.obd
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -537,7 +538,15 @@ class ObdManager private constructor(context: Context) {
         ObdLog.add("OBD 관리자 종료")
     }
 
-    /** One connection attempt. Returns true when a session is up and already read once. */
+    /**
+     * One connection attempt. Returns true when a session is up and already read once.
+     *
+     * v5.17: the Bluetooth calls of the attempt (the adapter, the device's bond state and name) run
+     * only from the settings screen's buttons or from the boot's own retry, after the runtime
+     * permissions were granted, and each is inside a try/catch. The suppression tells lint exactly
+     * that; the permission flow itself is untouched.
+     */
+    @SuppressLint("MissingPermission")
     private fun attempt(forceBle: Boolean?): Boolean {
         val adapter = bluetoothAdapter()
         if (adapter == null) {
@@ -792,16 +801,20 @@ class ObdManager private constructor(context: Context) {
 
     /** The complete reading as it stands now — the values are carried across a quiet cycle. */
     private fun buildStatus(): ObdStatus {
+        // v5.17: the values are copied into locals first. They are written only on this thread, but
+        // a `!!` on a field that is read again after the null check is the kind of code a later
+        // change to another thread turns into an NPE; a local cannot change under the check.
         val baro = lastBaro
-        val boost = if (lastIntake != null && baro != null) {
-            (((lastIntake!! - baro) / 1000.0) * 10).toInt() / 10.0
+        val intake = lastIntake
+        val boost = if (intake != null && baro != null) {
+            (((intake - baro) / 1000.0) * 10).toInt() / 10.0
         } else {
             null
         }
-        val econ = if (lastSpeed != null && lastSpeed!! >= 5 && lastFuelFlow != null &&
-            lastFuelFlow!! > 0.1
-        ) {
-            val value = lastSpeed!! / lastFuelFlow!!
+        val speed = lastSpeed
+        val fuelFlow = lastFuelFlow
+        val econ = if (speed != null && speed >= 5 && fuelFlow != null && fuelFlow > 0.1) {
+            val value = speed / fuelFlow
             if (value in 0.5..40.0) ((value * 10).toInt() / 10.0) else null
         } else {
             null
@@ -1811,9 +1824,9 @@ class ObdManager private constructor(context: Context) {
      *  1. `015C`, the standard OBD-II engine oil temperature PID — one question, `AA - 40 °C`;
      *  2. `22 4034` at the DDE for the fuel DID's **raw bytes**, so the 69 %-vs-79 % scale can be settled
      *     by the byte and a full/empty tank compared between two drives;
-     *  3. `7E1` (the ZF 8HP's own header) over the blocks the v5.13 dump left alone — `4600..4630` (the
-     *     gearbox oil block), the `4100` status block and `43xx` — with the header set once around the
-     *     whole run, which is what keeps ~90 reads inside a few seconds;
+     *  3. `7E1` (the ZF 8HP's own header) over the blocks the v5.13 dump left alone — the `4600` oil
+     *     block, the `4100` status block and `43xx` — with the header set once around the whole run,
+     *     which is what keeps the reads inside a few seconds;
      *  4. `6F1` with `ATCEA 12` (DDE) and `ATCEA 18` (EGS), BMW's own addressing, a handful of DIDs each.
      *     This car's gateway has refused `6F1` so far; the attempt is printed anyway, because `--`
      *     there is itself the answer that the route is still closed.
@@ -1824,9 +1837,10 @@ class ObdManager private constructor(context: Context) {
      * ## The 15-second rule
      *
      * A DID the module holds answers in tens of milliseconds; one it does not costs its timeout. The
-     * `7E1` block therefore stops [PRECISE_6F1_RESERVE_MS] before the hard deadline so the `6F1`
-     * attempts always get their turn, and the `6F1` block stops at the deadline itself. Whatever is
-     * left unread is said in the block's last line — never silently cut.
+     * whole run is bounded twice: by a count (only the first [PreciseDump.ROUTE_7E1_MAX] of the `7E1`
+     * candidates are asked, so every press reads the same set) and by a deadline (the `7E1` block stops
+     * [PRECISE_6F1_RESERVE_MS] before the hard one, so the `6F1` attempts always get their turn).
+     * Whatever is left unread is said in the block's last line — never silently cut.
      */
     private fun runPreciseDump(session: Elm327) {
         isPreciseDumping = true
@@ -1840,33 +1854,41 @@ class ObdManager private constructor(context: Context) {
         var fuelPercent: Int? = null
         var stopped = false
         var truncated = false
+        var capped = false
         val notes = ArrayList<String>()
         lastPreciseSummary = "${PreciseDump.HEAD} · 읽는 중 · 015C"
         ObdLog.add(
-            "정밀 덤프 시작 · 015C 1회 · 4034 raw · 7E1 ${PRECISE_7E1_DIDS.size}개 · " +
+            "정밀 덤프 시작 · 015C 1회 · 4034 raw · 7E1 ${PreciseDump.route7E1().size}개 · " +
                 "6F1+12/+18 각 ${PRECISE_6F1_DIDS.size}개 · 예산 ${PRECISE_BUDGET_MS}ms"
         )
         try {
-            // 1) The standard oil temperature PID. It is on the broadcast header the poll already
-            //    sits on, so this is one command and no header switch.
-            val rawOil = session.command("015C", PRECISE_STD_TIMEOUT_MS)
-            oilBytes = if (rawOil.isBlank()) null else Elm327.parsePid(rawOil, 0x5C)
-            oilCelsius = oilBytes?.firstOrNull()?.minus(40)
+            // v5.17: a second press that lands before this run began really stops it — otherwise a
+            // cancel pressed while the press was still queued would still spend the two reads below.
+            if (preciseCancel || !running) {
+                stopped = true
+            } else {
+                // 1) The standard oil temperature PID. It is on the broadcast header the poll already
+                //    sits on, so this is one command and no header switch.
+                val rawOil = session.command("015C", PRECISE_STD_TIMEOUT_MS)
+                oilBytes = if (rawOil.isBlank()) null else Elm327.parsePid(rawOil, 0x5C)
+                oilCelsius = oilBytes?.firstOrNull()?.minus(40)
 
-            // 2) The fuel DID as the DDE sends it — the bytes first, the percentage beside them.
-            val fuelData = session.readDid(0x4034, PRECISE_TIMEOUT_MS)
-            fuelHex = fuelData?.let { hexOf(it) }
-            fuelPercent = fuelData?.let { decodeFuelLevel4034(it) }
+                // 2) The fuel DID as the DDE sends it — the bytes first, the percentage beside them.
+                val fuelData = session.readDid(0x4034, PRECISE_TIMEOUT_MS)
+                fuelHex = fuelData?.let { hexOf(it) }
+                fuelPercent = fuelData?.let { decodeFuelLevel4034(it) }
+            }
 
             // 3) The gearbox's own header: the blocks the order-20 dump did not cover.
             if (preciseCancel || !running) {
                 stopped = true
             } else {
+                val plan = PreciseDump.route7E1()
                 lastPreciseSummary =
-                    "${PreciseDump.HEAD} · 읽는 중 · 7E1 0/${PRECISE_7E1_DIDS.size}"
+                    "${PreciseDump.HEAD} · 읽는 중 · 7E1 0/${plan.size}"
                 session.withHeader(PRECISE_EGS_HEADER) {
                     var read = 0
-                    for (did in PRECISE_7E1_DIDS) {
+                    for (did in plan) {
                         if (preciseCancel || !running) {
                             stopped = true
                             return@withHeader
@@ -1885,9 +1907,13 @@ class ObdManager private constructor(context: Context) {
                         read++
                         if (read % PRECISE_PROGRESS_EVERY == 0) {
                             lastPreciseSummary =
-                                "${PreciseDump.HEAD} · 읽는 중 · 7E1 $read/${PRECISE_7E1_DIDS.size}"
+                                "${PreciseDump.HEAD} · 읽는 중 · 7E1 $read/${plan.size}"
                         }
                     }
+                    // The cap is a count rather than the clock, so the same leading set is read on
+                    // every press and two photographs line up. What it leaves the next press is
+                    // said in the block, not dropped.
+                    capped = read >= plan.size && PreciseDump.route7E1LeftOver() > 0
                 }
             }
 
@@ -1939,6 +1965,11 @@ class ObdManager private constructor(context: Context) {
             isPreciseDumping = false
         }
         val seconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0
+        if (capped) {
+            notes.add(
+                PreciseDump.leftOutNote(PreciseDump.ROUTE_7E1, PreciseDump.route7E1LeftOver())
+            )
+        }
         if (truncated) notes.add("일부 생략 · 시간 초과")
         if (stopped) notes.add("중지됨 · 남은 DID 읽지 않음")
         lastPreciseSummary = PreciseDump.text(
@@ -1997,6 +2028,7 @@ class ObdManager private constructor(context: Context) {
 
     // -------------------------------------------------------------- bluetooth
 
+    @SuppressLint("MissingPermission")
     private fun bluetoothAdapter(): BluetoothAdapter? = try {
         (app.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
     } catch (e: Exception) {
@@ -2010,6 +2042,7 @@ class ObdManager private constructor(context: Context) {
         false
     }
 
+    @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
     private fun enable(adapter: BluetoothAdapter) {
         try {
@@ -2040,6 +2073,7 @@ class ObdManager private constructor(context: Context) {
         }
     }
 
+    @SuppressLint("MissingPermission")
     private fun safeName(device: BluetoothDevice): String? = try {
         device.name
     } catch (e: Exception) {
@@ -2182,28 +2216,12 @@ class ObdManager private constructor(context: Context) {
          * v5.16 (2026-12-06) — the `정밀 덤프(기어/오일)` block: what is asked, on which header, and
          * how long it is allowed to take in total.
          *
-         * The sets were chosen from the car's own scan of 2026-12-05 (161 answered DIDs) with the two
-         * values still missing in mind: the engine oil temperature and the gear. The v5.13 dump already
-         * reads `7E1 4000..400B / 4020..403C / 4200..4212`; these are the blocks it left alone —
-         * `46xx` (where the ZF 8HP writes its oil), the `41xx` status block and `43xx`. `6F1` with the
-         * DDE's (`12`) and the EGS's (`18`) extended address is the same question put to BMW's own
-         * addressing, which this car has refused so far.
+         * The `7E1` candidates live in [PreciseDump.ROUTE_7E1_DIDS] (v5.17), because the order and
+         * the count are part of the block the user photographs; what stays here is the header and the
+         * two `6F1` routes.
          */
         private const val PRECISE_EGS_HEADER = "7E1"
         private const val PRECISE_6F1_HEADER = "6F1"
-
-        private val PRECISE_7E1_DIDS: IntArray = buildList {
-            // The gearbox oil block first: if one DID here moves with the oil temperature, that is
-            // the ATF figure the cluster has never had.
-            addAll(0x4600..0x4630)
-            // The status block the scan answered `4100`..`417F` in, sampled around its whole range.
-            addAll(0x4100..0x410F)
-            add(0x41A0)
-            add(0x41A1)
-            // `43xx`: the second half of the same block, where a gear selector state would sit.
-            addAll(0x4300..0x430F)
-            addAll(0x4320..0x4327)
-        }.toIntArray()
 
         /** The handful of BMW DIDs put to `6F1`: the standard oil temperature DID and status bytes. */
         private val PRECISE_6F1_DIDS = intArrayOf(0xF45C, 0x5800, 0x5806, 0xD000, 0xD001)
@@ -2217,8 +2235,8 @@ class ObdManager private constructor(context: Context) {
         /** The standard `015C` question gets the slow allowance: one answer, no retry. */
         private const val PRECISE_STD_TIMEOUT_MS = 600L
 
-        /** One `7E1` DID: the scan answered this block at 120 ms, so 180 ms is already generous. */
-        private const val PRECISE_7E1_TIMEOUT_MS = 180L
+        /** One `7E1` DID: the scan answered this block at 120 ms, so 150 ms is already generous. */
+        private const val PRECISE_7E1_TIMEOUT_MS = 150L
 
         /** One `6F1` DID: a gateway that refuses the header says nothing at all, so keep it short. */
         private const val PRECISE_6F1_TIMEOUT_MS = 180L

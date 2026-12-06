@@ -71,7 +71,12 @@ interface ObdLink {
  * `createRfcommSocketToServiceRecord` is the documented route. Some cheap OBD dongles publish no
  * SDP record at all, so when it fails the hidden `createRfcommSocket(1)` channel-1 socket is tried
  * the way every OBD app does; both live behind try/catch and a failed socket is closed at once.
+ *
+ * v5.17: the Bluetooth calls are made only after the settings screen asked for the runtime
+ * permissions, and each is inside a try/catch — the suppression states that, without changing the
+ * permission flow.
  */
+@SuppressLint("MissingPermission")
 class ClassicLink(
     private val adapter: BluetoothAdapter,
     private val address: String,
@@ -235,7 +240,11 @@ class ClassicLink(
  * FFE0/FFE1 and the Nordic UART profile as common alternatives. The selection is therefore
  * dynamic, scored by service and characteristic UUID, so a firmware revision that renames them
  * still connects; the chosen UUIDs are logged for the report.
+ *
+ * v5.17: as with [ClassicLink], the runtime permissions are asked for by the settings screen and
+ * every GATT call is guarded; the suppression only tells lint so.
  */
+@SuppressLint("MissingPermission")
 class BleLink(
     private val context: Context,
     private val adapter: BluetoothAdapter

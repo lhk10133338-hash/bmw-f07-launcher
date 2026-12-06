@@ -208,6 +208,14 @@ class LauncherActivity : ScaledActivity() {
     private var wakeController: MediaController? = null
 
     /**
+     * v5.17 — the playback callback registered on [wakeController], kept so it can be removed.
+     *
+     * The callback captures this activity; the player's session keeps it until it is unregistered,
+     * which [closeWake] now does on every path.
+     */
+    private var wakeCallback: MediaController.Callback? = null
+
+    /**
      * v5.13 — whether this wake has already subscribed to the browser's root.
      *
      * The subscription is what makes a cold Korean player hand out its queue, so it is made once per
@@ -913,6 +921,15 @@ class LauncherActivity : ScaledActivity() {
      *  4. one summary line ([scheduleWakeSummary], [MusicWake.summaryLine]) lands at 3.2 s saying which
      *     of the three went out, how far the browser got, and what the player reports — the one line
      *     the user reads in the car.
+     *
+     * ## v5.17 (2026-12-06) — nothing is sent to a player that is already playing
+     *
+     * v5.16 sent the standard key and the package button before it knew what the player was doing. A
+     * media button is a **toggle** in several Korean players even for `KEYCODE_MEDIA_PLAY`, so a wake
+     * that arrived while the player was already playing (the unit resumed its own audio, the driver
+     * pressed play before the launcher came up, or the launcher was recreated) paused it — the exact
+     * opposite of what the wake exists for. The player is now asked first, on the media thread, and a
+     * player that is playing gets nothing at all: no key, no button, no binding.
      */
     private fun wakeMusicInBackground(pkg: String) {
         if (!settings.autoPlayMusic || settings.musicPackage != pkg) return
@@ -921,14 +938,41 @@ class LauncherActivity : ScaledActivity() {
         wakeMediaKeySent = false
         wakeMediaButtonSent = false
         wakeBrowserState = "없음"
-        // v5.16: the two ways that need no service binding at all are sent first. The standard media
-        // key starts whatever player holds the media button (the platform's own path), and the
-        // package-scoped broadcast reaches the chosen app's receiver; both land in its process with
-        // nothing of its own on screen. The browser path below is then the second chance: if one of
-        // these already started the player, `wakePlayer` sees PLAYING and sends no play at all.
-        sendStandardMediaKey(token, pkg)
-        sendMediaButton(pkg, "wake")
-        scheduleWakeSummary(token, pkg)
+        probePlayer(pkg) { probe ->
+            if (token != wakeToken) return@probePlayer
+            if (!MusicWake.mayWake(probe.appPlaying)) {
+                // The designated player is on its way already; anything sent now would toggle it.
+                wakeBrowserState = "이미 재생"
+                wakeLog(
+                    "$pkg 이미 재생 중 — 표준 키·패키지 버튼·브라우저 모두 보내지 않음" +
+                        if (probe.mixerLive) " (믹서 사용 중)" else ""
+                )
+                return@probePlayer
+            }
+            // The two ways that need no service binding at all go first. The standard media key
+            // starts whatever player holds the media button (the platform's own path), and the
+            // package-scoped broadcast reaches the chosen app's receiver; both land in its process
+            // with nothing of its own on screen. The browser path below is then the second chance:
+            // if one of these already started the player, `wakePlayer` sees PLAYING and sends no play.
+            if (probe.mixerLive) {
+                wakeLog("$pkg 은 멈춰 있지만 믹서에 다른 소리가 있습니다 — 그래도 한 번 요청")
+            }
+            sendStandardMediaKey(token, pkg)
+            sendMediaButton(pkg, "wake")
+            scheduleWakeSummary(token, pkg)
+            startWakeBrowser(token, pkg)
+        }
+    }
+
+    /**
+     * v5.17 — the browser half of a wake, once the player has been asked and has nothing playing.
+     *
+     * Splitting it out of [wakeMusicInBackground] is what lets the probe come first: a `MediaBrowser`
+     * binding is a service start in the player's process, and a player that is already playing must
+     * not get one. Everything else is v5.16's path unchanged.
+     */
+    private fun startWakeBrowser(token: Int, pkg: String) {
+        if (token != wakeToken) return
         val component = mediaBrowserComponent(pkg)
         if (component == null) {
             wakeLog("$pkg · MediaBrowserService 없음 — 표준 키·패키지 버튼으로 시도")
@@ -961,17 +1005,32 @@ class LauncherActivity : ScaledActivity() {
                     val controller = MediaController(this@LauncherActivity, sessionToken)
                     wakeController = controller
                     wakeBrowserState = "연결됨"
-                    wakeLog("$pkg 연결 성공 · 지금 ${MusicWake.stateName(playbackStateOf(controller))}")
+                    // v5.17: `wakePlayer` reads the state on the media thread and logs it; reading
+                    // it here would put a binder call into a player that is still starting on the
+                    // thread the screen is drawn on.
+                    wakeLog("$pkg 연결 성공")
                     watchWakePlayback(token, pkg, controller)
                     wakePlayer(token, pkg, controller, "wake")
                     handler.postDelayed(
                         {
                             if (token != wakeToken) return@postDelayed
-                            val state = playbackStateOf(controller)
-                            wakeLog("$pkg 3초 확인 · ${MusicWake.stateName(state)}")
-                            if (!MusicWake.verifyNeedsRetry(state)) return@postDelayed
-                            wakeLog("$pkg 아직 ${MusicWake.stateName(state)} — 한 번 더 요청")
-                            wakePlayer(token, pkg, controller, "wake-verify", withMediaButton = true)
+                            // v5.17: the state is a binder call into the player, which may be busy
+                            // starting its stream — read it on the media thread, not the one that
+                            // draws and touches the screen.
+                            postToMediaThread {
+                                if (token != wakeToken || wakeController !== controller) {
+                                    return@postToMediaThread
+                                }
+                                val state = playbackStateOf(controller)
+                                wakeLog("$pkg 3초 확인 · ${MusicWake.stateName(state)}")
+                                if (!MusicWake.verifyNeedsRetry(state)) {
+                                    return@postToMediaThread
+                                }
+                                wakeLog("$pkg 아직 ${MusicWake.stateName(state)} — 한 번 더 요청")
+                                wakePlayer(
+                                    token, pkg, controller, "wake-verify", withMediaButton = true
+                                )
+                            }
                         },
                         WAKE_VERIFY_MS
                     )
@@ -1104,23 +1163,26 @@ class LauncherActivity : ScaledActivity() {
      *
      * The user reads it from the car: whether the standard key and the package button went out, how
      * far the browser got, and what the player says at that moment. One line, in `ObdLog`, prefixed
-     * by [MusicWake.LOG_PREFIX] like every other line of the wake.
+     * by [MusicWake.LOG_PREFIX] like every other line of the wake. v5.17: the player's state is read
+     * on the media thread, so the line never holds up the launcher's own screen.
      */
     private fun scheduleWakeSummary(token: Int, pkg: String) {
         handler.postDelayed(
             {
                 if (token != wakeToken) return@postDelayed
-                val controller = wakeController
-                val state = controller?.let { playbackStateOf(it) }
-                wakeLog(
-                    MusicWake.summaryLine(
-                        pkg = pkg,
-                        mediaKey = wakeMediaKeySent,
-                        mediaButton = wakeMediaButtonSent,
-                        browser = wakeBrowserState,
-                        state = state
+                postToMediaThread {
+                    if (token != wakeToken) return@postToMediaThread
+                    val state = wakeController?.let { playbackStateOf(it) }
+                    wakeLog(
+                        MusicWake.summaryLine(
+                            pkg = pkg,
+                            mediaKey = wakeMediaKeySent,
+                            mediaButton = wakeMediaButtonSent,
+                            browser = wakeBrowserState,
+                            state = state
+                        )
                     )
-                )
+                }
             },
             WAKE_VERIFY_MS + WAKE_SUMMARY_DELAY_MS
         )
@@ -1167,14 +1229,17 @@ class LauncherActivity : ScaledActivity() {
 
     /** v5.13 — the player's own state changes, one log line each, until this wake is over. */
     private fun watchWakePlayback(token: Int, pkg: String, controller: MediaController) {
+        val callback = object : MediaController.Callback() {
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                if (token != wakeToken) return
+                wakeLog("$pkg 상태 ${MusicWake.stateName(state?.state)}")
+            }
+        }
+        wakeCallback = callback
         try {
-            controller.registerCallback(object : MediaController.Callback() {
-                override fun onPlaybackStateChanged(state: PlaybackState?) {
-                    if (token != wakeToken) return
-                    wakeLog("$pkg 상태 ${MusicWake.stateName(state?.state)}")
-                }
-            })
+            controller.registerCallback(callback)
         } catch (t: Throwable) {
+            wakeCallback = null
             wakeLog("$pkg 상태 감시 실패 (${t.javaClass.simpleName})")
         }
     }
@@ -1203,9 +1268,17 @@ class LauncherActivity : ScaledActivity() {
                 // a player that is already on its way is left alone.
                 postToMediaThread {
                     if (token != wakeToken) return@postToMediaThread
+                    // v5.17: without a browser there is no controller to ask, and a player the
+                    // first button already started would be paused by a second one. The player is
+                    // therefore asked through its own sessions as well.
+                    val probe = readPlayer(pkg)
+                    if (!MusicWake.mayWake(probe.appPlaying)) {
+                        wakeLog("$pkg 미디어 버튼 재시도 생략 — 이미 재생 중")
+                        return@postToMediaThread
+                    }
                     val controller = wakeController
                     val state = controller?.let { playbackStateOf(it) }
-                    if (state != null && !MusicWake.needsPlay(state)) {
+                    if (controller != null && state != null && !MusicWake.needsPlay(state)) {
                         wakeLog("$pkg 미디어 버튼 재시도 생략 — 이미 ${MusicWake.stateName(state)}")
                         return@postToMediaThread
                     }
@@ -1259,6 +1332,19 @@ class LauncherActivity : ScaledActivity() {
 
     /** Drops the boot wake's connection and controller, if any (v5.12, v5.13). */
     private fun closeWake() {
+        // v5.17: the callback is unregistered before the controller is let go. It holds this
+        // activity, and the player's session holds the callback until it is removed — a wake that
+        // was asked every boot would otherwise leave one of them behind in FLO's process each time.
+        val callback = wakeCallback
+        val controller = wakeController
+        wakeCallback = null
+        if (callback != null && controller != null) {
+            try {
+                controller.unregisterCallback(callback)
+            } catch (t: Throwable) {
+                // The session is gone; nothing to unregister.
+            }
+        }
         val browser = wakeBrowser
         wakeBrowser = null
         wakeController = null

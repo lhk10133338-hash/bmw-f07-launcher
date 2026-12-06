@@ -66,6 +66,32 @@ class PreciseDumpTest {
         )
     }
 
+    /**
+     * v5.17 — the press asks the head of every block first, and the block still prints in DID order.
+     *
+     * Two photographs (cold and warm) have to read line for line: the answers arrive interleaved
+     * (`46xx`, `43xx`, `41xx`), so the block sorts each route's own values instead of printing the
+     * ask order.
+     */
+    @Test
+    fun theBlockPrintsEachRouteInDidOrder() {
+        val answers = listOf(
+            PreciseDump.Answer("7E1", 0x4600, "62 46 00 01"),
+            PreciseDump.Answer("7E1", 0x4300, "62 43 00 02"),
+            PreciseDump.Answer("7E1", 0x4100, "62 41 00 03")
+        )
+        assertEquals(
+            listOf(
+                "정밀 덤프 · 3개 질의 · 3개 응답 · 1.0초",
+                "OIL 015C = -- (응답 없음)",
+                "FUEL 4034 = --",
+                "7E1 4100=03 4300=02 4600=01"
+            ),
+            PreciseDump.text(answers, "OIL 015C = -- (응답 없음)", "FUEL 4034 = --", 1.0)
+                .lines()
+        )
+    }
+
     /** The whole block: heading, oil, fuel, each header's values, then the run's own note. */
     @Test
     fun theBlockReadsHeadingOilFuelThenEachHeader() {
