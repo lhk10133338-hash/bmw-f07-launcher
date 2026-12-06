@@ -120,7 +120,7 @@
     <string name="obd_scan">DID 스캔</string>
     <string name="obd_dump">응답 DID 값 읽기</string>
     <string name="obd_precise">정밀 덤프(기어/오일)</string>
-    <string name="obd_precise_hint">정밀 덤프는 주차 상태에서 한 번 누르면 10~15초 안에 끝납니다. 엔진오일 표준 PID 015C(41 5C AA → AA-40°C), 연료 4034 raw 바이트, 그리고 덤프가 읽지 않은 ZF 8HP 7E1 블록(4600~4630 미션오일·4100 상태·4300)을 읽고, 마지막으로 BMW 직접 주소 6F1+12(DDE)·6F1+18(EGS)에 주요 DID를 짧게 물어봅니다. 결과는 위 고정 박스 맨 위에 OIL / FUEL / DID=hex로 찍힙니다. 냉간과 데운 뒤, P와 D에서 각각 눌러 사진 두 장을 비교하면 오일·기어 DID가 바로 드러납니다.</string>
+    <string name="obd_precise_hint">정밀 덤프는 주차 상태에서 한 번 누르면 10~15초 안에 끝납니다. 엔진오일 표준 PID 015C(41 5C AA → AA-40°C), 연료 4034 raw 바이트, 그리고 덤프가 읽지 않은 ZF 8HP 7E1 블록(46xx 미션오일·43xx 기어·41xx 상태)을 블록마다 앞쪽부터 먼저 읽고, 마지막으로 BMW 직접 주소 6F1+12(DDE)·6F1+18(EGS)에 주요 DID를 짧게 물어봅니다. 한 번에 40개까지만 읽고 남은 후보는 결과 마지막 줄에 개수로 적히며, 매번 같은 40개를 읽으므로 냉간과 데운 뒤, P와 D에서 각각 눌러 사진 두 장을 나란히 비교하면 오일·기어 DID가 바로 드러납니다.</string>
     <string name="obd_dump_hint">응답 DID 값 읽기는 스캔이 아니라 덤프입니다. 차가 이미 응답한 것으로 확인된 7DF 30개·7E1 20개 DID만 한 번에 읽어(5~10초) 현재 값을 `DID=hex`로 위 고정 박스에 남깁니다. 엔진오일 온도에 따라 변하는 DID, 기어를 바꿀 때 변하는 DID를 찾을 때 주차 상태에서 한 번씩(온도가 다를 때) 눌러 두 사진을 비교하세요.</string>
     <string name="obd_scan_hint">DID 스캔은 주행 중에는 절대 돌지 않습니다. 설정에서 이 버튼을 누를 때만 7DF로 4000~40FF·4400~44FF·4500~45FF·5700~57FF·5800~58FF를 짧은 타임아웃으로 훑고, 긍정 응답(62 xx xx …)이 온 DID와 바이트만 위 로그에 남깁니다. 주차 상태에서 한 번 돌려 주세요.</string>
     <string name="obd_hint">먼저 BLE(vLinker BM-IOS/BM+)를 시도하고, 안 되면 Classic(vLinker BM-Android)을 PIN 1234로 강제 페어링합니다. 이 올인원은 페어링 때 0000을 자동 입력하는 펌웨어라 PIN 1234 페어링 버튼이 그 우회입니다. 연결되면 전압·냉각수·RPM·차속을 1.5~2초마다 읽고, 위 로그에 모든 과정이 남습니다.</string>
