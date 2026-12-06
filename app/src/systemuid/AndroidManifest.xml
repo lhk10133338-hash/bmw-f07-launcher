@@ -1,4 +1,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     android:sharedUserId="android.uid.system"
-    tools:ignore="SharedUidUsageByUid" />
+    tools:ignore="SharedUidUsageByUid">
+
+    <!-- v5.18: the platform-signed build holds ADD_TRUSTED_DISPLAY / INJECT_EVENTS itself, so the
+         Shizuku content provider (exported, and a second way into this system-UID process) is not
+         shipped in it. The standard build keeps it. -->
+    <application>
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            tools:node="remove" />
+    </application>
+</manifest>

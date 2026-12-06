@@ -66,6 +66,11 @@ class Elm327(private val link: ObdLink) {
 
     /** Sends one command and collects the answer up to the `>` prompt. */
     fun command(text: String, timeoutMs: Long = 2500): String {
+        // v5.18: this app only ever reads. Anything that is not an adapter `AT` command or a read
+        // request (modes 01/02/03/07/09/0A, UDS `22`, optionally behind one extended-address byte)
+        // is refused before it reaches the car's bus, so a bad candidate list or a typo can never
+        // send a write, a routine or a DTC clear.
+        if (!isReadOnlyRequest(text)) return ""
         if (!link.write((text + "\r").toByteArray(Charsets.US_ASCII))) {
             writeFailures++
             return ""
@@ -441,6 +446,17 @@ class Elm327(private val link: ObdLink) {
     // --------------------------------------------------------------- parsing
 
     companion object {
+        private val READ_REQUEST = Regex(
+            "^(01|02|07|09|0A)[0-9A-F]{2,}$|^03$|^([0-9A-F]{2})?22[0-9A-F]{4}$"
+        )
+
+        /** True for an ELM `AT…` command or a read-only OBD/UDS request (spaces ignored). */
+        internal fun isReadOnlyRequest(text: String): Boolean {
+            val t = text.trim().uppercase()
+            if (t.startsWith("AT")) return true
+            return READ_REQUEST.matches(t.replace(" ", ""))
+        }
+
 
         /** The OBD-II functional broadcast: where the standard PIDs live. */
         const val BROADCAST_HEADER = "7DF"
