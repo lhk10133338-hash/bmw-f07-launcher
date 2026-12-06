@@ -1,84 +1,66 @@
 package com.hyteck.bmwf07launcher
 
-import com.hyteck.bmwf07launcher.obd.GEAR4008_DRIVE
 import com.hyteck.bmwf07launcher.obd.ProbeFinding
 import com.hyteck.bmwf07launcher.obd.ProbeSummary
-import com.hyteck.bmwf07launcher.obd.decodeGear4008
-import com.hyteck.bmwf07launcher.obd.decodeOil4023
-import com.hyteck.bmwf07launcher.obd.decodeOil4050
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /**
- * v5.14 (2026-12-06) — the three decoders the car's own `응답 DID 값 읽기` dump produced.
+ * v5.15 (2026-12-06) — the fake DIDs stay out of the probe.
  *
- * The dump was taken with the coolant at 71 °C and the ATF at 46~47 °C and answered
- * `7DF 4023 = 6A 80 59`, `7DF 4050 = 26 6D 06`, and — as the selector went from P to D —
- * `7E1 4008 = 22 7F 22` → `22 BF 22`. These tests pin exactly those bytes, so the next build
- * cannot quietly read a different byte of the same answer, and pin the refusals too: bytes that
- * cannot be an oil temperature or a selector position must leave the field at `--` rather than
- * put a number on the cluster.
+ * v5.14 read `7DF 4023`/`4050` as the engine oil (66 °C and 69 °C) and `7E1 4008` as the selector.
+ * The car's own drive of 2026-12-06 showed all three to be constants that move with something
+ * other than the value they were read as: `4023`/`4050` held their exact bytes from a 47 °C
+ * coolant to 71 °C, and `4008` walked `22 7F 22` → `22 86 23` → `22 88 23` with the selector held
+ * in P. `ENGINE OIL` therefore sat at a false `66 °C` and the gear badge at a false `D`.
+ *
+ * A guessed DID that answers a plausible byte is worse than no DID at all — this car has cost
+ * every version since v5.1 a drive for exactly that — so the three are out of the probe, and these
+ * tests hold them out (and hold the probe box printing an ordinary gear and temperature properly,
+ * which is what the removed `(D-1)` sentinel touched).
  */
 class OilGearDecodeTest {
 
-    /** `6A 80 59` — the first byte on the `A - 40` scale, the car's 66 °C. */
+    /** The probe must not ask the two constants again. */
     @Test
-    fun oil4023ReadsItsFirstByte() {
-        assertEquals(66, decodeOil4023(intArrayOf(0x6A, 0x80, 0x59)))
-        // The other bytes of the same answer are not this value: 0x80 would be 88 °C and 0x59 49 °C.
-        assertEquals(66, decodeOil4023(intArrayOf(0x6A)))
+    fun theFixedOilBytesAreNotProbed() {
+        assertFalse("7DF 4023 answered a constant, not a temperature", OIL_DIDS.contains(0x4023))
+        assertFalse("7DF 4050 answered a constant, not a temperature", OIL_DIDS.contains(0x4050))
+        // The real candidates this car's older logs found are still there.
+        assertEquals(true, OIL_DIDS.contains(0x4402))
     }
 
-    /** A byte outside a temperature's range is refused, not clamped. */
+    /** Nor the DID that moved with the selector held in P. */
     @Test
-    fun oil4023RefusesAnImpossibleByte() {
-        assertNull(decodeOil4023(IntArray(0)))
-        // 0x00 → -40 °C is the offset's floor; 0xFF → 215 °C is past any engine oil.
-        assertNull(decodeOil4023(intArrayOf(0xFF)))
-        assertEquals(-40, decodeOil4023(intArrayOf(0x00)))
-        assertEquals(160, decodeOil4023(intArrayOf(200)))
+    fun theMovingSelectorDidIsNotProbed() {
+        assertFalse("7E1 4008 moved in P — it is not the gear", GEAR_DIDS.contains(0x4008))
+        // The gear DIDs the car's own scan found stay.
+        assertEquals(true, GEAR_DIDS.contains(0x5881))
     }
 
-    /** `26 6D 06` — the second byte on the same scale, the car's 69 °C. */
+    /** A gear in the pinned box still reads `(D5)`, and a neutral `(N)` — no sentinel any more. */
     @Test
-    fun oil4050ReadsItsSecondByte() {
-        assertEquals(69, decodeOil4050(intArrayOf(0x26, 0x6D, 0x06)))
-        // One byte is not this answer at all — 0x26 alone would be a plausible 2 °C, and wrong.
-        assertNull(decodeOil4050(intArrayOf(0x26)))
-        assertNull(decodeOil4050(IntArray(0)))
-        assertNull(decodeOil4050(intArrayOf(0x26, 0xFF, 0x06)))
+    fun theProbeBoxWritesAGearAndANeutral() {
+        val gear = ProbeFinding("GEAR", "EGS 7E1", 0x5881, "05", 5, adopted = true, note = "2회 확인")
+        val neutral = ProbeFinding("GEAR", "EGS 7E1", 0x5881, "00", 0, adopted = true, note = "2회 확인")
+        assertEquals("GEAR · EGS 7E1 5881 ← 05 (D5) · 2회 확인", ProbeSummary.line(gear))
+        assertEquals("GEAR · EGS 7E1 5881 ← 00 (N) · 2회 확인", ProbeSummary.line(neutral))
     }
 
-    /** `22 7F 22` is P/N (0), `22 BF 22` is D ([GEAR4008_DRIVE]); nothing else is a position. */
+    /** And a real oil DID still prints with its °C unit. */
     @Test
-    fun gear4008ReadsTheSelectorPosition() {
-        assertEquals(0, decodeGear4008(intArrayOf(0x22, 0x7F, 0x22)))
-        assertEquals(GEAR4008_DRIVE, decodeGear4008(intArrayOf(0x22, 0xBF, 0x22)))
-        assertNull(decodeGear4008(intArrayOf(0x22, 0x00, 0x22)))
-        assertNull(decodeGear4008(intArrayOf(0x22)))
-        assertNull(decodeGear4008(IntArray(0)))
+    fun theProbeBoxWritesTheOilDid() {
+        val oil = ProbeFinding("ENG OIL", "DDE 7DF", 0x4402, "5A", 90, adopted = true, note = "2회 확인")
+        assertEquals("ENG OIL · DDE 7DF 4402 ← 5A (90°C) · 2회 확인", ProbeSummary.line(oil))
     }
 
-    /**
-     * The pinned box writes the position as `(D)`, and keeps the bytes it came from — the whole
-     * point of the provisional reading is that the next dump can compare them.
-     */
-    @Test
-    fun theProbeBoxWritesThePositionAndItsBytes() {
-        val drive = ProbeFinding(
-            "GEAR", "EGS 7E1", 0x4008, "22 BF 22", GEAR4008_DRIVE, true, "2회 확인"
-        )
-        val park = ProbeFinding("GEAR", "EGS 7E1", 0x4008, "22 7F 22", 0, true, "2회 확인")
-        assertEquals("GEAR · EGS 7E1 4008 ← 22 BF 22 (D) · 2회 확인", ProbeSummary.line(drive))
-        assertEquals("GEAR · EGS 7E1 4008 ← 22 7F 22 (N) · 2회 확인", ProbeSummary.line(park))
-        assertEquals("프로빙 결과\n" + ProbeSummary.line(drive), ProbeSummary.text(listOf(drive), null))
-    }
-
-    /** The two oil DIDs are written with the °C unit the box gives every other temperature. */
-    @Test
-    fun theProbeBoxWritesTheOilDids() {
-        val oil = ProbeFinding("ENG OIL", "DDE 7DF", 0x4023, "6A 80 59", 66, true, "2회 확인")
-        assertEquals("ENG OIL · DDE 7DF 4023 ← 6A 80 59 (66°C) · 2회 확인", ProbeSummary.line(oil))
+    private companion object {
+        /**
+         * The probe's own candidate lists. They are `private` in `ObdManager`; a test that pins a
+         * DID **out** of them only needs to read them, so the visibility is `internal` there.
+         */
+        val OIL_DIDS: IntArray get() = com.hyteck.bmwf07launcher.obd.ObdManager.OIL_DIDS
+        val GEAR_DIDS: IntArray get() = com.hyteck.bmwf07launcher.obd.ObdManager.GEAR_DIDS
     }
 }

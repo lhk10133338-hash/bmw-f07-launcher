@@ -937,7 +937,7 @@ class ObdManager private constructor(context: Context) {
         ObdLog.add("7DF 방송 프로빙 시작 · 후보 ${probeQueue.sumOf { it.candidates.size }}개")
         // v5.14 — said once per session, so the settings log answers why the tire card stays at
         // `-- bar` instead of leaving the user to wonder whether the probe is still trying.
-        ObdLog.add("TPMS 프로빙 비활성(v5.14) · 7DF·6F1 계열 모두 응답 없음 — 타이어 카드는 -- bar 유지")
+        ObdLog.add("TPMS 프로빙 비활성 · 7DF·6F1 계열 모두 응답 없음 — 타이어 카드는 -- bar 유지")
     }
 
     private fun ddeCandidates(dids: IntArray): List<DidPlan> =
@@ -1177,9 +1177,6 @@ class ObdManager private constructor(context: Context) {
         // degrees, and `4506` came back as a plain byte of °C in the F-series logs.
         0x4002, 0x4004 -> decodeQuarterCelsius(data)
         0x4506 -> decodeRawCelsius(data)
-        // v5.14 (2026-12-06) — the two engine oil bytes the car's own dump found (see [OIL_DIDS]).
-        0x4023 -> decodeOil4023(data)
-        0x4050 -> decodeOil4050(data)
         0x403B -> decodeByteGrams(data)
         0x4500 -> decodeTorque(data)
         0x4077 -> decodeMafKgPerHour(data)
@@ -1190,8 +1187,6 @@ class ObdManager private constructor(context: Context) {
         // `7DF` broadcast answered `00 00` for it, which took the gear badge to a false `N`.
         0x6000 -> decodeAtf6000(data)
         0xDA0A, 0xD031 -> decodeGear(data)
-        // v5.14 — the gearbox's `4008` names the selector position, not a gear (see [GEAR_DIDS]).
-        0x4008 -> decodeGear4008(data)
         // v5.5 — `4034` is the DDE's fuel level as the car's own DID scan on 2026-12-04 found it;
         // its scale is its own, so it is read before the E-series `5824` reader below.
         0x4034 -> decodeFuelLevel4034(data)
@@ -1435,14 +1430,6 @@ class ObdManager private constructor(context: Context) {
         val plan = gearPlan ?: return
         val raw = readPlan(session, plan) ?: return
         when (raw) {
-            // v5.14 — `22 4008` answered. It says which way the selector points and nothing more,
-            // so the badge shows `D` and [updateGearEstimate] is left free to put the gear number
-            // on it from the revs; in P/N there is no number to want.
-            GEAR4008_DRIVE -> {
-                lastGear = "D"
-                lastGearSource = "EGS"
-                lastGearEgsAt = SystemClock.elapsedRealtime()
-            }
             0 -> {
                 lastGear = "N"
                 lastGearSource = "EGS"
@@ -1574,11 +1561,11 @@ class ObdManager private constructor(context: Context) {
     private fun updateGearEstimate() {
         val egsFresh = lastGearSource == "EGS" &&
             SystemClock.elapsedRealtime() - lastGearEgsAt < GEAR_EGS_TTL_MS
-        // v5.14 — `22 4008` answers `D` with no gear in it, so while that answer is fresh the
-        // ratio below may write the number on it (`D` → `D6`). Any other EGS figure is a gear.
-        val positionOnly = egsFresh && lastGear == "D"
-        if (egsFresh && !positionOnly) return
-        if (lastGearSource == "EGS" && !positionOnly) {
+        // v5.15 (2026-12-06) — the selector DIDs are gone (`7E1 4008` moved while the car stayed in
+        // P, see [GEAR_DIDS]), so every EGS figure here is a real gear again and the estimate has
+        // nothing to write over it.
+        if (egsFresh) return
+        if (lastGearSource == "EGS") {
             // The transmission stopped answering: its last gear is not the current one any more.
             lastGear = null
             lastGearSource = null
@@ -1587,11 +1574,9 @@ class ObdManager private constructor(context: Context) {
         val speed = lastSpeed ?: return
         if (speed < 1) {
             // Standing still: no ratio to read, and a gear left over from the last drive would be
-            // a lie on the bar. The gearbox's own `D`/`N` is not a guess and stays.
-            if (lastGearSource != "EGS") {
-                lastGear = null
-                lastGearSource = null
-            }
+            // a lie on the bar.
+            lastGear = null
+            lastGearSource = null
             return
         }
         if (speed < 20 || rpm < 700) return
@@ -1884,13 +1869,13 @@ class ObdManager private constructor(context: Context) {
          * `DA12` the gearbox oil; `5881`/`DA0A`/`D031` the engaged gear. The E-series DIDs that
          * came before (`5806`, `4600`, `5774`, …) stay in the list as the fallback order.
          */
-        private val OIL_DIDS = intArrayOf(
-            // v5.14 (2026-12-06) — the car's own `응답 DID 값 읽기` dump found the engine oil here.
-            // With the coolant at 71 °C and the ATF at 46~47 °C, `7DF 4023` answered `6A 80 59`
-            // (`0x6A - 40` = 66 °C) and `7DF 4050` answered `26 6D 06` (`0x6D - 40` = 69 °C) —
-            // two oil-warm figures six degrees apart, right beside the coolant's own. So the two
-            // DIDs are asked before every guess in the list below.
-            0x4023, 0x4050,
+        internal val OIL_DIDS = intArrayOf(
+            // v5.15 (2026-12-06) — `4023` and `4050` are gone again. v5.14 put them first because the
+            // car's dump answered `7DF 4023 = 6A 80 59` (66 °C on the `A - 40` scale) and
+            // `7DF 4050 = 26 6D 06` (69 °C), right beside a 71 °C coolant. The on-road test of
+            // 2026-12-06 then held both at exactly those bytes from a 47 °C coolant to 71 °C: a
+            // figure that never moves is a constant, not a temperature, and it pinned `ENGINE OIL`
+            // at a false 66 °C. They are out of the probe; the guess list below is what is left.
             0x4402, 0x4408, 0x4001,
             // v5.4 — the rest of the F-series oil block, and the two E-series bytes the older
             // probe never reached. `403B` answering on this car says the whole 40xx block is
@@ -1905,13 +1890,13 @@ class ObdManager private constructor(context: Context) {
             0x6000,
             0x4650, 0xDA12
         )
-        private val GEAR_DIDS = intArrayOf(
-            // v5.14 (2026-12-06) — the one DID that followed the selector in the car's dump: on the
-            // gearbox's own `7E1`, `4008` read `22 7F 22` in P and `22 BF 22` in D (`4009` moved
-            // with it, `01 7F 22` → `01 BF 22`). Its second byte is read as the position — `7F`
-            // P/N, `BF` D — by [decodeGear4008]. That is a provisional reading (the DID carries no
-            // gear number), so the raw bytes stay in [ProbeSummary] for the next dump to compare.
-            0x4008,
+        internal val GEAR_DIDS = intArrayOf(
+            // v5.15 (2026-12-06) — `4008` is gone again. v5.14 took it as the selector position
+            // because the car's dump saw `7E1 4008 = 22 7F 22` in P become `22 BF 22` in D. The
+            // on-road test of 2026-12-06 held the selector in P and watched the same DID walk
+            // `22 7F 22` → `22 86 23` → `22 88 23`: it moves with something that is not the gear,
+            // so nothing is read from it any more, and the badge is left to the real gear DIDs
+            // below — or, when they stay silent, to the rev/speed estimate.
             // v5.10 — `_AKTUELLER_GANG` was `600C` on `7E1`: one byte, `0` = P/N, `1`~`8` = D1~D8.
             // v5.12 (2026-12-06) — it is gone from the probe. The car's own `7E1` DID scan answered
             // nothing in `6000`..`60FF`, and the `7DF` fallback answered `00 00` for `600C` twice a

@@ -335,6 +335,29 @@ class SportClusterView @JvmOverloads constructor(
         private val SPEED_COLORS = F1.STOPS
 
         private val RPM_COLORS = F1.STOPS
+
+        /** v5.15 — the wash under a lit band: `alpha(w) = 215 (1 - w)^1.65` at five stops. */
+        private val WASH_COLORS = intArrayOf(
+            0x0005070A,
+            0x2805070A,
+            0x5305070A,
+            0x8C05070A.toInt(),
+            0xD705070A.toInt()
+        )
+        private val WASH_STOPS = floatArrayOf(0f, 0.25f, 0.5f, 0.75f, 1f)
+
+        /** The two ends of a ribbon, where its silver wings run in (v5.15: one array, not one a frame). */
+        private val WING_ENDS = floatArrayOf(0f, 1f)
+
+        /** The media bar's three chips, drawn and measured on every frame — the same three. */
+        private val SHORTCUT_CHIPS = listOf(
+            Shortcut.HOME to "HOME",
+            Shortcut.SPLIT to "SPLIT v4.21",
+            Shortcut.NAVER to "NAVER MAP"
+        )
+
+        /** The media bar's line when nothing is playing. */
+        internal const val NO_SONG = "재생 중인 앱 없음"
     }
 
     /** The three one-touch shortcuts on the media bar's right (v5.3 — they are real buttons). */
@@ -359,6 +382,23 @@ class SportClusterView @JvmOverloads constructor(
     private var reading: HudReading = HudReading()
     private var clockMain = ""
     private var nowPlaying: NowPlaying.Snapshot? = null
+
+    // ------------------------------------------------- v5.15 — text made on the reading
+    //
+    // Everything on this screen that depends only on the reading (the six cells, the tires, the
+    // estimates, the media line) was formatted again on every frame — some twenty `String`s and a
+    // `List` per paint on a screen that repaints at 60 fps. They are made when a reading arrives
+    // (three or four times a second) instead.
+
+    private var cells: List<Cell> = buildCells(HudReading())
+    private var boostText: String? = null
+    private var econText: String? = null
+    private val tirePsi = arrayOf("--", "--", "--", "--")
+    private val tireTemp = arrayOf("--°C", "--°C", "--°C", "--°C")
+    private var torqueText: String? = null
+    private var powerText: String? = null
+    private var songLine: String = NO_SONG
+
 
     private var entrance = 1f
     private var entranceAnim: ValueAnimator? = null
@@ -386,6 +426,14 @@ class SportClusterView @JvmOverloads constructor(
      */
     private val speedPulseAt = LongArray(SPEED_TICKS.size) { NEVER }
     private val rpmPulseAt = LongArray(RPM_TICKS.size) { NEVER }
+
+    /** v5.15 — the shift lights' halo picture, made on the first frame and kept (see [Glow.led]). */
+    private var shiftGlow: Glow.Led? = null
+
+    private fun ledGlow(cellW: Float, height: Float): Glow.Led {
+        shiftGlow?.let { return it }
+        return Glow.led(cellW, height).also { shiftGlow = it }
+    }
 
     /**
      * The smoothed readings the needle, the number and the tick pulses all share (v5.1).
@@ -500,9 +548,65 @@ class SportClusterView @JvmOverloads constructor(
         textSkewX = F1.SKEW
     }
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+
+    /**
+     * v5.15 — the paint the pre-rendered glows are drawn with ([Glow]).
+     *
+     * Its own, because [fill] carries a colour's alpha from one shape to the next, and a bitmap's
+     * draw multiplies by the paint's alpha; the glow's own tint already holds the opacity.
+     */
+    private val glowPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val path = Path()
     private val shape = Path()
     private val rect = RectF()
+
+    // ------------------------------------------------------- v5.15 — no per-frame garbage
+    //
+    // The cluster repaints at 60 fps while a needle sweeps, so anything `onDraw` builds again on
+    // every frame is 60 allocations a second on a car head unit's small heap — and a GC pause
+    // there is a dropped frame. The gradients, paths and points below are the ones `onDraw` used to
+    // create per call, kept instead: same pixels, nothing to collect.
+
+    /** The two corner washes of the background — the same two gradients on every frame. */
+    private val bgWashLeft = LinearGradient(
+        120f, 620f, 780f, 60f, 0x332E7BFF, 0x00000000, Shader.TileMode.CLAMP
+    )
+    private val bgWashRight = LinearGradient(
+        DESIGN_W - 60f, 620f, DESIGN_W - 760f, 60f, 0x33FF2D2D, 0x00000000, Shader.TileMode.CLAMP
+    )
+
+    /** The ribbon's two paths, refilled each frame instead of reallocated (`reset()` keeps capacity). */
+    private val ribbonWhole = Path()
+    private val ribbonLit = Path()
+
+    /** Scratch points for the walk along a ribbon edge. */
+    private val pointA = PointF()
+    private val pointB = PointF()
+    private val pointC = PointF()
+    private val pointD = PointF()
+    private val pointE = PointF()
+    private val wingPoint = PointF()
+
+    /** The ribbons' outer frames never change; they are built on the first frame. */
+    private val speedOutline = polylineInto(Path(), SPEED_OUTER)
+    private val rpmOutline = polylineInto(Path(), RPM_OUTER)
+
+    /**
+     * The lit band's colour gradient — it runs along the ribbon's own axis from its two ends, so it
+     * is the same gradient whatever the reading; only the wash under it follows the needle.
+     */
+    private val speedLitShader = LinearGradient(
+        SPEED_OUTER[0].x, SPEED_OUTER[0].y, SPEED_OUTER[2].x, SPEED_OUTER[2].y,
+        SPEED_COLORS, F1.SPEED_STOP_POSITIONS, Shader.TileMode.CLAMP
+    )
+    private val rpmLitShader = LinearGradient(
+        RPM_OUTER[0].x, RPM_OUTER[0].y, RPM_OUTER[2].x, RPM_OUTER[2].y,
+        RPM_COLORS, F1.RPM_STOP_POSITIONS, Shader.TileMode.CLAMP
+    )
+
+    /** The numbers the hero digits last drew, so a steady value is not a new `String` per frame. */
+    private val digitText = arrayOfNulls<String>(2)
+    private val digitValue = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE)
 
     init {
         setWillNotDraw(false)
@@ -511,9 +615,12 @@ class SportClusterView @JvmOverloads constructor(
         // v5.13 and earlier forced LAYER_TYPE_SOFTWARE so the needle's BlurMaskFilter glow would
         // survive, because a hardware canvas ignores a mask filter. The cost was the whole
         // 2560×720 cluster rasterised on the car unit's CPU on every frame of a needle sweep or a
-        // tick pulse — which is exactly where the frames were being lost. Every glow is now drawn
-        // as stacked translucent strokes (see [blade] and [drawShiftLights]), which a hardware
-        // canvas renders as cheap geometry, so the layer type is left at the default.
+        // tick pulse — which is exactly where the frames were being lost, so the layer type stays
+        // at the default.
+        //
+        // v5.15 — the soft lights are not given up for that: each is blurred once into a small
+        // picture and drawn as one textured quad ([Glow]), which is what the hardware canvas can
+        // keep, and `ClusterRenderingTest` holds the layer type here.
         setBackgroundColor(0xFF05070A.toInt())
         rail.selected = ModeRail.Item.CAR
         rail.onPick = { item -> onRailPick?.invoke(item) }
@@ -536,6 +643,7 @@ class SportClusterView @JvmOverloads constructor(
         }
         lastRawAt = now
         reading = next
+        refreshText(next)
         invalidate()
     }
 
@@ -547,12 +655,85 @@ class SportClusterView @JvmOverloads constructor(
 
     fun setNowPlaying(snapshot: NowPlaying.Snapshot?) {
         nowPlaying = snapshot
+        // v5.15 — the media line was joined into a `String` (and a `List`) on every frame.
+        songLine = when {
+            snapshot?.hasSession != true -> NO_SONG
+            else -> listOf(snapshot.app, snapshot.title, snapshot.artist)
+                .filter { it.isNotBlank() }
+                .joinToString(" / ")
+        }
         invalidate()
     }
 
     fun setRailSelected(item: ModeRail.Item?) {
         rail.selected = item
     }
+
+    /**
+     * v5.15 — everything a reading writes as text, made once per reading (see the fields above).
+     *
+     * The values themselves are formatted exactly as the draw used to: the same `$it°C`, `%.1f`,
+     * `REGEN …g` and `--` fallbacks, so the screen reads the same.
+     */
+    private fun refreshText(reading: HudReading) {
+        cells = buildCells(reading)
+        boostText = reading.boostBar?.let { "%.1f".format(it) }
+        econText = reading.econKmL?.let { "%.1f".format(it) }
+        tirePsi[0] = psiText(reading.tpms.fr.bar)
+        tirePsi[1] = psiText(reading.tpms.fl.bar)
+        tirePsi[2] = psiText(reading.tpms.rr.bar)
+        tirePsi[3] = psiText(reading.tpms.rl.bar)
+        tireTemp[0] = reading.tpms.fr.celsius?.let { "$it°C" } ?: "--°C"
+        tireTemp[1] = reading.tpms.fl.celsius?.let { "$it°C" } ?: "--°C"
+        tireTemp[2] = reading.tpms.rr.celsius?.let { "$it°C" } ?: "--°C"
+        tireTemp[3] = reading.tpms.rl.celsius?.let { "$it°C" } ?: "--°C"
+        val (torque, power) = torqueAndPower(reading)
+        torqueText = torque
+        powerText = power
+    }
+
+    private fun psiText(bar: Float?): String =
+        bar?.let { kotlin.math.round(it * 14.5038f).toInt().toString() } ?: "--"
+
+    /** The six telemetry cells of the live vehicle card, from one reading. */
+    private fun buildCells(reading: HudReading): List<Cell> = listOf(
+        Cell(
+            "COOLANT TEMP",
+            reading.coolant?.let { "$it°C" },
+            reading.coolant?.let { ((it - 40) / 80f).coerceIn(0f, 1f) } ?: 0f,
+            VALUE_COOLANT
+        ),
+        Cell(
+            "DPF STATUS",
+            reading.dpfGrams?.let { if (reading.regen) "REGEN ${it}g" else "${it}g" },
+            reading.dpfGrams?.let { (it / 30f).coerceIn(0f, 1f) } ?: 0f,
+            if (reading.regen) VALUE_DPF else VALUE_NEUTRAL
+        ),
+        Cell(
+            "ENGINE OIL",
+            reading.oil?.let { "$it°C" },
+            reading.oil?.let { ((it - 40) / 80f).coerceIn(0f, 1f) } ?: 0f,
+            VALUE_OIL
+        ),
+        Cell(
+            "BATTERY",
+            reading.battery?.let { "%.1f V".format(it) },
+            reading.battery?.let { ((it - 11) / 4.0).coerceIn(0.0, 1.0).toFloat() } ?: 0f,
+            VALUE_NEUTRAL
+        ),
+        Cell(
+            "ATF (8HP)",
+            reading.atf?.let { "$it°C" },
+            reading.atf?.let { ((it - 30) / 90f).coerceIn(0f, 1f) } ?: 0f,
+            VALUE_ATF
+        ),
+        Cell(
+            "FUEL LEVEL",
+            reading.fuelPct?.let { "$it%" },
+            reading.fuelPct?.let { (it / 100f).coerceIn(0f, 1f) } ?: 0f,
+            VALUE_FUEL
+        )
+    )
 
     /** Stops every animation and frame clock this screen owns when it leaves the window. */
     override fun onDetachedFromWindow() {
@@ -839,13 +1020,11 @@ class SportClusterView @JvmOverloads constructor(
         fill.shader = null
         fill.color = BG
         canvas.drawRect(0f, 0f, DESIGN_W, DESIGN_H, fill)
-        fill.shader = LinearGradient(
-            120f, 620f, 780f, 60f, 0x332E7BFF, 0x00000000, Shader.TileMode.CLAMP
-        )
+        // v5.15 — the two corner washes are the same two gradients on every frame, so they are
+        // made once (two fewer shaders per frame on the screen that repaints at 60 fps).
+        fill.shader = bgWashLeft
         canvas.drawRect(0f, 0f, DESIGN_W, DESIGN_H, fill)
-        fill.shader = LinearGradient(
-            DESIGN_W - 60f, 620f, DESIGN_W - 760f, 60f, 0x33FF2D2D, 0x00000000, Shader.TileMode.CLAMP
-        )
+        fill.shader = bgWashRight
         canvas.drawRect(0f, 0f, DESIGN_W, DESIGN_H, fill)
         fill.shader = null
 
@@ -945,16 +1124,10 @@ class SportClusterView @JvmOverloads constructor(
                 // Three layers make the LED look lit: a wide halo that spills out of the capsule,
                 // a strong glow around the sliver, and a bright near-white core.
                 //
-                // v5.14 — the halo and the glow were two BlurMaskFilters, which only exist on a
-                // software canvas. They are now two translucent rectangles that grow further out
-                // with each step, the same light falling off in three visible bands; the GPU
-                // draws them as plain fills.
-                fill.color = color and 0x22FFFFFF
-                rect.set(x - 10f, top - 10f, x + cellW + 10f, top + height + 10f)
-                canvas.drawRect(rect, fill)
-                fill.color = color and 0x55FFFFFF
-                rect.set(x - 3f, top - 3f, x + cellW + 3f, top + height + 3f)
-                canvas.drawRect(rect, fill)
+                // v5.15 — the halo is the v5.4 blurred light again, made once and drawn as one
+                // picture (see [Glow.led]): v5.14's two translucent rectangles put every lit LED
+                // in a visible box, with a striped double glow between neighbours.
+                Glow.drawLed(canvas, ledGlow(cellW, height), x, top, cellW, height, color, glowPaint)
                 fill.color = color
                 canvas.drawRoundRect(x, top, x + cellW, top + height, 2.5f, 2.5f, fill)
                 fill.color = F1.blend(color, 0xFFFFFFFF.toInt(), 0.55f)
@@ -984,7 +1157,7 @@ class SportClusterView @JvmOverloads constructor(
             canvas,
             SPEED_OUTER,
             SPEED_INNER,
-            ratio, SPEED_COLORS, F1.SPEED_STOP_POSITIONS, SPEED_TICKS, SPEED_MAX, speedPulseAt, 1f,
+            ratio, SPEED_TICKS, SPEED_MAX, speedPulseAt, 1f,
             0xFF6FE8FF.toInt()
         )
 
@@ -995,7 +1168,7 @@ class SportClusterView @JvmOverloads constructor(
         text.color = 0xFF6FE8FF.toInt()
         F1.centeredText(canvas, text, "SPEED", SPEED_HERO_X, 186f)
 
-        bigDigits(canvas, speed, SPEED_HERO_X, SPEED_HERO_Y, SPEED_HERO_SIZE, SPEED_INK)
+        bigDigits(canvas, speed, SPEED_HERO_X, SPEED_HERO_Y, SPEED_HERO_SIZE, SPEED_INK, 0)
         text.typeface = orbitronBold
         text.textSize = 24f
         text.letterSpacing = 0.06f
@@ -1013,7 +1186,7 @@ class SportClusterView @JvmOverloads constructor(
             canvas,
             RPM_OUTER,
             RPM_INNER,
-            ratio, RPM_COLORS, F1.RPM_STOP_POSITIONS, RPM_TICKS, RPM_MAX, rpmPulseAt, RPM_TICK_SCALE,
+            ratio, RPM_TICKS, RPM_MAX, rpmPulseAt, RPM_TICK_SCALE,
             0xFFFF6A5A.toInt()
         )
 
@@ -1024,7 +1197,7 @@ class SportClusterView @JvmOverloads constructor(
         text.color = 0xFFFF6A5A.toInt()
         F1.centeredText(canvas, text, "RPM", RPM_HERO_X, 214f)
 
-        bigDigits(canvas, rpm, RPM_HERO_X, RPM_HERO_Y, RPM_HERO_SIZE, 0xFFFF3A2E.toInt())
+        bigDigits(canvas, rpm, RPM_HERO_X, RPM_HERO_Y, RPM_HERO_SIZE, 0xFFFF3A2E.toInt(), 1)
         text.typeface = orbitronBold
         text.textSize = 20f
         text.letterSpacing = 0.10f
@@ -1045,15 +1218,21 @@ class SportClusterView @JvmOverloads constructor(
         cx: Float,
         cy: Float,
         size: Float,
-        color: Int
+        color: Int,
+        slot: Int
     ) {
         text.letterSpacing = 0f
         text.textSkewX = 0f
         if (value != null) {
+            // v5.15 — a speed that has not changed is not a new `String` on every frame.
+            if (digitValue[slot] != value) {
+                digitValue[slot] = value
+                digitText[slot] = value.toString()
+            }
             text.typeface = dseg
             text.textSize = size
             text.color = color
-            F1.centeredText(canvas, text, value.toString(), cx, cy)
+            F1.centeredText(canvas, text, digitText[slot]!!, cx, cy)
         } else {
             text.typeface = orbitronBold
             text.textSize = size * 0.55f
@@ -1083,48 +1262,37 @@ class SportClusterView @JvmOverloads constructor(
         out: Array<PointF>,
         inn: Array<PointF>,
         ratio: Float,
-        colors: IntArray,
-        positions: FloatArray,
         ticks: Array<String>,
         maxValue: Float,
         pulses: LongArray,
         tickScale: Float,
         pulseNeon: Int
     ) {
-        val whole = ribbonPath(out, inn, 0f, 1f)
+        val whole = ribbonPathInto(out, inn, 0f, 1f, ribbonWhole)
         fill.shader = null
         fill.color = RIBBON_DARK
         canvas.drawPath(whole, fill)
 
         if (ratio > 0.001f) {
-            val lit = ribbonPath(out, inn, 0f, ratio)
-            val from = pathPoint(out, 0f)
-            val to = pathPoint(out, 1f)
-            fill.shader = LinearGradient(
-                from.x, from.y, to.x, to.y, colors, positions, Shader.TileMode.CLAMP
-            )
+            val lit = ribbonPathInto(out, inn, 0f, ratio, ribbonLit)
+            // v5.15 — the band's colour gradient runs between the ribbon's two ends, which never
+            // move, so it is the one made with the view rather than a new shader per frame.
+            fill.shader = if (out === SPEED_OUTER) speedLitShader else rpmLitShader
             canvas.drawPath(lit, fill)
             fill.shader = null
 
             // The inner edge is quieter than the outer one: a wash of the panel colour, clipped to
             // the lit ribbon, runs from transparent outside to nearly opaque inside.
             val midT = ratio * 0.5f
-            val outside = pathPoint(out, midT)
-            val inside = pathPoint(inn, midT)
+            val outside = pathPointInto(out, midT, pointA)
+            val inside = pathPointInto(inn, midT, pointB)
             canvas.save()
             canvas.clipPath(lit)
             // alpha(w) = 215 * (1 - w)^1.65, sampled at five stops: the band dissolves into the
             // dark instead of ending on a drawn inner line (the user's v12 instruction).
             fill.shader = LinearGradient(
                 outside.x, outside.y, inside.x, inside.y,
-                intArrayOf(
-                    0x0005070A,
-                    0x2805070A,
-                    0x5305070A,
-                    0x8C05070A.toInt(),
-                    0xD705070A.toInt()
-                ),
-                floatArrayOf(0f, 0.25f, 0.5f, 0.75f, 1f),
+                WASH_COLORS, WASH_STOPS,
                 Shader.TileMode.CLAMP
             )
             canvas.drawRect(0f, 0f, DESIGN_W, DESIGN_H, fill)
@@ -1137,16 +1305,16 @@ class SportClusterView @JvmOverloads constructor(
         // ribbon fades into the dark there instead of being outlined.
         stroke.color = 0xFFC9D2DE.toInt()
         stroke.strokeWidth = 2.6f
-        canvas.drawPath(polyline(out), stroke)
+        canvas.drawPath(if (out === SPEED_OUTER) speedOutline else rpmOutline, stroke)
         stroke.color = 0x55FFFFFF
         stroke.strokeWidth = 1f
-        canvas.drawPath(polyline(out), stroke)
+        canvas.drawPath(if (out === SPEED_OUTER) speedOutline else rpmOutline, stroke)
         stroke.color = 0xFFC9D2DE.toInt()
         stroke.strokeWidth = 2f
-        for (t in floatArrayOf(0f, 1f)) {
-            val a = pathPoint(out, t)
-            val b = pathPoint(inn, t)
-            val wing = lerp(a, b, 0.65f)
+        for (t in WING_ENDS) {
+            val a = pathPointInto(out, t, pointA)
+            val b = pathPointInto(inn, t, pointB)
+            val wing = lerpInto(a, b, 0.65f, wingPoint)
             canvas.drawLine(a.x, a.y, wing.x, wing.y, stroke)
         }
 
@@ -1160,17 +1328,20 @@ class SportClusterView @JvmOverloads constructor(
         for (index in ticks.indices) {
             val label = ticks[index]
             val t = valueToT(label.toFloat() * tickScale, maxValue)
-            val outer = pathPoint(out, t)
-            val inner = pathPoint(inn, t)
-            val tickFrom = lerp(outer, inner, 0.20f)
-            val tickTo = lerp(outer, inner, 0.30f)
+            val outer = pathPointInto(out, t, pointA)
+            val inner = pathPointInto(inn, t, pointB)
+            val tickFrom = lerpInto(outer, inner, 0.20f, pointC)
+            val tickTo = lerpInto(outer, inner, 0.30f, pointD)
             stroke.color = 0x88FFFFFF.toInt()
             stroke.strokeWidth = 1.4f
             canvas.drawLine(tickFrom.x, tickFrom.y, tickTo.x, tickTo.y, stroke)
             val amount = pulseAmount(pulses.getOrElse(index) { NEVER })
             if (amount <= 0.01f) {
                 val tLabel = t.coerceIn(0.035f, 0.965f)
-                val labelAt = lerp(pathPoint(out, tLabel), pathPoint(inn, tLabel), 0.45f)
+                val labelAt = lerpInto(
+                    pathPointInto(out, tLabel, pointA), pathPointInto(inn, tLabel, pointB),
+                    0.45f, pointE
+                )
                 text.textSize = 22f
                 text.color = 0xFFDCE3EC.toInt()
                 val metrics = text.fontMetrics
@@ -1185,10 +1356,8 @@ class SportClusterView @JvmOverloads constructor(
         // transparent) and is blurred, so it glows instead of being a hard painted line
         // (the user's 2026-12-04 detail).
         if (ratio > 0.001f) {
-            val outer = pathPoint(out, ratio)
-            val inner = pathPoint(inn, ratio)
-            val from = outer
-            val to = inner
+            val from = pathPointInto(out, ratio, pointA)
+            val to = pathPointInto(inn, ratio, pointB)
             canvas.save()
             canvas.clipPath(whole)
 
@@ -1197,11 +1366,11 @@ class SportClusterView @JvmOverloads constructor(
             //    lightsabre that read clearly on that darker band drowned in it — so the three
             //    layers keep the v5.0 geometry (same from/to, same clip, same length) and are
             //    strengthened in colour, opacity and width instead.
-            blade(canvas, from, to, 0xE6FF001A.toInt(), 52f)
+            blade(canvas, from, to, 0xE6FF001A.toInt(), 52f, 18f)
             // 2) the red-coral light inside it
-            blade(canvas, from, to, 0xFFFF3344.toInt(), 24f)
+            blade(canvas, from, to, 0xFFFF3344.toInt(), 24f, 7f)
             // 3) the white core — thin, nearly opaque, so the red never swallows it
-            blade(canvas, from, to, 0xFFFFFFFF.toInt(), 9f)
+            blade(canvas, from, to, 0xFFFFFFFF.toInt(), 9f, 1.5f)
 
             stroke.shader = null
             stroke.alpha = 255
@@ -1222,7 +1391,10 @@ class SportClusterView @JvmOverloads constructor(
                 val label = ticks[index]
                 val t = valueToT(label.toFloat() * tickScale, maxValue)
                 val tLabel = t.coerceIn(0.035f, 0.965f)
-                val labelAt = lerp(pathPoint(out, tLabel), pathPoint(inn, tLabel), 0.45f)
+                val labelAt = lerpInto(
+                    pathPointInto(out, tLabel, pointA), pathPointInto(inn, tLabel, pointB),
+                    0.45f, pointE
+                )
                 text.textSize = 22f * (1f + PULSE_GROW * amount)
                 text.color = F1.blend(0xFFDCE3EC.toInt(), pulseNeon, amount)
                 val metrics = text.fontMetrics
@@ -1234,100 +1406,89 @@ class SportClusterView @JvmOverloads constructor(
     }
 
     /**
-     * One layer of the needle: a line from [from] to [to] in [color] with [width] px of core, its
-     * light falling off over two more strokes round it.
+     * One layer of the needle — the v5.5 light, drawn as a pre-rendered picture.
      *
-     * v5.14 (2026-12-06) — the softening was a BlurMaskFilter on a software layer until v5.13,
-     * which meant the whole cluster was rasterised on the CPU every frame. A hardware canvas
-     * ignores a mask filter, so the fall-off is drawn instead: the same line twice more before the
-     * core, each wider and fainter (1.35× at 40 % of the colour's alpha, then 1.9× at 16 %). Two
-     * extra strokes cost nothing on the GPU, and the pair gives the core the same soft edge the
-     * blur did — the sabre's own two cores (the 24 px red-coral inside the 52 px red, and the 9 px
-     * white inside that) are unchanged, because each is still one [blade] call at its own colour.
+     * v5.14 (2026-12-06) took the needle off the software layer and drew its softening as two
+     * extra strokes (1.35× at 40 % and 1.9× at 16 %). A stroke is a solid shape, so on the screen
+     * the bloom became three red bands with a hard edge along each — visible on the preview. The
+     * layer is now the same white capsule v5.5 blurred ([Glow.sabre] draws it once on a software
+     * canvas, where a mask filter still exists) and it is tinted and stretched along the line when
+     * drawn: one textured quad instead of three strokes, and the soft light the user approved.
      *
-     * v5.5 (2026-12-04): the line, its length, its angle and the ribbon clip are the v5.0 ones to
-     * the pixel; what changed is how the light falls along it. The original gradient ran straight
-     * from full colour at the outer end to nothing at the inner one, so over the bright v5.4
-     * spectrum every layer was already half faded over the middle of the band and the blade read as
-     * a smudge on the edge of the lit gauge. The first three quarters are at full strength now and
-     * only the last quarter fades out — a light sabre whose whole length is visible, with a soft
-     * tip where it dies into the band.
+     * The geometry is untouched: same three calls, same widths (52 / 24 / 9 px), same blurs
+     * (18 / 7 / 1.5 px), same colours, same clip, same from/to — the blade's length, angle and
+     * silhouette are v5.0's to the pixel.
      */
-    private fun blade(canvas: Canvas, from: PointF, to: PointF, color: Int, width: Float) {
-        val faded = color and 0x00FFFFFF
-        stroke.shader = LinearGradient(
-            from.x, from.y, to.x, to.y,
-            intArrayOf(color, color, faded),
-            floatArrayOf(0f, 0.85f, 1f),
-            Shader.TileMode.CLAMP
+    private fun blade(canvas: Canvas, from: PointF, to: PointF, color: Int, width: Float, blur: Float) {
+        Glow.drawSabre(
+            canvas, Glow.sabre(width, blur), from.x, from.y, to.x, to.y, color, glowPaint
         )
-        val alpha = (color ushr 24) and 0xFF
-        // The glow: two wider, fainter copies of the same line under the core.
-        stroke.strokeWidth = width * 1.9f
-        stroke.alpha = (alpha * 0.16f).toInt()
-        canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
-        stroke.strokeWidth = width * 1.35f
-        stroke.alpha = (alpha * 0.40f).toInt()
-        canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
-        // The core, at the colour and opacity the caller asked for.
-        stroke.strokeWidth = width
-        stroke.alpha = alpha
-        canvas.drawLine(from.x, from.y, to.x, to.y, stroke)
-        stroke.alpha = 255
-        stroke.shader = null
     }
 
     /** Linear value → position on the gauge (0..1); the ticks and the needle share it. */
     private fun valueToT(value: Float, maxValue: Float): Float =
         (value / maxValue).coerceIn(0f, 1f)
 
-    /** A point at the normalised distance [t] along a three-point polyline. */
-    private fun pathPoint(points: Array<PointF>, t: Float): PointF {
+    /**
+     * A point at the normalised distance [t] along a three-point polyline, written into [into].
+     *
+     * v5.15 — this used to return a fresh `PointF` (and `lerp` another), which meant the two
+     * ribbons built roughly 350 short-lived objects on every frame of a needle sweep. The caller
+     * hands in its own point instead, so a sweep builds none.
+     */
+    private fun pathPointInto(points: Array<PointF>, t: Float, into: PointF): PointF {
         val first = hypot(points[1].x - points[0].x, points[1].y - points[0].y)
         val second = hypot(points[2].x - points[1].x, points[2].y - points[1].y)
         val total = first + second
-        if (total <= 0.0001f) return points[0]
+        if (total <= 0.0001f) {
+            into.set(points[0])
+            return into
+        }
         val distance = t.coerceIn(0f, 1f) * total
         return if (distance <= first) {
-            lerp(points[0], points[1], distance / first)
+            lerpInto(points[0], points[1], distance / first, into)
         } else {
-            lerp(points[1], points[2], (distance - first) / second)
+            lerpInto(points[1], points[2], (distance - first) / second, into)
         }
     }
 
-    /** The band between the two edges from [from] to [to] (both 0..1 along the gauge). */
-    private fun ribbonPath(
+    /** The band between the two edges from [from] to [to] (both 0..1 along the gauge), into [into]. */
+    private fun ribbonPathInto(
         out: Array<PointF>,
         inn: Array<PointF>,
         from: Float,
-        to: Float
+        to: Float,
+        into: Path
     ): Path {
-        val path = Path()
+        into.reset()
         val steps = 20
         for (index in 0..steps) {
             val t = from + (to - from) * index / steps
-            val point = pathPoint(out, t)
-            if (index == 0) path.moveTo(point.x, point.y) else path.lineTo(point.x, point.y)
+            val point = pathPointInto(out, t, pointE)
+            if (index == 0) into.moveTo(point.x, point.y) else into.lineTo(point.x, point.y)
         }
         for (index in steps downTo 0) {
             val t = from + (to - from) * index / steps
-            val point = pathPoint(inn, t)
-            path.lineTo(point.x, point.y)
+            val point = pathPointInto(inn, t, pointE)
+            into.lineTo(point.x, point.y)
         }
-        path.close()
-        return path
+        into.close()
+        return into
     }
 
-    private fun polyline(points: Array<PointF>): Path {
-        val path = Path()
-        path.moveTo(points[0].x, points[0].y)
-        path.lineTo(points[1].x, points[1].y)
-        path.lineTo(points[2].x, points[2].y)
-        return path
+    /** The ribbon's outer edge as a path, built once (its three points never move). */
+    private fun polylineInto(into: Path, points: Array<PointF>): Path {
+        into.reset()
+        into.moveTo(points[0].x, points[0].y)
+        into.lineTo(points[1].x, points[1].y)
+        into.lineTo(points[2].x, points[2].y)
+        return into
     }
 
-    private fun lerp(from: PointF, to: PointF, t: Float): PointF =
-        PointF(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+    private fun lerpInto(from: PointF, to: PointF, t: Float, into: PointF): PointF {
+        into.set(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+        return into
+    }
 
     // ------------------------------------------------------- live vehicle card
 
@@ -1370,44 +1531,6 @@ class SportClusterView @JvmOverloads constructor(
         drawGearCard(canvas)
         drawTpmsCard(canvas)
 
-        val cells = listOf(
-            Cell(
-                "COOLANT TEMP",
-                reading.coolant?.let { "$it°C" },
-                reading.coolant?.let { ((it - 40) / 80f).coerceIn(0f, 1f) } ?: 0f,
-                VALUE_COOLANT
-            ),
-            Cell(
-                "DPF STATUS",
-                reading.dpfGrams?.let { if (reading.regen) "REGEN ${it}g" else "${it}g" },
-                reading.dpfGrams?.let { (it / 30f).coerceIn(0f, 1f) } ?: 0f,
-                if (reading.regen) VALUE_DPF else VALUE_NEUTRAL
-            ),
-            Cell(
-                "ENGINE OIL",
-                reading.oil?.let { "$it°C" },
-                reading.oil?.let { ((it - 40) / 80f).coerceIn(0f, 1f) } ?: 0f,
-                VALUE_OIL
-            ),
-            Cell(
-                "BATTERY",
-                reading.battery?.let { "%.1f V".format(it) },
-                reading.battery?.let { ((it - 11) / 4.0).coerceIn(0.0, 1.0).toFloat() } ?: 0f,
-                VALUE_NEUTRAL
-            ),
-            Cell(
-                "ATF (8HP)",
-                reading.atf?.let { "$it°C" },
-                reading.atf?.let { ((it - 30) / 90f).coerceIn(0f, 1f) } ?: 0f,
-                VALUE_ATF
-            ),
-            Cell(
-                "FUEL LEVEL",
-                reading.fuelPct?.let { "$it%" },
-                reading.fuelPct?.let { (it / 100f).coerceIn(0f, 1f) } ?: 0f,
-                VALUE_FUEL
-            )
-        )
         // v5.1 (2026-12-04): the six cells are laid out from the big box's own slanted edges rather
         // than a guessed 46 px. Each row takes the box's left/right x **at that row's own height**
         // (the box leans 0.1667 right per px, so a row higher up sits further right) and puts the
@@ -1539,10 +1662,10 @@ class SportClusterView @JvmOverloads constructor(
             val lean = (b - refY) * SKEW_RATIO
             return if (left) l + lean + 16f else r + lean - 16f
         }
-        tireBlock(canvas, reading.tpms.fr, "FR", true, edgeX(topLabel, true), topLabel)
-        tireBlock(canvas, reading.tpms.fl, "FL", true, edgeX(bottomLabel, true), bottomLabel)
-        tireBlock(canvas, reading.tpms.rr, "RR", false, edgeX(topLabel, false), topLabel)
-        tireBlock(canvas, reading.tpms.rl, "RL", false, edgeX(bottomLabel, false), bottomLabel)
+        tireBlock(canvas, reading.tpms.fr, "FR", true, edgeX(topLabel, true), topLabel, 0)
+        tireBlock(canvas, reading.tpms.fl, "FL", true, edgeX(bottomLabel, true), bottomLabel, 1)
+        tireBlock(canvas, reading.tpms.rr, "RR", false, edgeX(topLabel, false), topLabel, 2)
+        tireBlock(canvas, reading.tpms.rl, "RL", false, edgeX(bottomLabel, false), bottomLabel, 3)
 
         stroke.strokeWidth = 1f
     }
@@ -1566,7 +1689,8 @@ class SportClusterView @JvmOverloads constructor(
         name: String,
         left: Boolean,
         x: Float,
-        labelBaseline: Float
+        labelBaseline: Float,
+        slot: Int
     ) {
         val align = if (left) Paint.Align.LEFT else Paint.Align.RIGHT
         text.typeface = orbitronBold
@@ -1578,7 +1702,8 @@ class SportClusterView @JvmOverloads constructor(
         canvas.drawText(name, x, labelBaseline, text)
 
         val bar = tire.bar
-        val value = bar?.let { kotlin.math.round(it * 14.5038f).toInt().toString() } ?: "--"
+        // v5.15 — the number and its °C are made once per reading ([refreshText]).
+        val value = tirePsi[slot]
         val valueBaseline = labelBaseline + 24f
         text.textSize = 22f
         text.letterSpacing = 0f
@@ -1601,9 +1726,7 @@ class SportClusterView @JvmOverloads constructor(
         text.textAlign = align
         text.textSize = 10f
         text.color = if (tire.celsius != null) 0xFF8FA0AE.toInt() else DIM
-        canvas.drawText(
-            tire.celsius?.let { "$it°C" } ?: "--°C", if (left) x else x, valueBaseline + 15f, text
-        )
+        canvas.drawText(tireTemp[slot], if (left) x else x, valueBaseline + 15f, text)
         text.textAlign = Paint.Align.LEFT
     }
 
@@ -1705,7 +1828,8 @@ class SportClusterView @JvmOverloads constructor(
         label(canvas, "TORQUE", TORQUE_L + 26f, TORQUE_T + 58f)
         label(canvas, "POWER", TORQUE_L + 196f, TORQUE_T + 58f)
 
-        val (torque, power) = torqueAndPower()
+        val torque = torqueText
+        val power = powerText
         // The estimates are plain numbers with a unit: Orbitron, never the segment face.
         text.typeface = orbitronBold
         text.textSize = if (torque != null) 38f else 28f
@@ -1741,8 +1865,8 @@ class SportClusterView @JvmOverloads constructor(
         label(canvas, "BOOST", ECON_L + 18f, ECON_T + 34f)
         label(canvas, "ECONOMY", ECON_L + 120f, ECON_T + 34f)
 
-        val boost = reading.boostBar?.let { "%.1f".format(it) }
-        val econ = reading.econKmL?.let { "%.1f".format(it) }
+        val boost = boostText
+        val econ = econText
         value(
             canvas, boost, " bar", ECON_L + 18f, ECON_T + 84f, 0xFF6FE8FF.toInt(),
             size = 32f, unitSize = 13f
@@ -1758,12 +1882,8 @@ class SportClusterView @JvmOverloads constructor(
 
         val snapshot = nowPlaying
         val hasSession = snapshot?.hasSession == true
-        val song = when {
-            !hasSession -> "재생 중인 앱 없음"
-            else -> listOf(snapshot?.app ?: "", snapshot?.title ?: "", snapshot?.artist ?: "")
-                .filter { it.isNotBlank() }
-                .joinToString(" / ")
-        }
+        // v5.15 — joined once in [setNowPlaying]; only the card's own conditions are read here.
+        val song = songLine
         text.typeface = orbitronBold
         text.textSize = 21f
         text.letterSpacing = 0.04f
@@ -1799,11 +1919,7 @@ class SportClusterView @JvmOverloads constructor(
             }
         }
 
-        val shortcuts = listOf(
-            Shortcut.HOME to "HOME",
-            Shortcut.SPLIT to "SPLIT v4.21",
-            Shortcut.NAVER to "NAVER MAP"
-        )
+        val shortcuts = SHORTCUT_CHIPS
         var x = 1930f
         text.typeface = orbitronBold
         text.textSize = 17f
@@ -1828,7 +1944,7 @@ class SportClusterView @JvmOverloads constructor(
      * at 4,000), read as an estimate because the launcher has no dyno. Power is the physical
      * `Nm × rpm / 7127`, so the two always agree with each other.
      */
-    private fun torqueAndPower(): Pair<String?, String?> {
+    private fun torqueAndPower(reading: HudReading): Pair<String?, String?> {
         val rpm = reading.rpm
         // v5.3: when the DDE reports its own torque (`22 4500`), the card shows that number and
         // the power that follows from it; the curve below is only the fallback.

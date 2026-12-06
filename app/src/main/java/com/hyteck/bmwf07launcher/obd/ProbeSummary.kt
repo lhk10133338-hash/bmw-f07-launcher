@@ -84,13 +84,7 @@ internal object ProbeSummary {
             // v5.13: the tires are four numbers, written whole in the note — a single value here
             // would be a lie about which wheel it is.
             "TPMS" -> ""
-            // v5.14 — a `4008` answer is the selector's position only, so it is written `(D)`
-            // rather than the `(D-1)` its sentinel value would print.
-            "GEAR" -> when {
-                value < 0 -> "(D)"
-                value == 0 -> "(N)"
-                else -> "(D$value)"
-            }
+            "GEAR" -> if (value == 0) "(N)" else "(D$value)"
             "DPF" -> "($value g)"
             "DPF STATE" -> "($value)"
             "TORQUE" -> "($value Nm)"
