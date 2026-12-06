@@ -211,6 +211,27 @@ class ObdManager private constructor(context: Context) {
         private set
 
     /**
+     * v5.13 (2026-12-06) — the last `응답 DID 값 읽기` result, kept out of the log ring too.
+     *
+     * The user's next step after the 2026-12-05 scan is *which value moves*: the DID behind the
+     * engine oil temperature, the one behind the gear. That needs the same DIDs read again at another
+     * temperature, so the dump's whole output is one fixed block ([DidDump]) — `DID=hex`, a few to a
+     * line — that the settings screen paints beside the scan's result and one photograph keeps.
+     */
+    @Volatile
+    var lastDidDumpSummary: String = ""
+        private set
+
+    /** True while the DID dump is running — the settings screen's button reads this to cancel it. */
+    @Volatile
+    var isDidDumping = false
+        private set
+
+    /** Set by the dump button's second press; read from the `MN-OBD` thread between two reads. */
+    @Volatile
+    private var dumpCancel = false
+
+    /**
      * v5.11 (2026-12-05) — what this session's probe has taken, and the answers it refused.
      *
      * The user's *"`ATF -40°C`"* and *"기어가 `N`에서 안 넘어간다"* both came from an answer nobody
@@ -310,6 +331,23 @@ class ObdManager private constructor(context: Context) {
         scanCancel = true
     }
 
+    /**
+     * v5.13 — the settings screen's `응답 DID 값 읽기` button.
+     *
+     * It asks only the DIDs this car's own scan proved it answers ([DUMP_TARGETS]) and prints their
+     * current bytes, which takes 5~10 s rather than the scan's several minutes. Like the scan it runs
+     * on the `MN-OBD` thread between two polls and is only ever started from the settings screen.
+     */
+    fun requestDidDump() {
+        dumpCancel = false
+        request(Cmd.DUMP)
+    }
+
+    /** Stops a running dump at the next DID. */
+    fun cancelDidDump() {
+        dumpCancel = true
+    }
+
     fun disconnect() {
         autoPaused = true
         publish(
@@ -381,6 +419,20 @@ class ObdManager private constructor(context: Context) {
                         }
                         // The fast loop lost a while to the scan; the probe does not get to start
                         // the moment it comes back.
+                        warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
+                    }
+
+                    Cmd.DUMP -> {
+                        // v5.13: a few seconds of reads on the same thread, exactly like the scan —
+                        // the poll pauses for them and takes the next round after.
+                        val session = elm
+                        if (session == null || link?.isOpen() != true) {
+                            ObdLog.add("DID 값 읽기 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)")
+                            lastDidDumpSummary =
+                                "응답 DID 값 · 읽지 못했습니다 (OBD가 연결되어 있지 않습니다)"
+                        } else {
+                            runDidDump(session)
+                        }
                         warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
                     }
                 }
@@ -1005,20 +1057,38 @@ class ObdManager private constructor(context: Context) {
         val candidate = TPMS_CANDIDATES[tpmsCursor]
         val data = session.readDid(candidate.route, candidate.did, PROBE_TIMEOUT)
         if (data == null) {
-            if (probeNotesLogged.add("TPMS ${candidate.tag}")) {
-                ObdLog.add("TPMS · ${candidate.tag} → ${session.lastDidOutcome}")
+            // v5.13: an adapter that answered `?` to `ATCEA` never sent this request at all, which is
+            // a different fact from a module that stayed silent — the pinned box has to say which.
+            val outcome = when {
+                candidate.route.extendedAddress != null && !session.extendedAddressSupported ->
+                    "ATCEA 미지원"
+                else -> session.lastDidOutcome.ifBlank { "NO DATA" }
             }
+            if (probeNotesLogged.add("TPMS ${candidate.tag}")) {
+                ObdLog.add("TPMS · ${candidate.tag} → $outcome")
+            }
+            noteTpmsFinding(
+                ProbeFinding(
+                    "TPMS", candidate.route.label, candidate.did, "--", null,
+                    adopted = false,
+                    note = "$outcome · 남은 후보 ${TPMS_CANDIDATES.size - tpmsCursor - 1}개"
+                )
+            )
             advanceTpmsCursor()
             return
         }
+        val hex = data.joinToString(" ") { "%02X".format(it) }
         val first = TireFrame.decode(data)
         if (first == null) {
             if (probeNotesLogged.add("TPMS ${candidate.tag}")) {
-                ObdLog.add(
-                    "TPMS · ${candidate.tag} ← ${data.joinToString(" ") { "%02X".format(it) }} — " +
-                        "네 바퀴 공기압으로 읽을 수 없는 응답입니다"
-                )
+                ObdLog.add("TPMS · ${candidate.tag} ← $hex — 네 바퀴 공기압으로 읽을 수 없는 응답입니다")
             }
+            noteTpmsFinding(
+                ProbeFinding(
+                    "TPMS", candidate.route.label, candidate.did, hex, null,
+                    adopted = false, note = "네 바퀴로 읽을 수 없음"
+                )
+            )
             advanceTpmsCursor()
             return
         }
@@ -1026,12 +1096,36 @@ class ObdManager private constructor(context: Context) {
             ?.let { TireFrame.decode(it) }
         if (again == null || !TireFrame.same(first, again)) {
             ObdLog.add("TPMS · ${candidate.tag} 값이 흔들립니다 — 건너뜁니다")
+            noteTpmsFinding(
+                ProbeFinding(
+                    "TPMS", candidate.route.label, candidate.did, hex, null,
+                    adopted = false, note = "두 번째 읽기 불일치"
+                )
+            )
             advanceTpmsCursor()
             return
         }
         tpmsPlan = candidate
         lastTpms = again
         ObdLog.add("TPMS · ${candidate.tag} = ${TireFrame.text(again)} (2회 확인)")
+        noteTpmsFinding(
+            ProbeFinding(
+                "TPMS", candidate.route.label, candidate.did, hex, null,
+                adopted = true, note = "${TireFrame.text(again)} · 2회 확인"
+            )
+        )
+    }
+
+    /**
+     * v5.13 — the tires as one line in the pinned probe box.
+     *
+     * The probe tries up to 40 RDC candidates, so keeping one finding per candidate would bury the
+     * oil and gear lines the box exists for. Instead the TPMS entry is replaced each time: it shows
+     * the candidate being tried and why it failed, or — once one answers — the route, the DID and the
+     * four pressures that came back.
+     */
+    private fun noteTpmsFinding(finding: ProbeFinding) {
+        probeFindings = probeFindings.filterNot { it.name == "TPMS" } + finding
     }
 
     private fun advanceTpmsCursor() {
@@ -1039,6 +1133,13 @@ class ObdManager private constructor(context: Context) {
         if (tpmsCursor >= TPMS_CANDIDATES.size && !tpmsExhaustedLogged) {
             tpmsExhaustedLogged = true
             ObdLog.add("TPMS · 후보 ${TPMS_CANDIDATES.size}개 모두 응답 없음 — -- bar 유지")
+            noteTpmsFinding(
+                ProbeFinding(
+                    "TPMS", "RDC", 0, "--", null,
+                    adopted = false,
+                    note = "후보 ${TPMS_CANDIDATES.size}개 모두 응답 없음"
+                )
+            )
         }
     }
 
@@ -1584,7 +1685,62 @@ class ObdManager private constructor(context: Context) {
             }
         }
     }
-    private fun fail(message: String) {        ObdLog.add("실패 · $message")
+    /**
+     * v5.13 — the `응답 DID 값 읽기` button: the current bytes of every DID this car is known to
+     * answer, read once, in a few seconds.
+     *
+     * The scan ([runDidScan]) walks 1,280 DIDs to find *which exist*; this walks only the 50 that
+     * already answered in the car's own scan of 2026-12-05 and keeps their bytes. Each route's header
+     * is set once around its whole block ([Elm327.withHeader]) instead of once per DID, which is what
+     * keeps 50 reads inside 5~10 s on this adapter.
+     *
+     * The result goes to the pinned box ([lastDidDumpSummary], painted by the settings screen) as
+     * `DID=hex` and, line by line, to the log. A DID that does not answer this time stays in the list
+     * as `DID=--` — it was asked, and that is the result the next version is built on.
+     */
+    private fun runDidDump(session: Elm327) {
+        isDidDumping = true
+        val startedAt = SystemClock.elapsedRealtime()
+        val answers = ArrayList<DidDump.Answer>()
+        val total = DUMP_TARGETS.sumOf { it.dids.size }
+        lastDidDumpSummary = "${DidDump.HEAD} · 읽는 중 · 0/$total"
+        ObdLog.add(
+            "DID 값 읽기 시작 · " + DUMP_TARGETS.joinToString(" · ") { target ->
+                "${target.label} ${target.dids.size}개"
+            } + " · 타임아웃 ${DUMP_TIMEOUT_MS}ms"
+        )
+        var stopped = false
+        try {
+            for (target in DUMP_TARGETS) {
+                val route = target.route
+                session.withHeader(route.header, route.extendedAddress, route.filter) {
+                    for (did in target.dids) {
+                        if (dumpCancel || !running) {
+                            stopped = true
+                            return@withHeader
+                        }
+                        answers.add(DidDump.Answer(target.label, did, session.scanDid(did, DUMP_TIMEOUT_MS)))
+                    }
+                }
+                if (stopped) break
+            }
+        } finally {
+            isDidDumping = false
+        }
+        val seconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0
+        lastDidDumpSummary = DidDump.text(answers, seconds).let { text ->
+            if (stopped) "$text\n(중지됨 · 읽은 $total 중 ${answers.size}개)" else text
+        }
+        // One log line per route line, so the same record exists in the ring the user scrolls.
+        lastDidDumpSummary.split('\n').drop(1).forEach { line -> ObdLog.add("DID 값 $line") }
+        ObdLog.add(
+            "DID 값 읽기 %s · ${answers.size}개 질의 · 응답 ${answers.count { !it.hex.isNullOrBlank() }}개 · %.1f초"
+                .format(if (stopped) "중지" else "완료", seconds)
+        )
+    }
+
+    private fun fail(message: String) {
+        ObdLog.add("실패 · $message")
         publish(status.copy(phase = ObdPhase.ERROR, transport = null, message = message))
     }
 
@@ -1681,7 +1837,7 @@ class ObdManager private constructor(context: Context) {
         }
     }
 
-    private enum class Cmd { AUTO, BLE, CLASSIC, DISCONNECT, SCAN }
+    private enum class Cmd { AUTO, BLE, CLASSIC, DISCONNECT, SCAN, DUMP }
 
     companion object {
         /** The pairing code printed on the vLinker BM+ start guide. */
@@ -1741,17 +1897,66 @@ class ObdManager private constructor(context: Context) {
         private const val TPMS_PROBE_MAX_KPH = 5
 
         /**
-         * v5.5 — the RDC's tire pressures, asked on the broadcast first and on the module's own
-         * `6F1` header second. The candidates are the `50xx` block the F-series RDC writes its
-         * wheel frames in; each answer has to read as four plausible tires (see [TireFrame.decode]).
+         * v5.5 — the RDC's tire pressures, asked on the broadcast first and then on the module's own
+         * `6F1` header, with the D-CAN extended addresses a BMW F-series RDC answers on.
+         *
+         * v5.13 (2026-12-06): the car's own probe of 2026-12-05 came back `RDC 7DF` = `7F 22 22`
+         * (the module answered the broadcast but does not hold the DID there) and `RDC 6F1` = `NO
+         * DATA` (no address byte, so the RDC never saw the request). A BMW module addressed with
+         * `ATSH 6F1` also needs its own target address — `ATCEA 60` with the answer filtered to
+         * `660` for the RDC — which is the route this unit's `Elm327` already implements for the
+         * DDE/EGS and the probe never used. The three addresses below are the RDC's own and its
+         * two neighbours in the F-series addressing table; the bare `6F1` stays last as a check.
+         *
+         * The candidates are the `50xx` block the F-series RDC writes its wheel frames in; each
+         * answer has to read as four plausible tires (see [TireFrame.decode]).
          */
         private val TPMS_CANDIDATES: List<TpmsPlan> = listOf(
             Elm327.Route("RDC 7DF", Elm327.BROADCAST_HEADER),
+            Elm327.Route("RDC 6F1+60", "6F1", extendedAddress = "60", filter = "660"),
+            Elm327.Route("RDC 6F1+48", "6F1", extendedAddress = "48", filter = "648"),
+            Elm327.Route("RDC 6F1+10", "6F1", extendedAddress = "10", filter = "610"),
             Elm327.Route("RDC 6F1", "6F1")
         ).flatMap { route ->
             intArrayOf(0x5001, 0x5002, 0x5003, 0x5004, 0x5005, 0x5006, 0x5007, 0x500A)
                 .map { did -> TpmsPlan(route, did) }
         }
+
+        /**
+         * v5.13 — the DIDs the `응답 DID 값 읽기` button asks, per route.
+         *
+         * Every one of these came back positive in the car's own DID scan of 2026-12-05: the thirty
+         * `7DF` DIDs around the DDE's oil/DPF/fuel blocks (and the three `41xx` ones that answered),
+         * and the ZF 8HP's `7E1` block. Nothing here is a guess — a guessed DID only spends a timeout
+         * and prints `--`.
+         */
+        private class DumpTarget(val label: String, val route: Elm327.Route, val dids: IntArray)
+
+        private val DUMP_7DF_DIDS = intArrayOf(
+            0x4016, 0x4017, 0x401C, 0x401D, 0x4021, 0x4022, 0x4023, 0x402B, 0x402D, 0x402E,
+            0x4034, 0x4036, 0x4037, 0x4038, 0x403A, 0x403B, 0x4040, 0x4047, 0x404E, 0x404F,
+            0x4050, 0x407A, 0x407B, 0x407C, 0x407D, 0x4092, 0x4093,
+            0x4106, 0x4150, 0x4156
+        )
+
+        private val DUMP_7E1_DIDS = intArrayOf(
+            0x4000, 0x4001, 0x4002, 0x4003, 0x4004, 0x4005,
+            0x4006, 0x4007, 0x4008, 0x4009, 0x400A, 0x400B,
+            0x4020, 0x4021, 0x403C,
+            0x4200, 0x4201,
+            0x4210, 0x4211, 0x4212
+        )
+
+        private val DUMP_TARGETS = listOf(
+            DumpTarget("7DF", Elm327.Route("7DF", Elm327.BROADCAST_HEADER), DUMP_7DF_DIDS),
+            DumpTarget("7E1", Elm327.Route("EGS 7E1", "7E1"), DUMP_7E1_DIDS)
+        )
+
+        /**
+         * v5.13 — the dump's own timeout. A DID the module holds answers in tens of milliseconds; one
+         * it does not costs this and no more, which is what keeps 50 reads inside 5~10 s.
+         */
+        private const val DUMP_TIMEOUT_MS = 220L
 
         /** How many probe candidates a poll call may try — one, so the fast loop keeps the rest. */
         private const val PROBES_PER_ROUND = 1

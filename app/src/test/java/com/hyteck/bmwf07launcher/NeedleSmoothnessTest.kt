@@ -7,17 +7,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v5.12 (2026-12-06) — the needle's motion between two polls.
+ * v5.12 (2026-12-06) — the needle's motion between two polls; v5.13 its pace.
  *
  * The user's video of the car showed the needle moving *"툭툭"*, in steps. Two things made that
  * shape: the v5.10 ease (0.28 s) covered most of a new reading in its first tenth of a second and
  * then stood still until the next one arrived 0.4~0.6 s later, and the forecast lead pulled the
  * needle back once its 0.25 s window closed — a step up and a step down, twice a second.
  *
- * The needle is now a critically damped spring ([NeedleSpring]) whose stiffness is fitted to the
- * interval the adapter actually answers at ([SportClusterView.needleOmega]). These tests hold the
- * three properties that make the motion continuous — one S-curve from rest, never past the value,
- * and a real arrival inside the poll interval — plus the clamp that lets the 60 fps clock stop.
+ * The needle is a critically damped spring ([NeedleSpring]) whose stiffness is fitted to the
+ * interval the adapter actually answers at ([SportClusterView.needleOmega]). v5.13 shortened that
+ * fit from the whole poll (0.85) to a quarter of it (0.25) because the user then reported the
+ * motion itself as too slow — *"너무 느리게 올라갔다 내려옴"*. These tests hold the properties that
+ * make the motion right in both senses: one S-curve from rest, never past the value, a real
+ * arrival inside the poll, and that arrival now well under a second rather than just inside it.
  */
 class NeedleSmoothnessTest {
 
@@ -49,21 +51,50 @@ class NeedleSmoothnessTest {
                 path[index] >= path[index - 1] - 0.001f
             )
         }
-        // One 150 ms of the old ease would have been ~45 % of the step at 0.28 s; the spring's own
-        // start is deliberately gentler, so the first tenth of a second is not a visible jerk.
+        // One 150 ms of the v5.10 ease would have been ~45 % of the step at 0.28 s; the spring's
+        // own start is gentler, so the first tenth of a second is not a visible jerk. v5.13's
+        // shorter smoothTime makes that tenth of a second a little bigger (53 % at 100 ms, 75 % at
+        // 150 ms) — still a curve, not the 45 % jump the old ease made in the same 150 ms.
+        val at100 = path.getOrNull((0.10f / 0.016f).toInt()) ?: 0f
+        assertTrue("100 ms of a 100 unit step was $at100", at100 in 45f..60f)
         val at150 = path.getOrNull((0.15f / 0.016f).toInt()) ?: 0f
-        assertTrue("150 ms of a 100 unit step was $at150", at150 in 10f..35f)
+        assertTrue("150 ms of a 100 unit step was $at150", at150 in 68f..82f)
     }
 
-    /** The needle really arrives inside one poll interval — it does not trail the car. */
+    /**
+     * v5.13 — the needle is on the new figure well inside one poll, not at the end of it.
+     *
+     * The user's *"너무 느리게 올라갔다 내려옴"* was the v5.12 spring taking ~1.15 s to reach 95 %
+     * of a step. At `smoothTime = poll × 0.25` the same 95 % is reached in ~0.27 s, so the sweep is
+     * over before the driver can watch it lag — and it is still a sweep, not a jump.
+     */
+    @Test
+    fun theNewReadingIsSettledWellInsideOnePoll() {
+        val spring = NeedleSpring()
+        spring.reset(0f)
+        val path = run(spring, 100f, 1.2f)
+        val frames = path.size
+        var ninetyFiveAt = -1
+        for (index in path.indices) {
+            if (path[index] >= 95f) {
+                ninetyFiveAt = index
+                break
+            }
+        }
+        assertTrue("the needle never reached 95 of 100", ninetyFiveAt >= 0)
+        val seconds = ninetyFiveAt * 0.016f
+        assertTrue("95 % took ${seconds}s (${frames} frames)", seconds in 0.22f..0.36f)
+    }
+
+    /** The needle really arrives inside one poll — it does not trail the car. */
     @Test
     fun theNeedleArrivesInsideOnePoll() {
         val spring = NeedleSpring()
         spring.reset(0f)
         val path = run(spring, 100f, 0.45f)
         val atPoll = path.last()
-        assertTrue("after one 0.45 s poll the needle was at $atPoll of 100", atPoll >= 55f)
-        assertTrue("but it must not have jumped there at once", atPoll <= 95f)
+        assertTrue("after one 0.45 s poll the needle was at $atPoll of 100", atPoll >= 95f)
+        assertTrue("but it must not have jumped there at once", atPoll <= 100f)
     }
 
     /**
@@ -79,8 +110,8 @@ class NeedleSmoothnessTest {
         assertTrue("fast ($fast) must be stiffer than normal ($normal)", fast > normal)
         assertTrue("normal ($normal) must be stiffer than slow ($slow)", normal > slow)
         assertEquals(normal, SportClusterView.needleOmega(0.45f), 0.0001f)
-        // 2 / (0.45 × 0.85)
-        assertEquals(5.2288f, normal, 0.01f)
+        // 2 / (0.45 × 0.25)
+        assertEquals(17.7778f, normal, 0.01f)
         // Outside the range the measured interval is clamped, not extrapolated.
         assertEquals(fast, SportClusterView.needleOmega(0.05f), 0.0001f)
         assertEquals(slow, SportClusterView.needleOmega(5f), 0.0001f)

@@ -12,13 +12,15 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 /**
- * v5.12 (2026-12-06) — the boot's music without a screen behind it.
+ * v5.12 (2026-12-06) — the boot's music without a screen behind it; v5.13 the order that starts it.
  *
  * The user asked for the player to be woken *"백그라운드에서만"*: the `MediaBrowserService` binding
- * itself is Android's own machinery, so what is pinned here are the two rules the launcher decides
- * on its own — whether a session still needs a play request, and exactly what the fallback
- * broadcast looks like (its package, its action and its key event), because that intent is the one
- * thing that must never reach anything but the designated player.
+ * itself is Android's own machinery, so what is pinned here are the rules the launcher decides on its
+ * own — whether a session still needs a play request, the steps a cold player is taken through
+ * (`prepare` → one root subscription → `play`), when the 3 s check makes a second attempt, how a
+ * state is named in the car's log, and exactly what the fallback broadcast looks like (its package,
+ * its action and its key event), because that intent is the one thing that must never reach anything
+ * but the designated player.
  */
 @RunWith(RobolectricTestRunner::class)
 class MusicWakeTest {
@@ -34,6 +36,58 @@ class MusicWakeTest {
         // A session that has just registered has not reported a state yet; that is the one a wake
         // exists for, so it must be asked.
         assertTrue(MusicWake.needsPlay(null))
+    }
+
+    /**
+     * v5.13 — a cold player is taken through `prepare`, one root subscription, then `play`.
+     *
+     * FLO and the Korean players come up with no queue: `play()` on a session that has never been
+     * prepared does nothing, which is what the user met on v5.12. The subscription is made once per
+     * connection, so the verification attempt prepares and plays but does not subscribe again.
+     */
+    @Test
+    fun aColdPlayerIsPreparedSubscribedAndThenPlayed() {
+        assertEquals(
+            listOf(MusicWake.STEP_PREPARE, MusicWake.STEP_SUBSCRIBE, MusicWake.STEP_PLAY),
+            MusicWake.wakeSteps(rootSubscribed = false)
+        )
+        assertEquals(
+            listOf(MusicWake.STEP_PREPARE, MusicWake.STEP_PLAY),
+            MusicWake.wakeSteps(rootSubscribed = true)
+        )
+        assertEquals("prepare", MusicWake.STEP_PREPARE)
+        assertEquals("subscribe", MusicWake.STEP_SUBSCRIBE)
+        assertEquals("play", MusicWake.STEP_PLAY)
+    }
+
+    /**
+     * v5.13 — the 3 s check retries everything that is not already on its way.
+     *
+     * A player that is `BUFFERING` or `CONNECTING` three seconds in is starting; the retry's media
+     * button is a toggle in most players, so it would pause what it meant to start. Only `PLAYING`,
+     * `BUFFERING` and `CONNECTING` are left alone.
+     */
+    @Test
+    fun theVerifyStepRetriesOnlyAPlayerThatIsNotStarting() {
+        assertFalse(MusicWake.verifyNeedsRetry(PlaybackState.STATE_PLAYING))
+        assertFalse(MusicWake.verifyNeedsRetry(PlaybackState.STATE_BUFFERING))
+        assertFalse(MusicWake.verifyNeedsRetry(PlaybackState.STATE_CONNECTING))
+        assertTrue(MusicWake.verifyNeedsRetry(PlaybackState.STATE_PAUSED))
+        assertTrue(MusicWake.verifyNeedsRetry(PlaybackState.STATE_STOPPED))
+        assertTrue(MusicWake.verifyNeedsRetry(PlaybackState.STATE_NONE))
+        assertTrue(MusicWake.verifyNeedsRetry(PlaybackState.STATE_ERROR))
+        assertTrue(MusicWake.verifyNeedsRetry(null))
+    }
+
+    /** v5.13 — the log names a state the way it is read in the car, and every line is prefixed. */
+    @Test
+    fun theLogNamesEachPlaybackState() {
+        assertEquals("PLAYING", MusicWake.stateName(PlaybackState.STATE_PLAYING))
+        assertEquals("PAUSED", MusicWake.stateName(PlaybackState.STATE_PAUSED))
+        assertEquals("BUFFERING", MusicWake.stateName(PlaybackState.STATE_BUFFERING))
+        assertEquals("ERROR", MusicWake.stateName(PlaybackState.STATE_ERROR))
+        assertEquals("없음", MusicWake.stateName(null))
+        assertEquals("음악 기상: ", MusicWake.LOG_PREFIX)
     }
 
     /** The fallback is one media button **to the app's own package**, never a system-wide key. */

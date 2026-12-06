@@ -58,6 +58,31 @@ class ProbeSummaryTest {
         assertFalse("a refused answer must not be printed as a temperature", line.contains("(-40°C)"))
     }
 
+    /**
+     * v5.13 — the tires are one line in the same box: the route, the DID and the four pressures when
+     * one answered, and the candidate that failed when none has yet.
+     */
+    @Test
+    fun theTiresAreOneLineInTheProbeBlock() {
+        val adopted = ProbeSummary.line(
+            ProbeFinding(
+                "TPMS", "RDC 6F1+60", 0x5001, "2A 3C 2B 3D 2C 3E 2D 3F", null,
+                adopted = true, note = "2.4/2.3/2.5/2.4 bar · 2회 확인"
+            )
+        )
+        assertEquals(
+            "TPMS · RDC 6F1+60 5001 ← 2A 3C 2B 3D 2C 3E 2D 3F · 2.4/2.3/2.5/2.4 bar · 2회 확인",
+            adopted
+        )
+        val refused = ProbeSummary.line(
+            ProbeFinding(
+                "TPMS", "RDC 6F1+48", 0x5001, "--", null,
+                adopted = false, note = "NO DATA · 남은 후보 12개"
+            )
+        )
+        assertEquals("TPMS · RDC 6F1+48 5001 × -- · NO DATA · 남은 후보 12개", refused)
+    }
+
     @Test
     fun nothingToReportIsAnEmptyBlock() {
         assertEquals("", ProbeSummary.text(emptyList(), null))

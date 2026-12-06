@@ -11,6 +11,7 @@ import android.widget.ScrollView
 import android.view.ContextThemeWrapper
 import androidx.test.core.app.ApplicationProvider
 import com.hyteck.bmwf07launcher.databinding.ActivitySettingsBinding
+import com.hyteck.bmwf07launcher.obd.DidDump
 import com.hyteck.bmwf07launcher.obd.ProbeFinding
 import com.hyteck.bmwf07launcher.obd.ProbeSummary
 import java.io.File
@@ -176,6 +177,73 @@ class SettingsLogLayoutTest {
         binding.root.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
         File(dir, "BMW-MN-Launcher-v5.11-Settings-OBD.png").outputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+    }
+
+    /**
+     * v5.13 — the OBD block with a finished DID dump in it, so the pinned box can be looked at: the
+     * `DID=hex` list the user photographs, the tires' one line in the probe block, and the new dump
+     * button above them.
+     */
+    @Test
+    fun renderTheDidDumpBox() {
+        val binding = inflate()
+        val answers = ArrayList<DidDump.Answer>()
+        for (did in intArrayOf(
+            0x4016, 0x4017, 0x401C, 0x401D, 0x4021, 0x4022, 0x4023, 0x402B, 0x402D, 0x402E,
+            0x4034, 0x4036, 0x4037, 0x4038, 0x403A, 0x403B, 0x4040, 0x4047, 0x404E, 0x404F,
+            0x4050, 0x407A, 0x407B, 0x407C, 0x407D, 0x4092, 0x4093, 0x4106, 0x4150, 0x4156
+        )) {
+            answers.add(
+                DidDump.Answer(
+                    "7DF", did,
+                    if (did == 0x4156) null else "62 %02X %02X 4B 5A".format(did shr 8, did and 0xFF)
+                )
+            )
+        }
+        for (did in intArrayOf(
+            0x4000, 0x4001, 0x4002, 0x4003, 0x4004, 0x4005,
+            0x4006, 0x4007, 0x4008, 0x4009, 0x400A, 0x400B,
+            0x4020, 0x4021, 0x403C, 0x4200, 0x4201, 0x4210, 0x4211, 0x4212
+        )) {
+            answers.add(
+                DidDump.Answer("7E1", did, "62 %02X %02X 00 49".format(did shr 8, did and 0xFF))
+            )
+        }
+        binding.tvDidScanResult.text = DidDump.text(answers, 6.4) + "\n\n" + ProbeSummary.text(
+            listOf(
+                ProbeFinding("ENG OIL", "DDE 7DF", 0x4402, "5A", 90, true, "2회 확인"),
+                ProbeFinding("ATF", "EGS 7E1", 0xDA12, "00 49", 33, true, "2회 확인"),
+                ProbeFinding(
+                    "TPMS", "RDC 6F1+60", 0x5001, "2A 3C 2B 3D 2C 3E 2D 3F", null,
+                    true, "2.4/2.3/2.5/2.4 bar · 2회 확인"
+                ),
+                ProbeFinding("FUEL LEVEL", "DDE 7DF", 0x4034, "45", 69, true, "2회 확인")
+            ),
+            fuelRaw = "45 (69%)"
+        )
+
+        val width = 1280
+        binding.root.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        binding.root.layout(0, 0, width, binding.root.measuredHeight)
+
+        var top = 0
+        var view: View? = binding.btnObdDump
+        while (view != null) {
+            top += view.top
+            view = view.parent as? View
+        }
+        val bitmap = Bitmap.createBitmap(width, 900, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.BLACK)
+        canvas.translate(0f, -(top - 40).toFloat())
+        binding.root.draw(canvas)
+        val dir = File("build/previews").apply { mkdirs() }
+        File(dir, "BMW-MN-Launcher-v5.13-Settings-OBD.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }

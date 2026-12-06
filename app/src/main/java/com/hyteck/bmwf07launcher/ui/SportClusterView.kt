@@ -210,9 +210,10 @@ class SportClusterView @JvmOverloads constructor(
          * A second-order critically damped spring has neither of those: it starts from rest
          * (velocity `0` at every reading), accelerates, and eases onto the new figure in one
          * S-curve with no overshoot and no snap-back. Its pace is set per frame from the interval
-         * the adapter actually answers at ([emaPollSec]), so a slow bus gives a long, continuous
-         * sweep and a fast one a shorter one — the needle reaches each new figure just as the next
-         * one arrives, and never stands still in between.
+         * the adapter actually answers at ([emaPollSec]), so a slow bus gives a longer sweep and a
+         * fast one a shorter one. v5.13 shortened that pace to a quarter of the poll (see
+         * [POLL_SMOOTH_FACTOR]): the S-curve is unchanged in shape, it is simply over in ~0.34 s
+         * instead of ~1.15 s, which is what the user asked for after watching it lag.
          */
         internal const val DEFAULT_POLL_S = 0.45f
 
@@ -220,8 +221,16 @@ class SportClusterView @JvmOverloads constructor(
         internal const val MIN_POLL_S = 0.20f
         internal const val MAX_POLL_S = 0.90f
 
-        /** `smoothTime = emaPollSec × 0.85` — the spring settles inside one poll interval. */
-        internal const val POLL_SMOOTH_FACTOR = 0.85f
+        /**
+         * `smoothTime = emaPollSec × 0.25` — the spring arrives well inside one poll interval.
+         *
+         * v5.12 fitted the spring to the whole poll (0.85 × 0.45 s), so a new reading took ~1.15 s
+         * to reach 95 % of the change. The user's report of 2026-12-06 — *"너무 느리게 올라갔다
+         * 내려옴"* — is exactly that: the car moved, the needle took more than a second to say so.
+         * At 0.25 the same spring settles in about 0.34 s: still one S-curve from rest, with no
+         * overshoot and no step, but the sweep is over before the driver can watch it lag.
+         */
+        internal const val POLL_SMOOTH_FACTOR = 0.25f
 
         /** How much of each new interval the average takes: three tenths, so a few readings set it. */
         private const val POLL_EMA = 0.3f
@@ -234,9 +243,10 @@ class SportClusterView @JvmOverloads constructor(
          * v5.12 — the spring's stiffness for an adapter that answers every [pollSec] seconds.
          *
          * `omega = 2 / smoothTime`, with `smoothTime = pollSec × [POLL_SMOOTH_FACTOR]`: a
-         * critically damped spring reaches ~95 % of a step in about three `smoothTime`s, and this
-         * keeps that inside the poll interval it is chasing. Extracted so [NeedleSmoothnessTest]
-         * can hold it without a screen.
+         * critically damped spring reaches ~95 % of a step in about three `smoothTime`s, which at
+         * v5.13's 0.25 is ~0.34 s for the 0.45 s poll this car answers at — comfortably inside the
+         * interval it is chasing, so the needle is on the value before the next reading lands.
+         * Extracted so [NeedleSmoothnessTest] can hold it without a screen.
          */
         internal fun needleOmega(pollSec: Float): Float =
             2f / (pollSec.coerceIn(MIN_POLL_S, MAX_POLL_S) * POLL_SMOOTH_FACTOR)

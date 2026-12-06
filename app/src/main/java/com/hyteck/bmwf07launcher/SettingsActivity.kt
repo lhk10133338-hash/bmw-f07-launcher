@@ -168,7 +168,15 @@ class SettingsActivity : ScaledActivity() {
         // the `ATF`/`GEAR` figure beside the answer that produced it, in the same pinned box, so
         // the log does not have to be scrolled at all to see it.
         val probe = manager.probeSummaryText()
-        return if (probe.isBlank()) summary else "$summary\n\n$probe"
+        // v5.13: the quick dump's own block — `DID=hex` for every DID this car answers — sits between
+        // the scan's result and the probe's, because it is the one the user photographs twice (cold
+        // and warm) to find the DID that moves.
+        val dump = manager.lastDidDumpSummary
+        return buildString {
+            append(summary)
+            if (dump.isNotBlank()) append("\n\n").append(dump)
+            if (probe.isNotBlank()) append("\n\n").append(probe)
+        }
     }
 
     /** Set while the "모든 파일 접근" settings screen is in front, so its return opens the browser. */
@@ -1042,6 +1050,20 @@ class SettingsActivity : ScaledActivity() {
                 } else {
                     manager.requestDidScan()
                     toast("DID 스캔 시작 · 응답이 온 DID만 로그에 남깁니다")
+                }
+            }
+        }
+
+        // v5.13: the quick dump. Unlike the scan it asks only the 50 DIDs the car is known to
+        // answer and prints their current bytes, so a second press stops it the same way.
+        binding.btnObdDump.setOnClickListener {
+            withObdPermissions {
+                if (manager.isDidDumping) {
+                    manager.cancelDidDump()
+                    toast("DID 값 읽기를 중지합니다")
+                } else {
+                    manager.requestDidDump()
+                    toast("응답 DID 값 읽기 시작 · 현재 값을 고정 박스에 남깁니다")
                 }
             }
         }

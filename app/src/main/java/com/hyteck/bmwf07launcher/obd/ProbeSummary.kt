@@ -39,7 +39,8 @@ internal object ProbeSummary {
 
     /** The probe's own order, so the block does not reshuffle as values are adopted. */
     val ORDER = listOf(
-        "ENG OIL", "ATF", "GEAR", "DPF", "DPF TEMP", "DPF STATE", "TORQUE", "MAF", "FUEL LEVEL"
+        "ENG OIL", "ATF", "GEAR", "TPMS", "DPF", "DPF TEMP", "DPF STATE", "TORQUE", "MAF",
+        "FUEL LEVEL"
     )
 
     /** The block's heading. */
@@ -80,6 +81,9 @@ internal object ProbeSummary {
     private fun valueText(finding: ProbeFinding): String {
         val value = finding.value ?: return ""
         return when (finding.name) {
+            // v5.13: the tires are four numbers, written whole in the note — a single value here
+            // would be a lie about which wheel it is.
+            "TPMS" -> ""
             "GEAR" -> if (value == 0) "(N)" else "(D$value)"
             "DPF" -> "($value g)"
             "DPF STATE" -> "($value)"

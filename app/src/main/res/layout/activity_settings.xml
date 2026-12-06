@@ -660,6 +660,31 @@
                     android:text="@string/obd_scan" />
             </LinearLayout>
 
+            <!--
+                v5.13: the quick dump. Where the scan walks 1,280 DIDs to find out which exist, this
+                reads only the ones the car has already been proved to answer and prints their
+                current bytes as `DID=hex`, so one photograph carries the whole map's values.
+            -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/btnObdDump"
+                    style="@style/SettingsButton"
+                    android:text="@string/obd_dump" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="@string/obd_dump_hint"
+                android:textColor="@color/text_secondary"
+                android:textSize="10sp" />
+
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
