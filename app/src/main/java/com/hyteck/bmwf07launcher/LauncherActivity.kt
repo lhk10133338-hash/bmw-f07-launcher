@@ -218,6 +218,22 @@ class LauncherActivity : ScaledActivity() {
     private var wakeSubscribed = false
 
     /**
+     * v5.16 — what this wake has already sent, for the one summary line ([MusicWake.summaryLine]).
+     *
+     * Reset at the start of every wake and written on the media thread; read by the 3 s summary on
+     * the main thread, so both are volatile.
+     */
+    @Volatile
+    private var wakeMediaKeySent = false
+
+    @Volatile
+    private var wakeMediaButtonSent = false
+
+    /** `연결됨` / `거부` / `토큰 없음` / `없음` — the browser's state in the same summary line. */
+    @Volatile
+    private var wakeBrowserState = "없음"
+
+    /**
      * v4.19: every query and every request of the auto-play chain runs on this thread of the
      * launcher's own, never on the thread the screen is drawn and touched on.
      *
@@ -882,15 +898,40 @@ class LauncherActivity : ScaledActivity() {
      * broadcast to its own package ([sendMediaButton]), and that request is repeated once
      * [WAKE_RETRY_MS] later. **No path in this method starts an activity**, and no activity of
      * another app is started anywhere in the launcher for music.
+     *
+     * ## v5.16 (2026-12-06) — the standard key goes first
+     *
+     * The car's test of v5.15 said FLO stays silent with the browser path alone: a Korean player that
+     * refuses an outside `MediaBrowser` connection. So the order is now
+     *
+     *  1. `KEYCODE_MEDIA_PLAY` through `AudioManager.dispatchMediaKeyEvent` ([sendStandardMediaKey]) —
+     *     the platform's own media path, no binding, no screen;
+     *  2. the package-scoped `ACTION_MEDIA_BUTTON` broadcast ([sendMediaButton], `setPackage`);
+     *  3. the `MediaBrowserService` may then be tried as `3.5` above: it sends `prepare`/`play` only
+     *     while the player's own `PlaybackState` still says it has not started, which is what keeps a
+     *     player the key already started from being toggled back to pause;
+     *  4. one summary line ([scheduleWakeSummary], [MusicWake.summaryLine]) lands at 3.2 s saying which
+     *     of the three went out, how far the browser got, and what the player reports — the one line
+     *     the user reads in the car.
      */
     private fun wakeMusicInBackground(pkg: String) {
         if (!settings.autoPlayMusic || settings.musicPackage != pkg) return
         val token = ++wakeToken
         closeWake()
+        wakeMediaKeySent = false
+        wakeMediaButtonSent = false
+        wakeBrowserState = "없음"
+        // v5.16: the two ways that need no service binding at all are sent first. The standard media
+        // key starts whatever player holds the media button (the platform's own path), and the
+        // package-scoped broadcast reaches the chosen app's receiver; both land in its process with
+        // nothing of its own on screen. The browser path below is then the second chance: if one of
+        // these already started the player, `wakePlayer` sees PLAYING and sends no play at all.
+        sendStandardMediaKey(token, pkg)
+        sendMediaButton(pkg, "wake")
+        scheduleWakeSummary(token, pkg)
         val component = mediaBrowserComponent(pkg)
         if (component == null) {
-            wakeLog("$pkg · MediaBrowserService 없음 — 패키지 미디어 버튼으로 시도")
-            sendMediaButton(pkg)
+            wakeLog("$pkg · MediaBrowserService 없음 — 표준 키·패키지 버튼으로 시도")
             sendMediaButtonLater(token, pkg)
             return
         }
@@ -911,13 +952,15 @@ class LauncherActivity : ScaledActivity() {
                             "${component.flattenToShortString()} 연결됨 · 세션 토큰 없음 — " +
                                 "패키지 미디어 버튼으로 시도"
                         )
+                        wakeBrowserState = "토큰 없음"
                         closeWake()
-                        sendMediaButton(pkg)
+                        sendMediaButton(pkg, "토큰 없음")
                         sendMediaButtonLater(token, pkg)
                         return
                     }
                     val controller = MediaController(this@LauncherActivity, sessionToken)
                     wakeController = controller
+                    wakeBrowserState = "연결됨"
                     wakeLog("$pkg 연결 성공 · 지금 ${MusicWake.stateName(playbackStateOf(controller))}")
                     watchWakePlayback(token, pkg, controller)
                     wakePlayer(token, pkg, controller, "wake")
@@ -939,14 +982,16 @@ class LauncherActivity : ScaledActivity() {
                     wakeLog(
                         "${component.flattenToShortString()} 연결 거부 — 패키지 미디어 버튼으로 재시도"
                     )
+                    wakeBrowserState = "거부"
                     closeWake()
-                    sendMediaButton(pkg)
+                    sendMediaButton(pkg, "연결 거부")
                     sendMediaButtonLater(token, pkg)
                 }
 
                 override fun onConnectionSuspended() {
                     if (token != wakeToken) return
                     wakeLog("${component.flattenToShortString()} 연결 중단")
+                    wakeBrowserState = "중단"
                     closeWake()
                 }
             },
@@ -957,8 +1002,9 @@ class LauncherActivity : ScaledActivity() {
             browser.connect()
         } catch (t: Throwable) {
             wakeLog("${component.flattenToShortString()} 연결 실패 (${t.javaClass.simpleName})")
+            wakeBrowserState = "실패"
             closeWake()
-            sendMediaButton(pkg)
+            sendMediaButton(pkg, "연결 실패")
             sendMediaButtonLater(token, pkg)
             return
         }
@@ -1014,9 +1060,70 @@ class LauncherActivity : ScaledActivity() {
             }
             if (withMediaButton) {
                 wakeLog("$pkg 미디어 버튼도 전송 ($source)")
-                sendMediaButton(pkg)
+                sendMediaButton(pkg, source, force = true)
             }
         }
+    }
+
+    /**
+     * v5.16 — the standard media key, sent before anything is bound.
+     *
+     * `AudioManager.dispatchMediaKeyEvent` is the platform's own `KEYCODE_MEDIA_PLAY`, delivered to
+     * whatever player holds the media button — FLO included, and with no `MediaBrowser` connection
+     * of ours in its process. It is a binder call into the media session service, so it is made on
+     * the media thread like every other platform call of this chain; a throw is logged and the wake
+     * goes on with the package broadcast and the browser path.
+     */
+    private fun sendStandardMediaKey(token: Int, pkg: String) {
+        postToMediaThread {
+            if (token != wakeToken) return@postToMediaThread
+            val audio = try {
+                getSystemService(AudioManager::class.java)
+            } catch (t: Throwable) {
+                null
+            }
+            if (audio == null) {
+                wakeLog("$pkg 표준 미디어 키 불가 — AudioManager 없음")
+                return@postToMediaThread
+            }
+            for (action in MusicWake.mediaKeyActions()) {
+                try {
+                    audio.dispatchMediaKeyEvent(KeyEvent(action, MusicWake.MEDIA_KEY_CODE))
+                } catch (t: Throwable) {
+                    wakeLog("$pkg 표준 미디어 키 거부 (${t.javaClass.simpleName})")
+                    return@postToMediaThread
+                }
+            }
+            wakeMediaKeySent = true
+            wakeLog("$pkg 표준 미디어 키 PLAY 전송 (audio service)")
+        }
+    }
+
+    /**
+     * v5.16 — the one summary line of a wake, [WAKE_VERIFY_MS] + a moment after it started.
+     *
+     * The user reads it from the car: whether the standard key and the package button went out, how
+     * far the browser got, and what the player says at that moment. One line, in `ObdLog`, prefixed
+     * by [MusicWake.LOG_PREFIX] like every other line of the wake.
+     */
+    private fun scheduleWakeSummary(token: Int, pkg: String) {
+        handler.postDelayed(
+            {
+                if (token != wakeToken) return@postDelayed
+                val controller = wakeController
+                val state = controller?.let { playbackStateOf(it) }
+                wakeLog(
+                    MusicWake.summaryLine(
+                        pkg = pkg,
+                        mediaKey = wakeMediaKeySent,
+                        mediaButton = wakeMediaButtonSent,
+                        browser = wakeBrowserState,
+                        state = state
+                    )
+                )
+            },
+            WAKE_VERIFY_MS + WAKE_SUMMARY_DELAY_MS
+        )
     }
 
     /**
@@ -1090,8 +1197,21 @@ class LauncherActivity : ScaledActivity() {
         handler.postDelayed(
             {
                 if (token != wakeToken) return@postDelayed
-                wakeLog("$pkg 미디어 버튼 한 번 더 (연결 실패 뒤 재시도)")
-                sendMediaButton(pkg)
+                // v5.16: the broadcast goes out at the start of every wake now, so a retry is a
+                // second play on a player that may already have started — and a second play is a
+                // pause in most players. The state is read on the media thread (a binder call) and
+                // a player that is already on its way is left alone.
+                postToMediaThread {
+                    if (token != wakeToken) return@postToMediaThread
+                    val controller = wakeController
+                    val state = controller?.let { playbackStateOf(it) }
+                    if (state != null && !MusicWake.needsPlay(state)) {
+                        wakeLog("$pkg 미디어 버튼 재시도 생략 — 이미 ${MusicWake.stateName(state)}")
+                        return@postToMediaThread
+                    }
+                    wakeLog("$pkg 미디어 버튼 한 번 더 (재시도)")
+                    sendMediaButton(pkg, "재시도", force = true)
+                }
             },
             WAKE_RETRY_MS
         )
@@ -1108,15 +1228,23 @@ class LauncherActivity : ScaledActivity() {
     }
 
     /**
-     * v5.12 — the fallback for an app with no browsable service: one media button **to its own
-     * package**.
+     * v5.12 — one media button **to the app's own package**.
      *
      * Unlike [sendAutoPlayKey] (the system-wide key the v4.19 chain sends at the end of its watch
      * window) this intent carries `setPackage(pkg)`, so only that app's receivers can see it. Both
      * the down and the up event are sent, because a receiver may act on either. Nothing is started
      * as an activity here either.
+     *
+     * v5.16: the broadcast now goes out at the start of every wake (beside the standard media key),
+     * not only as a fallback, so a wake can arrive here twice — once by design, once because the
+     * service was missing. The second one would be a second play on a player that may have started, so
+     * it is skipped unless the caller asks for it ([force], which the retry and the 3 s check use).
      */
-    private fun sendMediaButton(pkg: String) {
+    private fun sendMediaButton(pkg: String, source: String, force: Boolean = false) {
+        if (wakeMediaButtonSent && !force) {
+            wakeLog("$pkg MEDIA_BUTTON 이미 전송 — 다시 보내지 않음 ($source)")
+            return
+        }
         for (action in MEDIA_BUTTON_ACTIONS) {
             try {
                 sendBroadcast(MusicWake.mediaButtonIntent(pkg, action))
@@ -1125,7 +1253,8 @@ class LauncherActivity : ScaledActivity() {
                 return
             }
         }
-        wakeLog("$pkg 에 MEDIA_BUTTON 전송")
+        wakeMediaButtonSent = true
+        wakeLog("$pkg 에 MEDIA_BUTTON 전송 ($source)")
     }
 
     /** Drops the boot wake's connection and controller, if any (v5.12, v5.13). */
@@ -3221,6 +3350,12 @@ class LauncherActivity : ScaledActivity() {
          * the second one is given a moment rather than being sent back to back.
          */
         private const val WAKE_RETRY_MS = 1_500L
+
+        /**
+         * v5.16 — how long after the 3 s check the wake's one summary line is written, so it carries
+         * the state the check itself has just read rather than one from before it.
+         */
+        private const val WAKE_SUMMARY_DELAY_MS = 200L
 
         /** v5.12 — the two key events a fallback media-button broadcast carries. */
         private val MEDIA_BUTTON_ACTIONS = intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)

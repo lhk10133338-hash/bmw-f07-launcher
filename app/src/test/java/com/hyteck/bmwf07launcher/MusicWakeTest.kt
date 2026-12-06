@@ -103,4 +103,50 @@ class MusicWakeTest {
         val up = MusicWake.mediaButtonIntent("com.example.player", KeyEvent.ACTION_UP)
         assertEquals(KeyEvent.ACTION_UP, up.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)!!.action)
     }
+
+    /**
+     * v5.16 — the standard media key is `KEYCODE_MEDIA_PLAY`, down before up.
+     *
+     * This is the route a Korean player that refuses an outside `MediaBrowser` connection still
+     * answers, so the code and the order are pinned: the audio service gets DOWN first, then UP.
+     */
+    @Test
+    fun theStandardMediaKeyIsPlayDownThenUp() {
+        assertEquals(KeyEvent.KEYCODE_MEDIA_PLAY, MusicWake.MEDIA_KEY_CODE)
+        assertEquals(
+            listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP),
+            MusicWake.mediaKeyActions()
+        )
+    }
+
+    /**
+     * v5.16 — the wake's one summary line names each route and the player's state.
+     *
+     * It is the line the user reads in the car without a cable: which of the three went out, how far
+     * the browser got, and what the player says at that moment. A player that started from the key is
+     * reported as `PLAYING`, and a wake that sent nothing says so in the same words.
+     */
+    @Test
+    fun theSummaryLineNamesEveryRouteThatWasSent() {
+        assertEquals(
+            "com.example.player · 표준키 전송 · 패키지 버튼 전송 · 브라우저 연결됨 · 지금 PLAYING",
+            MusicWake.summaryLine(
+                pkg = "com.example.player",
+                mediaKey = true,
+                mediaButton = true,
+                browser = "연결됨",
+                state = PlaybackState.STATE_PLAYING
+            )
+        )
+        assertEquals(
+            "com.example.player · 표준키 안 함 · 패키지 버튼 전송 · 브라우저 거부 · 지금 없음",
+            MusicWake.summaryLine(
+                pkg = "com.example.player",
+                mediaKey = false,
+                mediaButton = true,
+                browser = "거부",
+                state = null
+            )
+        )
+    }
 }

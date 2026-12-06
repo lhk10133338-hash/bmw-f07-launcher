@@ -172,7 +172,12 @@ class SettingsActivity : ScaledActivity() {
         // the scan's result and the probe's, because it is the one the user photographs twice (cold
         // and warm) to find the DID that moves.
         val dump = manager.lastDidDumpSummary
+        // v5.16: the precise dump goes first — it is the newest thing pressed and the one he reads
+        // after tomorrow's drive (oil temperature, gear, the fuel's raw bytes), so it must not be
+        // pushed below the scan's older block.
+        val precise = manager.lastPreciseSummary
         return buildString {
+            if (precise.isNotBlank()) append(precise).append("\n\n")
             append(summary)
             if (dump.isNotBlank()) append("\n\n").append(dump)
             if (probe.isNotBlank()) append("\n\n").append(probe)
@@ -1064,6 +1069,21 @@ class SettingsActivity : ScaledActivity() {
                 } else {
                     manager.requestDidDump()
                     toast("응답 DID 값 읽기 시작 · 현재 값을 고정 박스에 남깁니다")
+                }
+            }
+        }
+
+        // v5.16: the precise dump — the engine oil temperature and the gear, asked on every route
+        // this car might answer them on (015C, the gearbox's 41xx/43xx/46xx blocks, BMW's 6F1).
+        // Like the other two it runs on the OBD thread and a second press stops it.
+        binding.btnObdPrecise.setOnClickListener {
+            withObdPermissions {
+                if (manager.isPreciseDumping) {
+                    manager.cancelPreciseDump()
+                    toast("정밀 덤프를 중지합니다")
+                } else {
+                    manager.requestPreciseDump()
+                    toast("정밀 덤프 시작 · 오일·기어 후보를 한 번에 읽습니다 (10~15초)")
                 }
             }
         }

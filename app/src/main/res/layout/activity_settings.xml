@@ -675,6 +675,16 @@
                     android:id="@+id/btnObdDump"
                     style="@style/SettingsButton"
                     android:text="@string/obd_dump" />
+
+                <!--
+                    v5.16: one press after a drive — the engine oil temperature (015C), the gear
+                    candidates on the gearbox's own blocks, and the same question on BMW's 6F1.
+                -->
+                <TextView
+                    android:id="@+id/btnObdPrecise"
+                    style="@style/SettingsButton"
+                    android:layout_marginStart="8dp"
+                    android:text="@string/obd_precise" />
             </LinearLayout>
 
             <TextView
@@ -682,6 +692,14 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:text="@string/obd_dump_hint"
+                android:textColor="@color/text_secondary"
+                android:textSize="10sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="@string/obd_precise_hint"
                 android:textColor="@color/text_secondary"
                 android:textSize="10sp" />
 

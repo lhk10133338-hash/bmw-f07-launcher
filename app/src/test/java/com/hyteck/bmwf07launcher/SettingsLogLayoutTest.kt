@@ -12,6 +12,7 @@ import android.view.ContextThemeWrapper
 import androidx.test.core.app.ApplicationProvider
 import com.hyteck.bmwf07launcher.databinding.ActivitySettingsBinding
 import com.hyteck.bmwf07launcher.obd.DidDump
+import com.hyteck.bmwf07launcher.obd.PreciseDump
 import com.hyteck.bmwf07launcher.obd.ProbeFinding
 import com.hyteck.bmwf07launcher.obd.ProbeSummary
 import java.io.File
@@ -248,8 +249,66 @@ class SettingsLogLayoutTest {
         }
     }
 
-    private fun collect(view: View, into: MutableList<View>) {
-        into.add(view)
+    /**
+     * v5.16 — the OBD block with the precise dump at the top of the pinned box, so the arrangement
+     * the user photographs after tomorrow's drive can be looked at: the oil line, the fuel's raw
+     * bytes, the gearbox blocks the v5.13 dump left alone, and the two `6F1` attempts, then the older
+     * dump and probe blocks under them.
+     */
+    @Test
+    fun renderThePreciseDumpBox() {
+        val binding = inflate()
+        val preciseAnswers = ArrayList<PreciseDump.Answer>()
+        for (did in 0x4600..0x4630) {
+            preciseAnswers.add(
+                PreciseDump.Answer(
+                    "7E1", did,
+                    "62 %02X %02X 00 %02X".format(did shr 8, did and 0xFF, 0x40 + (did - 0x4600))
+                )
+            )
+        }
+        for (did in intArrayOf(0x4100, 0x4101, 0x4102, 0x4103, 0x4104, 0x4105, 0x4106, 0x4107)) {
+            preciseAnswers.add(PreciseDump.Answer("7E1", did, "62 %02X %02X 00 00".format(did shr 8, did and 0xFF)))
+        }
+        for (did in intArrayOf(0xF45C, 0x5800, 0x5806, 0xD000, 0xD001)) {
+            preciseAnswers.add(PreciseDump.Answer("6F1+12", did, null))
+            preciseAnswers.add(PreciseDump.Answer("6F1+18", did, null))
+        }
+        binding.tvDidScanResult.text = PreciseDump.text(
+            answers = preciseAnswers,
+            oilLine = PreciseDump.oilLine(intArrayOf(0x8B), 99),
+            fuelLine = PreciseDump.fuelLine("4F 5F 37", 79),
+            seconds = 9.6
+        )
+        binding.tvObdLog.text = (1..9).joinToString("\n") { line ->
+            "21:2$line:07  정밀 7E1 460$line=00 4$line"
+        }
+
+        val width = 1280
+        binding.root.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        binding.root.layout(0, 0, width, binding.root.measuredHeight)
+
+        var top = 0
+        var view: View? = binding.btnObdPrecise
+        while (view != null) {
+            top += view.top
+            view = view.parent as? View
+        }
+        val bitmap = Bitmap.createBitmap(width, 1000, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.BLACK)
+        canvas.translate(0f, -(top - 40).toFloat())
+        binding.root.draw(canvas)
+        val dir = File("build/previews").apply { mkdirs() }
+        File(dir, "BMW-MN-Launcher-v5.16-Settings-OBD.png").outputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+    }
+
+    private fun collect(view: View, into: MutableList<View>) {        into.add(view)
         if (view is ViewGroup) {
             for (index in 0 until view.childCount) collect(view.getChildAt(index), into)
         }

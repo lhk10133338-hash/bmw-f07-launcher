@@ -26,6 +26,13 @@ import android.view.KeyEvent
  * The steps and the retry rule are here so they can be checked without a car or a player; the
  * lifecycle — the connection, the steps, the second try and the disconnect — is
  * [LauncherActivity.wakeMusicInBackground].
+ *
+ * v5.16 (2026-12-06): v5.15's car test still left FLO silent with the browser path alone, which is
+ * what a Korean player that blocks outside `MediaBrowser` connections looks like. A wake now sends
+ * the **standard** `MEDIA_BUTTON` first — `KEYCODE_MEDIA_PLAY` through `AudioManager` — plus the
+ * package-scoped `ACTION_MEDIA_BUTTON` broadcast, and only then binds the service. Nothing here
+ * starts an activity; the three routes differ in who is asked, not in what appears on screen.
+ * [summaryLine] is the one log line that says which were sent and whether the player started.
  */
 internal object MusicWake {
 
@@ -103,6 +110,38 @@ internal object MusicWake {
         PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM -> "SKIPPING_QUEUE_ITEM"
         else -> "STATE($state)"
     }
+
+    /**
+     * v5.16 (2026-12-06) — the standard media key a wake sends before it binds anything.
+     *
+     * The car's report of v5.13/v5.15 was that the `MediaBrowserService` path alone still left FLO
+     * silent — a Korean player that refuses an outside `MediaBrowser` connection. `KEYCODE_MEDIA_PLAY`
+     * dispatched through the audio service is the other way the platform itself starts a player, and
+     * it needs no service binding at all, so a wake sends it first and lets the browser path be the
+     * second chance instead of the only one.
+     */
+    const val MEDIA_KEY_CODE = KeyEvent.KEYCODE_MEDIA_PLAY
+
+    /** The key events one standard media key carries, down before up. */
+    fun mediaKeyActions(): List<Int> = listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)
+
+    /**
+     * v5.16 — the one line `ObdLog` keeps of a wake: which of the three routes was sent, whether the
+     * browser connected, and what the player reports [WAKE_VERIFY_MS] later.
+     *
+     * The user reads this from the car without a cable, so it is one line and only facts: the
+     * package, `표준키` (the audio service's `KEYCODE_MEDIA_PLAY`), `패키지 버튼` (the `setPackage`
+     * broadcast), the browser's state, and the player's own `PlaybackState`.
+     */
+    fun summaryLine(
+        pkg: String,
+        mediaKey: Boolean,
+        mediaButton: Boolean,
+        browser: String,
+        state: Int?
+    ): String = "$pkg · 표준키 ${if (mediaKey) "전송" else "안 함"} · " +
+        "패키지 버튼 ${if (mediaButton) "전송" else "안 함"} · 브라우저 $browser · " +
+        "지금 ${stateName(state)}"
 
     /**
      * The explicit `ACTION_MEDIA_BUTTON` broadcast that stands in for the browsable service.

@@ -232,6 +232,26 @@ class ObdManager private constructor(context: Context) {
     private var dumpCancel = false
 
     /**
+     * v5.16 (2026-12-06) — the last `정밀 덤프(기어/오일)` result, kept out of the log ring.
+     *
+     * It is the block the user photographs twice after tomorrow's drive — once with the engine cold
+     * and once warm, once in `P` and once in `D` — so it is pinned above everything else in the
+     * settings screen's own box ([PreciseDump]).
+     */
+    @Volatile
+    var lastPreciseSummary: String = ""
+        private set
+
+    /** True while the precise dump is running — the settings screen's button reads this to cancel it. */
+    @Volatile
+    var isPreciseDumping = false
+        private set
+
+    /** Set by the precise dump button's second press; read from the `MN-OBD` thread. */
+    @Volatile
+    private var preciseCancel = false
+
+    /**
      * v5.11 (2026-12-05) — what this session's probe has taken, and the answers it refused.
      *
      * The user's *"`ATF -40°C`"* and *"기어가 `N`에서 안 넘어간다"* both came from an answer nobody
@@ -348,6 +368,25 @@ class ObdManager private constructor(context: Context) {
         dumpCancel = true
     }
 
+    /**
+     * v5.16 (2026-12-06) — the settings screen's `정밀 덤프(기어/오일)` button.
+     *
+     * The last two values the launcher cannot show — the engine oil temperature and the real gear —
+     * are not in the DIDs the car has already been seen to answer, so this button asks the places they
+     * can still be: the standard `015C` PID, the ZF 8HP blocks the v5.13 dump skipped (`41xx` status,
+     * `43xx`, the `46xx` oil block), and BMW's own `6F1` header for the DDE and the EGS. One press,
+     * 10~15 s at most, all of it on the `MN-OBD` thread between two polls like the scan and the dump.
+     */
+    fun requestPreciseDump() {
+        preciseCancel = false
+        request(Cmd.PRECISE)
+    }
+
+    /** Stops a running precise dump at the next DID. */
+    fun cancelPreciseDump() {
+        preciseCancel = true
+    }
+
     fun disconnect() {
         autoPaused = true
         publish(
@@ -432,6 +471,20 @@ class ObdManager private constructor(context: Context) {
                                 "응답 DID 값 · 읽지 못했습니다 (OBD가 연결되어 있지 않습니다)"
                         } else {
                             runDidDump(session)
+                        }
+                        warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
+                    }
+
+                    Cmd.PRECISE -> {
+                        // v5.16: the same treatment for the values the dump does not reach — a
+                        // bounded set of reads (its own deadline keeps the whole thing under 15 s).
+                        val session = elm
+                        if (session == null || link?.isOpen() != true) {
+                            ObdLog.add("정밀 덤프 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)")
+                            lastPreciseSummary =
+                                "${PreciseDump.HEAD} · 읽지 못했습니다 (OBD가 연결되어 있지 않습니다)"
+                        } else {
+                            runPreciseDump(session)
                         }
                         warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
                     }
@@ -1749,6 +1802,160 @@ class ObdManager private constructor(context: Context) {
         )
     }
 
+    /**
+     * v5.16 (2026-12-06) — the `정밀 덤프(기어/오일)` button: the two values the launcher still cannot
+     * show, asked every way this car might answer them, in one press.
+     *
+     * Four blocks, in the order the user needs them after a drive ([PreciseDump]):
+     *
+     *  1. `015C`, the standard OBD-II engine oil temperature PID — one question, `AA - 40 °C`;
+     *  2. `22 4034` at the DDE for the fuel DID's **raw bytes**, so the 69 %-vs-79 % scale can be settled
+     *     by the byte and a full/empty tank compared between two drives;
+     *  3. `7E1` (the ZF 8HP's own header) over the blocks the v5.13 dump left alone — `4600..4630` (the
+     *     gearbox oil block), the `4100` status block and `43xx` — with the header set once around the
+     *     whole run, which is what keeps ~90 reads inside a few seconds;
+     *  4. `6F1` with `ATCEA 12` (DDE) and `ATCEA 18` (EGS), BMW's own addressing, a handful of DIDs each.
+     *     This car's gateway has refused `6F1` so far; the attempt is printed anyway, because `--`
+     *     there is itself the answer that the route is still closed.
+     *
+     * The fake candidates v5.14 removed (`7DF 4023`, `7DF 4050`, `7E1 4008`) are **not** in any of
+     * these lists: each one only ever answered a zero the car does not hold.
+     *
+     * ## The 15-second rule
+     *
+     * A DID the module holds answers in tens of milliseconds; one it does not costs its timeout. The
+     * `7E1` block therefore stops [PRECISE_6F1_RESERVE_MS] before the hard deadline so the `6F1`
+     * attempts always get their turn, and the `6F1` block stops at the deadline itself. Whatever is
+     * left unread is said in the block's last line — never silently cut.
+     */
+    private fun runPreciseDump(session: Elm327) {
+        isPreciseDumping = true
+        val startedAt = SystemClock.elapsedRealtime()
+        val hardDeadline = startedAt + PRECISE_BUDGET_MS
+        val egsDeadline = hardDeadline - PRECISE_6F1_RESERVE_MS
+        val answers = ArrayList<PreciseDump.Answer>()
+        var oilBytes: IntArray? = null
+        var oilCelsius: Int? = null
+        var fuelHex: String? = null
+        var fuelPercent: Int? = null
+        var stopped = false
+        var truncated = false
+        val notes = ArrayList<String>()
+        lastPreciseSummary = "${PreciseDump.HEAD} · 읽는 중 · 015C"
+        ObdLog.add(
+            "정밀 덤프 시작 · 015C 1회 · 4034 raw · 7E1 ${PRECISE_7E1_DIDS.size}개 · " +
+                "6F1+12/+18 각 ${PRECISE_6F1_DIDS.size}개 · 예산 ${PRECISE_BUDGET_MS}ms"
+        )
+        try {
+            // 1) The standard oil temperature PID. It is on the broadcast header the poll already
+            //    sits on, so this is one command and no header switch.
+            val rawOil = session.command("015C", PRECISE_STD_TIMEOUT_MS)
+            oilBytes = if (rawOil.isBlank()) null else Elm327.parsePid(rawOil, 0x5C)
+            oilCelsius = oilBytes?.firstOrNull()?.minus(40)
+
+            // 2) The fuel DID as the DDE sends it — the bytes first, the percentage beside them.
+            val fuelData = session.readDid(0x4034, PRECISE_TIMEOUT_MS)
+            fuelHex = fuelData?.let { hexOf(it) }
+            fuelPercent = fuelData?.let { decodeFuelLevel4034(it) }
+
+            // 3) The gearbox's own header: the blocks the order-20 dump did not cover.
+            if (preciseCancel || !running) {
+                stopped = true
+            } else {
+                lastPreciseSummary =
+                    "${PreciseDump.HEAD} · 읽는 중 · 7E1 0/${PRECISE_7E1_DIDS.size}"
+                session.withHeader(PRECISE_EGS_HEADER) {
+                    var read = 0
+                    for (did in PRECISE_7E1_DIDS) {
+                        if (preciseCancel || !running) {
+                            stopped = true
+                            return@withHeader
+                        }
+                        if (SystemClock.elapsedRealtime() > egsDeadline) {
+                            truncated = true
+                            return@withHeader
+                        }
+                        answers.add(
+                            PreciseDump.Answer(
+                                PreciseDump.ROUTE_7E1,
+                                did,
+                                session.scanDid(did, PRECISE_7E1_TIMEOUT_MS)
+                            )
+                        )
+                        read++
+                        if (read % PRECISE_PROGRESS_EVERY == 0) {
+                            lastPreciseSummary =
+                                "${PreciseDump.HEAD} · 읽는 중 · 7E1 $read/${PRECISE_7E1_DIDS.size}"
+                        }
+                    }
+                }
+            }
+
+            // 4) BMW's own addressing, once for the engine and once for the gearbox. A gateway that
+            //    keeps refusing it costs one short timeout per DID and says so in the block.
+            if (!stopped) {
+                for ((label, cea) in PRECISE_6F1_ROUTES) {
+                    if (preciseCancel || !running) {
+                        stopped = true
+                        break
+                    }
+                    if (SystemClock.elapsedRealtime() > hardDeadline - PRECISE_6F1_TAIL_MS) {
+                        truncated = true
+                        break
+                    }
+                    if (!session.extendedAddressSupported) {
+                        notes.add("$label 생략 · ATCEA 미지원")
+                        continue
+                    }
+                    session.withHeader(PRECISE_6F1_HEADER, cea) {
+                        // withHeader refuses the block itself (and clears the flag) when the
+                        // adapter answers `?` to ATCEA — then the reads would go out on the
+                        // broadcast header under a 6F1 label, so they are not made at all.
+                        if (!session.extendedAddressSupported) {
+                            notes.add("$label 생략 · ATCEA 미지원")
+                            return@withHeader
+                        }
+                        for (did in PRECISE_6F1_DIDS) {
+                            if (preciseCancel || !running) {
+                                stopped = true
+                                return@withHeader
+                            }
+                            if (SystemClock.elapsedRealtime() > hardDeadline) {
+                                truncated = true
+                                return@withHeader
+                            }
+                            answers.add(
+                                PreciseDump.Answer(
+                                    label,
+                                    did,
+                                    session.scanDid(did, PRECISE_6F1_TIMEOUT_MS)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        } finally {
+            isPreciseDumping = false
+        }
+        val seconds = (SystemClock.elapsedRealtime() - startedAt) / 1000.0
+        if (truncated) notes.add("일부 생략 · 시간 초과")
+        if (stopped) notes.add("중지됨 · 남은 DID 읽지 않음")
+        lastPreciseSummary = PreciseDump.text(
+            answers = answers,
+            oilLine = PreciseDump.oilLine(oilBytes, oilCelsius),
+            fuelLine = PreciseDump.fuelLine(fuelHex, fuelPercent),
+            seconds = seconds,
+            note = notes.joinToString(" · ").ifBlank { null }
+        )
+        // One log line per block line, so the same record exists in the ring the user scrolls.
+        lastPreciseSummary.split('\n').drop(1).forEach { line -> ObdLog.add("정밀 $line") }
+        ObdLog.add(
+            "정밀 덤프 %s · ${answers.size}개 질의 · 응답 ${answers.count { !it.hex.isNullOrBlank() }}개 · %.1f초"
+                .format(if (stopped) "중지" else if (truncated) "부분" else "완료", seconds)
+        )
+    }
+
     private fun fail(message: String) {
         ObdLog.add("실패 · $message")
         publish(status.copy(phase = ObdPhase.ERROR, transport = null, message = message))
@@ -1847,7 +2054,7 @@ class ObdManager private constructor(context: Context) {
         }
     }
 
-    private enum class Cmd { AUTO, BLE, CLASSIC, DISCONNECT, SCAN, DUMP }
+    private enum class Cmd { AUTO, BLE, CLASSIC, DISCONNECT, SCAN, DUMP, PRECISE }
 
     companion object {
         /** The pairing code printed on the vLinker BM+ start guide. */
@@ -1970,6 +2177,69 @@ class ObdManager private constructor(context: Context) {
          * it does not costs this and no more, which is what keeps 50 reads inside 5~10 s.
          */
         private const val DUMP_TIMEOUT_MS = 220L
+
+        /**
+         * v5.16 (2026-12-06) — the `정밀 덤프(기어/오일)` block: what is asked, on which header, and
+         * how long it is allowed to take in total.
+         *
+         * The sets were chosen from the car's own scan of 2026-12-05 (161 answered DIDs) with the two
+         * values still missing in mind: the engine oil temperature and the gear. The v5.13 dump already
+         * reads `7E1 4000..400B / 4020..403C / 4200..4212`; these are the blocks it left alone —
+         * `46xx` (where the ZF 8HP writes its oil), the `41xx` status block and `43xx`. `6F1` with the
+         * DDE's (`12`) and the EGS's (`18`) extended address is the same question put to BMW's own
+         * addressing, which this car has refused so far.
+         */
+        private const val PRECISE_EGS_HEADER = "7E1"
+        private const val PRECISE_6F1_HEADER = "6F1"
+
+        private val PRECISE_7E1_DIDS: IntArray = buildList {
+            // The gearbox oil block first: if one DID here moves with the oil temperature, that is
+            // the ATF figure the cluster has never had.
+            addAll(0x4600..0x4630)
+            // The status block the scan answered `4100`..`417F` in, sampled around its whole range.
+            addAll(0x4100..0x410F)
+            add(0x41A0)
+            add(0x41A1)
+            // `43xx`: the second half of the same block, where a gear selector state would sit.
+            addAll(0x4300..0x430F)
+            addAll(0x4320..0x4327)
+        }.toIntArray()
+
+        /** The handful of BMW DIDs put to `6F1`: the standard oil temperature DID and status bytes. */
+        private val PRECISE_6F1_DIDS = intArrayOf(0xF45C, 0x5800, 0x5806, 0xD000, 0xD001)
+
+        /** `ATCEA` values BMW's own tools use for the DDE and the EGS, with their labels. */
+        private val PRECISE_6F1_ROUTES = listOf(
+            PreciseDump.LABEL_DDE to "12",
+            PreciseDump.LABEL_EGS to "18"
+        )
+
+        /** The standard `015C` question gets the slow allowance: one answer, no retry. */
+        private const val PRECISE_STD_TIMEOUT_MS = 600L
+
+        /** One `7E1` DID: the scan answered this block at 120 ms, so 180 ms is already generous. */
+        private const val PRECISE_7E1_TIMEOUT_MS = 180L
+
+        /** One `6F1` DID: a gateway that refuses the header says nothing at all, so keep it short. */
+        private const val PRECISE_6F1_TIMEOUT_MS = 180L
+
+        /** The `4034` read shares the `7E1` allowance — it answers or it does not. */
+        private const val PRECISE_TIMEOUT_MS = 220L
+
+        /**
+         * The whole run's budget. The user's rule is *"10~15초 내에 끝나고"*: 14 s leaves the closing
+         * summary and the log line room to land below 15 s even on a slow adapter.
+         */
+        private const val PRECISE_BUDGET_MS = 14_000L
+
+        /** Time kept back out of the budget for the two `6F1` attempts, which come last. */
+        private const val PRECISE_6F1_RESERVE_MS = 6_000L
+
+        /** A `6F1` header switch costs three commands; this much is left for the restore as well. */
+        private const val PRECISE_6F1_TAIL_MS = 1_500L
+
+        /** One progress line per this many `7E1` DIDs, so the pinned box is visibly alive. */
+        private const val PRECISE_PROGRESS_EVERY = 16
 
         /** How many probe candidates a poll call may try — one, so the fast loop keeps the rest. */
         private const val PROBES_PER_ROUND = 1
