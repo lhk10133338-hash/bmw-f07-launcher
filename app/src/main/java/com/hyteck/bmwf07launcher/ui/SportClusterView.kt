@@ -198,85 +198,48 @@ class SportClusterView @JvmOverloads constructor(
         private const val FRAME_MS = 16L
 
         /**
-         * How quickly the needle eases onto its target (~0.28 s to settle).
+         * v5.12 (2026-12-06) — the needle is a critically damped spring, and its pace comes from
+         * the adapter's own interval.
          *
-         * v5.8 (2026-12-05): the user's *"바늘이 뚝뚝 끊긴다"*. The adapter polls about once a
-         * second, so at 0.22 s the needle reached the new value in a fifth of a poll interval and
-         * then stood still until the next one arrived — motion, a pause, motion. 0.55 s made the
-         * sweep run on past the next reading, which smoothed the steps but left the needle behind
-         * the car: the user's *"반응이 굼뜨다"* (v5.10).
+         * The user's report, with a video of the car: the needle moved *"툭툭"*, in steps. v5.10's
+         * 0.28 s exponential ease covered most of the distance in its first tenth of a second and
+         * then stopped until the next reading (0.4~0.6 s on this unit), and the v5.10 forecast
+         * lead pulled the needle back again once its 0.25 s window closed — a rise and a fall,
+         * twice a second.
          *
-         * v5.10 (2026-12-05): 0.28 s, with the gap between readings no longer left to the ease
-         * alone. The needle aims at [predictedNeedle] — the last reading plus what its own slope
-         * promises for the time since it arrived — so it keeps moving between two readings without
-         * having to be slow, and it still lands on the real figure the moment that figure changes.
+         * A second-order critically damped spring has neither of those: it starts from rest
+         * (velocity `0` at every reading), accelerates, and eases onto the new figure in one
+         * S-curve with no overshoot and no snap-back. Its pace is set per frame from the interval
+         * the adapter actually answers at ([emaPollSec]), so a slow bus gives a long, continuous
+         * sweep and a fast one a shorter one — the needle reaches each new figure just as the next
+         * one arrives, and never stands still in between.
          */
-        internal const val NEEDLE_EASE_S = 0.28f
+        internal const val DEFAULT_POLL_S = 0.45f
+
+        /** The measured poll interval is held inside this range (the vLinker's own answer rate). */
+        internal const val MIN_POLL_S = 0.20f
+        internal const val MAX_POLL_S = 0.90f
+
+        /** `smoothTime = emaPollSec × 0.85` — the spring settles inside one poll interval. */
+        internal const val POLL_SMOOTH_FACTOR = 0.85f
+
+        /** How much of each new interval the average takes: three tenths, so a few readings set it. */
+        private const val POLL_EMA = 0.3f
+
+        /** A gap outside this range is a pause or a burst, not the adapter's interval. */
+        private const val POLL_GAP_MIN_S = 0.05f
+        private const val POLL_GAP_MAX_S = 2.0f
 
         /**
-         * v5.10 — how far ahead a reading's slope may carry the needle, in seconds.
+         * v5.12 — the spring's stiffness for an adapter that answers every [pollSec] seconds.
          *
-         * The fast loop answers several times a second, so this only has to cover the space
-         * between two of its rounds; any longer and the needle would be showing a guess, not the
-         * car. Past this window the lead fades back to the reading itself.
+         * `omega = 2 / smoothTime`, with `smoothTime = pollSec × [POLL_SMOOTH_FACTOR]`: a
+         * critically damped spring reaches ~95 % of a step in about three `smoothTime`s, and this
+         * keeps that inside the poll interval it is chasing. Extracted so [NeedleSmoothnessTest]
+         * can hold it without a screen.
          */
-        internal const val NEEDLE_PREDICT_S = 0.25f
-
-        /** How far one forecast may push the needle off its reading — a visible overshoot limit. */
-        private const val SPEED_LEAD_MAX = 10f
-        private const val RPM_LEAD_MAX = 400f
-
-        /**
-         * The steepest change a reading may honestly carry, per second.
-         *
-         * A F07 diesel accelerates at roughly 15 km/h per second and pulls 800 → 3,000 rpm in
-         * well under a second; anything past these is a bad frame from the adapter and is not
-         * allowed to throw the needle across the gauge.
-         */
-        internal const val SPEED_RATE_MAX = 60f
-        internal const val RPM_RATE_MAX = 5000f
-
-        /** A longer gap than this is a pause, not a slope — no rate is taken across it. */
-        private const val RATE_GAP_MAX_S = 2f
-
-        /**
-         * v5.10 — the slope between two readings, in units per second.
-         *
-         * Two guards, both of which a sensor reading needs: a slope is only taken when the two
-         * readings are close enough in time to be one change (a pause between them is not a rate),
-         * and an implausible jump is cut at [max] rather than drawn as a needle flying across the
-         * gauge. It is extracted here so the tests can hold the arithmetic without a screen.
-         */
-        internal fun needleRate(previous: Float?, next: Float?, dtS: Float, max: Float): Float {
-            if (previous == null || next == null) return 0f
-            if (dtS <= 0.001f || dtS > RATE_GAP_MAX_S) return 0f
-            return ((next - previous) / dtS).coerceIn(-max, max)
-        }
-
-        /**
-         * v5.10 — where the needle aims between two readings.
-         *
-         * The reading, plus what its slope promises for the time since it arrived ([elapsedS]), for
-         * at most [NEEDLE_PREDICT_S] and at most [leadMax] away from the reading. Past that window
-         * the lead fades back to the reading itself over the same span, so an adapter that stops
-         * answering leaves the needle on the last figure the car really gave — never on a guess it
-         * keeps extrapolating.
-         */
-        internal fun predictedNeedle(
-            reading: Float,
-            ratePerSecond: Float,
-            elapsedS: Float,
-            max: Float,
-            leadMax: Float
-        ): Float {
-            val current = reading.coerceIn(0f, max)
-            if (elapsedS <= 0f || ratePerSecond == 0f) return current
-            val horizon = elapsedS.coerceAtMost(NEEDLE_PREDICT_S)
-            val fade = if (elapsedS <= NEEDLE_PREDICT_S) 1f
-            else ((2f * NEEDLE_PREDICT_S - elapsedS) / NEEDLE_PREDICT_S).coerceIn(0f, 1f)
-            val lead = (ratePerSecond * horizon).coerceIn(-leadMax, leadMax) * fade
-            return (current + lead).coerceIn(0f, max)
-        }
+        internal fun needleOmega(pollSec: Float): Float =
+            2f / (pollSec.coerceIn(MIN_POLL_S, MAX_POLL_S) * POLL_SMOOTH_FACTOR)
 
         private const val SHIFT_COUNT = 30
 
@@ -428,20 +391,22 @@ class SportClusterView @JvmOverloads constructor(
     private var shownRpm: Float? = null
 
     /**
-     * v5.10 (2026-12-05) — what the needle aims at this frame, and the slope it comes from.
+     * v5.12 (2026-12-06) — the needle's springs and the interval they are paced by.
      *
-     * The user's *"반응이 굼뜨다"*: at an ease long enough to bridge two readings the needle also
-     * lags the car. The way out is to keep the ease short and let the needle run on the **rate**
-     * of the readings ([speedRate], [rpmRate]) instead: each reading sets a slope, and every frame
-     * in between aims at [predictedNeedle] — the reading plus what that slope promises for
-     * [readingAt]'s age. [targetSpeed]/[targetRpm] are that aim, kept so [frameNeeded] can tell
-     * "the needle has arrived" from "the reading is still far" without recomputing it.
+     * Each needle keeps a position and a velocity ([NeedleSpring]); every frame steps it toward
+     * the newest reading with the stiffness [needleOmega] gives for the adapter's measured
+     * interval. There is no forecast and no ease of its own any more: the spring's own motion
+     * between two readings is what makes the needle continuous (the user's *"바늘이 툭툭"* was the
+     * 0.28 s ease finishing long before the next reading and the forecast pulling it back).
+     *
+     * [emaPollSec] is the interval this unit actually answers at — 0.45 s until the second reading,
+     * then an exponential average of the real gaps, held inside 0.20~0.90 s. [targetSpeed] /
+     * [targetRpm] are the reading itself, kept so [frameNeeded] can tell "the needle has arrived"
+     * from "the reading is still far".
      */
-    private var speedRate = 0f
-    private var rpmRate = 0f
-    private var readingAt = 0L
-    private var lastSpeedRaw: Float? = null
-    private var lastRpmRaw: Float? = null
+    private val speedSpring = NeedleSpring()
+    private val rpmSpring = NeedleSpring()
+    private var emaPollSec = DEFAULT_POLL_S
     private var lastRawAt = 0L
     private var targetSpeed: Float? = null
     private var targetRpm: Float? = null
@@ -545,19 +510,17 @@ class SportClusterView @JvmOverloads constructor(
 
     fun setReading(next: HudReading) {
         if (reading == next) return
-        // v5.10 — the slope between the last two readings, taken here because this is where both
-        // the old value and the time it arrived are still known. The needle itself only ever sees
-        // the result ([speedRate]/[rpmRate]), never the jump.
+        // v5.12 — how long this adapter really takes between two answers, measured here because
+        // this is where the previous reading's arrival time is still known. The spring's pace is
+        // taken from it, so the needle's motion is fitted to this unit rather than to a fixed
+        // constant: 0.45 s until the second reading, then an average of the real gaps.
         val now = SystemClock.elapsedRealtime()
         val dt = if (lastRawAt == 0L) 0f else (now - lastRawAt) / 1000f
-        val nextSpeed = next.speedKph?.toFloat()
-        val nextRpm = next.rpm?.toFloat()
-        speedRate = needleRate(lastSpeedRaw, nextSpeed, dt, SPEED_RATE_MAX)
-        rpmRate = needleRate(lastRpmRaw, nextRpm, dt, RPM_RATE_MAX)
-        lastSpeedRaw = nextSpeed
-        lastRpmRaw = nextRpm
+        if (dt >= POLL_GAP_MIN_S && dt <= POLL_GAP_MAX_S) {
+            emaPollSec = (emaPollSec * (1f - POLL_EMA) + dt * POLL_EMA)
+                .coerceIn(MIN_POLL_S, MAX_POLL_S)
+        }
         lastRawAt = now
-        readingAt = now
         reading = next
         invalidate()
     }
@@ -587,11 +550,16 @@ class SportClusterView @JvmOverloads constructor(
         removeCallbacks(blinkTick)
         frameClockRunning = false
         lastFrameAt = 0L
-        // v5.10: a slope taken across the time this screen was away is not a rate — the next
-        // reading starts a fresh one.
+        // v5.12: a gap taken across the time this screen was away is not the adapter's interval,
+        // and the needle starts from rest when the screen comes back.
         lastRawAt = 0L
-        speedRate = 0f
-        rpmRate = 0f
+        emaPollSec = DEFAULT_POLL_S
+        speedSpring.reset(0f)
+        rpmSpring.reset(0f)
+        displaySpeed = null
+        displayRpm = null
+        shownSpeed = null
+        shownRpm = null
         speedCeremony = -1f
         rpmCeremony = -1f
         super.onDetachedFromWindow()
@@ -680,25 +648,33 @@ class SportClusterView @JvmOverloads constructor(
      */
     private fun advanceNeedles() {
         val now = SystemClock.elapsedRealtime()
-        val dt = if (lastFrameAt == 0L) 0f else ((now - lastFrameAt) / 1000f).coerceIn(0f, 0.2f)
+        // v5.12 — the frame the clock restarts on counts as one frame, not as no time at all. With
+        // `dt = 0` the first frame after a rest would have to put the needle straight on the new
+        // reading, which is the very jump this version removes: the clock stops as soon as the
+        // needle is at rest, so every reading after a steady moment would start with a snap.
+        val dt = if (lastFrameAt == 0L) FRAME_MS / 1000f
+        else ((now - lastFrameAt) / 1000f).coerceIn(0f, 0.2f)
         lastFrameAt = now
 
-        // v5.10 — the aim of this frame: the reading plus the slope it came with, for the time it
-        // has been standing. Between two readings the needle therefore keeps moving along the
-        // car's own rate instead of waiting for the next number.
-        val sinceReading = if (readingAt == 0L) 0f else ((now - readingAt) / 1000f).coerceAtLeast(0f)
-        targetSpeed = reading.speedKph?.let { kph ->
-            predictedNeedle(kph.toFloat(), speedRate, sinceReading, SPEED_MAX, SPEED_LEAD_MAX)
-        }
-        targetRpm = reading.rpm?.let { revs ->
-            predictedNeedle(revs.toFloat(), rpmRate, sinceReading, RPM_MAX, RPM_LEAD_MAX)
-        }
+        // v5.12 — the reading itself is the spring's target; the motion between two readings is
+        // the spring's own (position + velocity), never a forecast that has to be taken back.
+        targetSpeed = reading.speedKph?.let { kph -> kph.toFloat().coerceIn(0f, SPEED_MAX) }
+        targetRpm = reading.rpm?.let { revs -> revs.toFloat().coerceIn(0f, RPM_MAX) }
 
-        // The ceremony is already a smooth 950 ms animation — it drives the needle directly.
-        displaySpeed = if (speedCeremony >= 0f) SPEED_MAX * speedCeremony
-        else ease(displaySpeed, targetSpeed, dt)
-        displayRpm = if (rpmCeremony >= 0f) RPM_MAX * rpmCeremony
-        else ease(displayRpm, targetRpm, dt)
+        // The ceremony is already a smooth 950 ms animation — it drives the needle directly, and
+        // the spring restarts from wherever the sweep let it go.
+        if (speedCeremony >= 0f) {
+            displaySpeed = SPEED_MAX * speedCeremony
+            speedSpring.reset(displaySpeed!!)
+        } else {
+            displaySpeed = springNeedle(speedSpring, targetSpeed, displaySpeed, dt, SPEED_MAX)
+        }
+        if (rpmCeremony >= 0f) {
+            displayRpm = RPM_MAX * rpmCeremony
+            rpmSpring.reset(displayRpm!!)
+        } else {
+            displayRpm = springNeedle(rpmSpring, targetRpm, displayRpm, dt, RPM_MAX)
+        }
 
         val speed = displaySpeed
         val previousSpeed = shownSpeed
@@ -731,22 +707,37 @@ class SportClusterView @JvmOverloads constructor(
         if (frameNeeded()) ensureFrameClock()
     }
 
-    /** One step of the needle's own easing; null stays null (no reading, so `--`). */
-    private fun ease(current: Float?, target: Float?, dt: Float): Float? {
+    /**
+     * One step of one needle's spring; null stays null (no reading, so `--`).
+     *
+     * The first reading (or the first after the screen was away) puts the needle straight on the
+     * value: there is nothing to sweep from, and starting at `0` would draw a full-scale sweep at
+     * every boot. After that every frame steps the same spring, so the reading arriving never
+     * restarts the motion — it only moves the target.
+     */
+    private fun springNeedle(
+        spring: NeedleSpring,
+        target: Float?,
+        previous: Float?,
+        dt: Float,
+        max: Float
+    ): Float? {
         if (target == null) return null
-        if (current == null || dt <= 0f) return target
-        val alpha = 1f - kotlin.math.exp((-dt / NEEDLE_EASE_S).toDouble()).toFloat()
-        val next = current + (target - current) * alpha
-        return if (kotlin.math.abs(target - next) < 0.5f) target else next
+        if (previous == null) {
+            spring.reset(target)
+            return target
+        }
+        if (dt <= 0f) return previous
+        spring.step(target, dt, needleOmega(emaPollSec), max)
+        return spring.position
     }
 
     /**
      * True while the needle still has to reach the value it is aiming at, or a tick is pulsing.
      *
-     * v5.10: the distance is measured to [targetSpeed]/[targetRpm], not to the raw reading. The
-     * target is what the ease is chasing, so this is what says "arrived" — compared against the
-     * reading instead, a steady car with a rate on it would keep the 60 fps clock alive for as
-     * long as the forecast lead was more than half a unit.
+     * v5.12: the distance is measured to [targetSpeed]/[targetRpm] — the reading the spring is
+     * chasing — and the spring itself clamps onto the value once it is within half a unit, so this
+     * is exactly the condition that ends the 60 fps clock.
      */
     private fun frameNeeded(): Boolean {
         if (hasPulseRunning()) return true
@@ -1977,4 +1968,64 @@ class SportClusterView @JvmOverloads constructor(
     /** Below 1.8 bar (26 psi, puncture/flat) or above 3.2 bar (46 psi) — red danger. */
     private val TIRE_DANGER_LOW = 1.8f
     private val TIRE_DANGER_HIGH = 3.2f
+}
+
+/**
+ * v5.12 (2026-12-06) — one needle's motion: a critically damped second-order spring.
+ *
+ * The user's report was *"바늘이 툭툭 계단처럼 오르내린다"*: the first-order ease of v5.8~v5.11 was
+ * fast at the start and then flat until the next reading, and the v5.10 forecast pulled the needle
+ * back after its window — a step up and a step down, twice a second. A spring has no such shape:
+ * from rest it accelerates into one S-curve, never passes the value it is going to, and keeps
+ * moving until it is there. Because position **and** velocity are carried between frames, a reading
+ * that arrives mid-motion changes only the target — the needle continues, it does not restart.
+ *
+ * [step] uses the closed-form solution of a critically damped spring rather than an Euler
+ * integration, so a long frame (a dropped 60 fps tick) cannot make it overshoot or ring, and the
+ * result is identical for one 33 ms step and two 16 ms ones.
+ */
+internal class NeedleSpring {
+
+    /** Where the needle is now, in the gauge's own units (km/h, rpm). */
+    var position = 0f
+
+    /** How fast it is moving, in units per second. */
+    var velocity = 0f
+
+    /** Puts the needle on [to] and stops it — a first reading, or a gauge being taken away. */
+    fun reset(to: Float) {
+        position = to
+        velocity = 0f
+    }
+
+    /**
+     * Advances one frame of [dt] seconds toward [target] with stiffness [omega] (rad/s).
+     *
+     * `smoothTime` is `2 / omega`; a critically damped spring covers ~95 % of a step in `3 ×`
+     * smoothTime, which is what [SportClusterView.needleOmega] fits to the adapter's interval. The
+     * position is held inside `0..max`, and once it is within half a unit of the target and barely
+     * moving it clamps onto it, so the 60 fps clock can stop instead of chasing the last 0.01.
+     */
+    fun step(target: Float, dt: Float, omega: Float, max: Float = Float.MAX_VALUE) {
+        if (dt <= 0f || omega <= 0f) return
+        val offset = position - target
+        val slope = velocity + omega * offset
+        val decay = kotlin.math.exp((-omega * dt).toDouble()).toFloat()
+        position = (target + (offset + slope * dt) * decay).coerceIn(0f, max)
+        velocity = (slope - omega * (offset + slope * dt)) * decay
+        if (kotlin.math.abs(target - position) <= SNAP_UNITS &&
+            kotlin.math.abs(velocity) <= SNAP_RATE
+        ) {
+            position = target.coerceIn(0f, max)
+            velocity = 0f
+        }
+    }
+
+    companion object {
+        /** How close the needle has to be to the target to be put down on it. */
+        internal const val SNAP_UNITS = 0.5f
+
+        /** ...and how slow, so a needle still moving through that band is not stopped short. */
+        internal const val SNAP_RATE = 20f
+    }
 }

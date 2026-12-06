@@ -44,6 +44,7 @@ import com.hyteck.bmwf07launcher.data.Settings
 import com.hyteck.bmwf07launcher.engine.HomeMapDisplay
 import com.hyteck.bmwf07launcher.navi.NaviState
 import com.hyteck.bmwf07launcher.service.NotificationAccess
+import com.hyteck.bmwf07launcher.media.MusicWake
 import com.hyteck.bmwf07launcher.media.NowPlaying
 import com.hyteck.bmwf07launcher.ui.MTransitionSweep
 import com.hyteck.bmwf07launcher.ui.ModeRail
@@ -190,6 +191,20 @@ class LauncherActivity : ScaledActivity() {
 
     /** The `MediaBrowser` connection in flight, if any (v4.19 — see [browseForPlayer]). */
     private var autoPlayBrowser: MediaBrowser? = null
+
+    // --------------------------------------------- background music wake (v5.12)
+
+    /**
+     * v5.12 — the boot's own wake, separate from the auto-play chain above.
+     *
+     * The chain watches a player that is already up; this binds the player's `MediaBrowserService`
+     * so that a player that is *not* up wakes with no screen of its own
+     * ([wakeMusicInBackground]). Its token moves on every wake and on `onDestroy`, so a connection
+     * that answers late can neither play nor disconnect anything the user has opened since.
+     */
+    private var wakeToken = 0
+    private var wakeBrowser: MediaBrowser? = null
+    private var wakeController: MediaController? = null
 
     /**
      * v4.19: every query and every request of the auto-play chain runs on this thread of the
@@ -816,8 +831,178 @@ class LauncherActivity : ScaledActivity() {
         }
         handler.postDelayed({
             if (isFinishing || isDestroyed) return@postDelayed
+            // v5.12: the background wake goes first — it is the only path that can start a player
+            // that is not running yet — and the v4.19 chain runs beside it, so a session that is
+            // already up is driven exactly as before.
+            wakeMusicInBackground(pkg)
             scheduleAutoPlay(pkg, AutoPlayReason.OPEN)
         }, STARTUP_AUTO_PLAY_DELAY_MS)
+    }
+
+    /**
+     * v5.12 (2026-12-06) — wakes the boot's music app **in the background**, never on screen.
+     *
+     * The user's report was that the boot's music had to appear as a screen for a moment (v5.5's
+     * wake-up started the player's activity, which v5.10 removed because it covered the home):
+     * *"음악 앱을 전체 화면(Activity)으로 띄우지 않고 백그라운드에서만 깨워서 자동재생"*. So:
+     *
+     *  1. the app's `MediaBrowserService` is looked up (`queryIntentServices` on
+     *     `android.media.browse.MediaBrowserService` for its package, the same lookup
+     *     [browseForPlayer] uses);
+     *  2. a `MediaBrowser` is bound to it — a service binding, not an activity start: the player's
+     *     process comes up and registers its `MediaSession` with nothing of its own on screen;
+     *  3. the token the service hands back is wrapped in a `MediaController` and asked to play, on
+     *     the media thread, and only when the session is not already playing or preparing
+     *     ([MusicWake.needsPlay]);
+     *  4. the request is looked at once more [WAKE_VERIFY_MS] later — a player that is still paused
+     *     because its stream had not connected yet gets one more request;
+     *  5. the connection is dropped [WAKE_HOLD_MS] after it was made (or when the controller is
+     *     released): long enough for the player's own foreground service to take over, short enough
+     *     that nothing of the launcher's is left bound in the player's process.
+     *
+     * An app that publishes no browsable service is asked with one explicit `ACTION_MEDIA_BUTTON`
+     * broadcast to its own package ([sendMediaButton]) and is otherwise left alone. **No path in
+     * this method starts an activity**, and no activity of another app is started anywhere in the
+     * launcher for music.
+     */
+    private fun wakeMusicInBackground(pkg: String) {
+        if (!settings.autoPlayMusic || settings.musicPackage != pkg) return
+        val token = ++wakeToken
+        closeWake()
+        val component = mediaBrowserComponent(pkg)
+        if (component == null) {
+            Log.i(TAG, "music wake: $pkg publishes no MediaBrowserService; one explicit media button")
+            sendMediaButton(pkg)
+            return
+        }
+        Log.i(TAG, "music wake: binding ${component.flattenToShortString()} so $pkg wakes without a screen")
+        val browser = MediaBrowser(
+            this,
+            component,
+            object : MediaBrowser.ConnectionCallback() {
+                override fun onConnected() {
+                    if (token != wakeToken) return
+                    val sessionToken: MediaSession.Token? = try {
+                        wakeBrowser?.sessionToken
+                    } catch (t: Throwable) {
+                        null
+                    }
+                    if (sessionToken == null) {
+                        Log.w(
+                            TAG,
+                            "music wake: ${component.flattenToShortString()} connected " +
+                                "without a session token"
+                        )
+                        closeWake()
+                        sendMediaButton(pkg)
+                        return
+                    }
+                    val controller = MediaController(this@LauncherActivity, sessionToken)
+                    wakeController = controller
+                    Log.i(TAG, "music wake: $pkg's service is up; asking its session to play")
+                    playQuietly(token, pkg, controller, "wake")
+                    handler.postDelayed(
+                        {
+                            if (token != wakeToken) return@postDelayed
+                            playQuietly(token, pkg, controller, "wake-verify")
+                        },
+                        WAKE_VERIFY_MS
+                    )
+                }
+
+                override fun onConnectionFailed() {
+                    if (token != wakeToken) return
+                    Log.w(TAG, "music wake: ${component.flattenToShortString()} refused the connection")
+                    closeWake()
+                    sendMediaButton(pkg)
+                }
+
+                override fun onConnectionSuspended() {
+                    if (token != wakeToken) return
+                    Log.w(TAG, "music wake: ${component.flattenToShortString()} suspended the connection")
+                    closeWake()
+                }
+            },
+            null
+        )
+        wakeBrowser = browser
+        try {
+            browser.connect()
+        } catch (t: Throwable) {
+            Log.w(TAG, "music wake: could not bind ${component.flattenToShortString()} (${t.javaClass.simpleName})")
+            closeWake()
+            sendMediaButton(pkg)
+            return
+        }
+        handler.postDelayed({ if (token == wakeToken) closeWake() }, WAKE_HOLD_MS)
+    }
+
+    /**
+     * One play request through [controller], on the media thread, only when it is still needed.
+     *
+     * The state is read immediately before the request, so a player that started on its own (its
+     * remembered queue, the driver's own tap) is never toggled by a wake that was on its way.
+     */
+    private fun playQuietly(
+        token: Int,
+        pkg: String,
+        controller: MediaController,
+        source: String
+    ) {
+        postToMediaThread {
+            if (token != wakeToken || wakeController !== controller) return@postToMediaThread
+            val state = try {
+                controller.playbackState?.state
+            } catch (t: Throwable) {
+                null
+            }
+            if (!MusicWake.needsPlay(state)) {
+                Log.i(TAG, "music wake: $pkg is already $state ($source); no request")
+                return@postToMediaThread
+            }
+            val sent = try {
+                controller.transportControls.play()
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "music wake: $pkg refused the request ($source): ${t.javaClass.simpleName}")
+                false
+            }
+            Log.i(TAG, "music wake: play via $source for $pkg (state=$state, sent=$sent)")
+        }
+    }
+
+    /**
+     * v5.12 — the fallback for an app with no browsable service: one media button **to its own
+     * package**.
+     *
+     * Unlike [sendAutoPlayKey] (the system-wide key the v4.19 chain sends at the end of its watch
+     * window) this intent carries `setPackage(pkg)`, so only that app's receivers can see it. Both
+     * the down and the up event are sent, because a receiver may act on either. Nothing is started
+     * as an activity here either.
+     */
+    private fun sendMediaButton(pkg: String) {
+        for (action in MEDIA_BUTTON_ACTIONS) {
+            try {
+                sendBroadcast(MusicWake.mediaButtonIntent(pkg, action))
+            } catch (t: Throwable) {
+                Log.w(TAG, "music wake: media button refused (${t.javaClass.simpleName})")
+                return
+            }
+        }
+        Log.i(TAG, "music wake: one explicit MEDIA_BUTTON sent to $pkg")
+    }
+
+    /** Drops the boot wake's connection and controller, if any (v5.12). */
+    private fun closeWake() {
+        val browser = wakeBrowser
+        wakeBrowser = null
+        wakeController = null
+        if (browser == null) return
+        try {
+            browser.disconnect()
+        } catch (t: Throwable) {
+            // Already gone; nothing to release.
+        }
     }
 
     private fun updateModeClocks() {
@@ -2609,6 +2794,8 @@ class LauncherActivity : ScaledActivity() {
     override fun onDestroy() {
         cancelAutoPlay()
         closeBrowser()
+        wakeToken++
+        closeWake()
         handler.removeCallbacks(modeClockTick)
         NaviState.observe(null)
         mapDisplay?.release()
@@ -2879,6 +3066,20 @@ class LauncherActivity : ScaledActivity() {
         /** v5.4 — PLAY keys one request may send, and how long the session it starts is awaited. */
         private const val MAX_AUTO_PLAY_KEYS = 1
         private const val AUTO_PLAY_KEY_WATCH_MS = 5_000L
+
+        /**
+         * v5.12 — the background wake: when its play request is looked at once more, and how long
+         * the `MediaBrowserService` binding is held before it is dropped.
+         *
+         * The hold outlasts the verification so the second request is made while the connection is
+         * still there; after it, the player's own foreground service owns playback and the
+         * launcher keeps nothing bound in its process.
+         */
+        private const val WAKE_VERIFY_MS = 3_000L
+        private const val WAKE_HOLD_MS = 8_000L
+
+        /** v5.12 — the two key events a fallback media-button broadcast carries. */
+        private val MEDIA_BUTTON_ACTIONS = intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)
 
         /** v4.19: playback states that mean the player is already on its way (`PlaybackState`). */
         private val PLAYING_STATES = intArrayOf(

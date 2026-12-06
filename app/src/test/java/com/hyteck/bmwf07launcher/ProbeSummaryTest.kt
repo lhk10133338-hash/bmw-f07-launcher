@@ -4,6 +4,7 @@ import com.hyteck.bmwf07launcher.obd.ProbeFinding
 import com.hyteck.bmwf07launcher.obd.ProbeSummary
 import com.hyteck.bmwf07launcher.obd.decodeAtf6000
 import com.hyteck.bmwf07launcher.obd.decodeAtfEseries
+import com.hyteck.bmwf07launcher.obd.decodeGear
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -86,5 +87,38 @@ class ProbeSummaryTest {
         // 104 * 0.75 - 48 = 30 °C
         assertEquals(30, decodeAtfEseries(intArrayOf(104)))
         assertTrue(decodeAtfEseries(intArrayOf(200))!! in -40..180)
+    }
+
+    /**
+     * v5.12 — the car's `EGS 7E1 DA12` answered `00 49` (2026-12-06 10:18).
+     *
+     * Two bytes are one 16-bit value on the `A - 40` scale: `0x0049` is 73, so 33 °C — the reading
+     * v5.11 threw away because its first byte was `00`. `00 00` is still no value, and the one-byte
+     * scale is untouched.
+     */
+    @Test
+    fun theESeriesTwoByteAnswerIsReadWhole() {
+        assertEquals(33, decodeAtfEseries(intArrayOf(0x00, 0x49)))
+        assertNull(decodeAtfEseries(intArrayOf(0x00, 0x00)))
+        // Outside a gearbox's range: refused, never folded back onto its high byte.
+        assertNull(decodeAtfEseries(intArrayOf(0x01, 0x2C)))
+        // A one-byte answer keeps the E-series scale: 104 * 0.75 - 48 = 30 °C
+        assertEquals(30, decodeAtfEseries(intArrayOf(104)))
+    }
+
+    /**
+     * v5.12 — the gear reader, and the `00 00` the `7DF` broadcast kept answering for `600C`.
+     *
+     * `1`~`8` is a gear; `00 00` (or a `0` in a one-byte answer) is not, so the false `N` that sat
+     * on the badge cannot be adopted again. A two-byte answer carries its gear in the low byte.
+     */
+    @Test
+    fun theGearReaderRefusesTheFakeNeutral() {
+        assertEquals(3, decodeGear(intArrayOf(3)))
+        assertEquals(3, decodeGear(intArrayOf(0x00, 0x03)))
+        assertNull(decodeGear(intArrayOf(0)))
+        assertNull(decodeGear(intArrayOf(0x00, 0x00)))
+        assertNull(decodeGear(intArrayOf(9)))
+        assertNull(decodeGear(intArrayOf()))
     }
 }

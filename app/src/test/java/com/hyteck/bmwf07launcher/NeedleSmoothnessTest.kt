@@ -1,76 +1,123 @@
 package com.hyteck.bmwf07launcher
 
+import com.hyteck.bmwf07launcher.ui.NeedleSpring
 import com.hyteck.bmwf07launcher.ui.SportClusterView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v5.8 (2026-12-05) — the needle's motion between two polls, and the rev ribbon's numbers.
+ * v5.12 (2026-12-06) — the needle's motion between two polls.
  *
- * The user's *"바늘이 뚝뚝 끊긴다"* and *"RPM 눈금이 안 튄다"* had two causes that both live in
- * `SportClusterView`: the needle settled in 0.22 s while the adapter polls about once a second, so it
- * stood still for the rest of each second, and the tick-crossing test compared the rev reading
- * (1,000 … 5,500) against the ribbon's labels (`0` … `5.5`) without the ×1000 it is scaled by.
+ * The user's video of the car showed the needle moving *"툭툭"*, in steps. Two things made that
+ * shape: the v5.10 ease (0.28 s) covered most of a new reading in its first tenth of a second and
+ * then stood still until the next one arrived 0.4~0.6 s later, and the forecast lead pulled the
+ * needle back once its 0.25 s window closed — a step up and a step down, twice a second.
  *
- * v5.10 (2026-12-05) — the needle now answers quickly instead of being slow enough to bridge a whole
- * poll: 0.55 s had left it behind the car (*"반응이 굼뜨다"*), so the ease is 0.28 s and the space
- * between two readings is covered by the readings' own **rate** — [SportClusterView.predictedNeedle]
- * aims the needle at the last reading plus what its slope promises for the time since it arrived.
- * These tests hold that arithmetic, and the guards that keep a bad frame out of it.
+ * The needle is now a critically damped spring ([NeedleSpring]) whose stiffness is fitted to the
+ * interval the adapter actually answers at ([SportClusterView.needleOmega]). These tests hold the
+ * three properties that make the motion continuous — one S-curve from rest, never past the value,
+ * and a real arrival inside the poll interval — plus the clamp that lets the 60 fps clock stop.
  */
 class NeedleSmoothnessTest {
 
+    /** Steps [spring] for [seconds] at 60 fps and returns every position it passed through. */
+    private fun run(spring: NeedleSpring, target: Float, seconds: Float, max: Float = 260f): List<Float> {
+        val frames = (seconds / 0.016f).toInt()
+        val path = ArrayList<Float>(frames)
+        repeat(frames) {
+            spring.step(target, 0.016f, SportClusterView.needleOmega(0.45f), max)
+            path.add(spring.position)
+        }
+        return path
+    }
+
     /**
-     * The ease has to follow a reading within one poll, not linger past it: at a 150 ms frame and
-     * 0.28 s the needle already covers a good third of the distance, which is what makes the new
-     * value visible at once. 0.55 s covered only a fifth and the needle trailed the car.
+     * A new reading is one S-curve: it starts gently (not with the 45 % jump the old ease had in
+     * 150 ms), rises monotonically, and never goes past the value it is going to.
      */
     @Test
-    fun theNeedleAnswersWithinOnePoll() {
-        assertTrue(
-            "needle ease ${SportClusterView.NEEDLE_EASE_S} s must be short (<= 0.35 s)",
-            SportClusterView.NEEDLE_EASE_S <= 0.35f
-        )
-        val alpha = 1.0 - kotlin.math.exp(-0.15 / SportClusterView.NEEDLE_EASE_S.toDouble())
-        assertTrue("the ease covers ${alpha} of the distance in 150 ms", alpha >= 0.35)
-        assertTrue("but not the whole of it in one frame ($alpha)", alpha <= 0.55)
+    fun aNewReadingIsOneCurveWithoutOvershoot() {
+        val spring = NeedleSpring()
+        spring.reset(0f)
+        val path = run(spring, 100f, 1.2f)
+
+        assertTrue("the needle never passes the reading (max ${path.maxOrNull()})", (path.maxOrNull() ?: 0f) <= 100f)
+        for (index in 1 until path.size) {
+            assertTrue(
+                "the needle must not fall back on its way up (${path[index - 1]} → ${path[index]})",
+                path[index] >= path[index - 1] - 0.001f
+            )
+        }
+        // One 150 ms of the old ease would have been ~45 % of the step at 0.28 s; the spring's own
+        // start is deliberately gentler, so the first tenth of a second is not a visible jerk.
+        val at150 = path.getOrNull((0.15f / 0.016f).toInt()) ?: 0f
+        assertTrue("150 ms of a 100 unit step was $at150", at150 in 10f..35f)
     }
 
-    /** Between two readings the needle runs on the reading's slope instead of standing still. */
+    /** The needle really arrives inside one poll interval — it does not trail the car. */
     @Test
-    fun aReadingIsPredictedForwardBetweenPolls() {
-        // 100 km/h, climbing 12 km/h per second: 100 ms later the car is at 101.2.
-        assertEquals(101.2f, SportClusterView.predictedNeedle(100f, 12f, 0.1f, 260f, 10f), 0.01f)
-        // The whole forecast window is honoured…
-        assertEquals(103f, SportClusterView.predictedNeedle(100f, 12f, 0.25f, 260f, 10f), 0.01f)
-        // …and past it the lead fades back, so a silent adapter leaves the needle on the car.
-        assertEquals(101.2f, SportClusterView.predictedNeedle(100f, 12f, 0.4f, 260f, 10f), 0.01f)
-        assertEquals(100f, SportClusterView.predictedNeedle(100f, 12f, 0.5f, 260f, 10f), 0.01f)
-        // A falling reading forecasts downwards the same way.
-        assertEquals(98.8f, SportClusterView.predictedNeedle(100f, -12f, 0.1f, 260f, 10f), 0.01f)
+    fun theNeedleArrivesInsideOnePoll() {
+        val spring = NeedleSpring()
+        spring.reset(0f)
+        val path = run(spring, 100f, 0.45f)
+        val atPoll = path.last()
+        assertTrue("after one 0.45 s poll the needle was at $atPoll of 100", atPoll >= 55f)
+        assertTrue("but it must not have jumped there at once", atPoll <= 95f)
     }
 
-    /** The forecast can never draw a needle outside the gauge, nor overshoot it far. */
+    /**
+     * The pace comes from the adapter, not from a constant: a 0.2 s bus gives a stiffer spring than
+     * a 0.9 s one, an interval outside 0.20~0.90 s is held at the edge, and the default (0.45 s)
+     * is the one the car's own readings produced.
+     */
     @Test
-    fun aForecastStaysOnTheGauge() {
-        assertEquals(260f, SportClusterView.predictedNeedle(255f, 60f, 0.25f, 260f, 10f), 0.01f)
-        assertEquals(0f, SportClusterView.predictedNeedle(3f, -60f, 0.25f, 260f, 10f), 0.01f)
-        // A steep slope is cut at the lead limit: 50 km/h per second would be 12.5 ahead, 10 is drawn.
-        assertEquals(110f, SportClusterView.predictedNeedle(100f, 50f, 0.25f, 260f, 10f), 0.01f)
+    fun theSpringIsPacedByTheMeasuredPollInterval() {
+        val fast = SportClusterView.needleOmega(0.20f)
+        val normal = SportClusterView.needleOmega(0.45f)
+        val slow = SportClusterView.needleOmega(0.90f)
+        assertTrue("fast ($fast) must be stiffer than normal ($normal)", fast > normal)
+        assertTrue("normal ($normal) must be stiffer than slow ($slow)", normal > slow)
+        assertEquals(normal, SportClusterView.needleOmega(0.45f), 0.0001f)
+        // 2 / (0.45 × 0.85)
+        assertEquals(5.2288f, normal, 0.01f)
+        // Outside the range the measured interval is clamped, not extrapolated.
+        assertEquals(fast, SportClusterView.needleOmega(0.05f), 0.0001f)
+        assertEquals(slow, SportClusterView.needleOmega(5f), 0.0001f)
     }
 
-    /** The slope itself: the honest changes pass, a paused session and a wild frame do not. */
+    /** A falling reading settles the same way — down without a bounce. */
     @Test
-    fun theRateIgnoresPausesAndAbsurdJumps() {
-        assertEquals(10f, SportClusterView.needleRate(100f, 101f, 0.1f, 60f), 0.01f)
-        // 100 → 500 in 100 ms is 4,000 km/h per second: the clamp is what the needle may carry.
-        assertEquals(60f, SportClusterView.needleRate(100f, 500f, 0.1f, 60f), 0.01f)
-        assertEquals(-60f, SportClusterView.needleRate(100f, 90f, 0.1f, 60f), 0.01f)
-        // A gap longer than a pause is not a change: no rate is taken across it.
-        assertEquals(0f, SportClusterView.needleRate(100f, 140f, 3f, 60f), 0.001f)
-        assertEquals(0f, SportClusterView.needleRate(null, 140f, 0.1f, 60f), 0.001f)
-        assertEquals(0f, SportClusterView.needleRate(100f, null, 0.1f, 60f), 0.001f)
+    fun aFallingReadingSettlesWithoutABounce() {
+        val spring = NeedleSpring()
+        spring.reset(120f)
+        val path = run(spring, 40f, 2.0f)
+        assertEquals(40f, path.last(), 0.001f)
+        for (index in 1 until path.size) {
+            assertTrue("the needle rose on its way down", path[index] <= path[index - 1] + 0.001f)
+        }
+    }
+
+    /** Once it is there, it stays there and stops moving — the 60 fps clock can end. */
+    @Test
+    fun theNeedleClampsOntoTheValueAndStops() {
+        val spring = NeedleSpring()
+        spring.reset(0f)
+        run(spring, 60f, 2.0f)
+        assertEquals(60f, spring.position, 0.001f)
+        assertEquals(0f, spring.velocity, 0.001f)
+    }
+
+    /** A dropped frame (33 ms) leaves the needle exactly where two 16 ms frames would. */
+    @Test
+    fun aLongFrameDoesNotChangeTheCurve() {
+        val oneStep = NeedleSpring().apply { reset(0f) }
+        val twoSteps = NeedleSpring().apply { reset(0f) }
+        val omega = SportClusterView.needleOmega(0.45f)
+        oneStep.step(100f, 0.032f, omega, 260f)
+        twoSteps.step(100f, 0.016f, omega, 260f)
+        twoSteps.step(100f, 0.016f, omega, 260f)
+        assertEquals(oneStep.position, twoSteps.position, 0.001f)
     }
 
     /** A full-scale sweep pulses every rev number from `1` to `5` — not only the `0` at the bottom. */

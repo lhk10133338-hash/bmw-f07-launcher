@@ -182,11 +182,42 @@ internal fun decodeAtf6000(data: IntArray): Int? {
  *
  * v5.11: a `00` is refused here too — same reason as [decodeAtf6000], the offset fallback would
  * turn it into a `-40 °C` that no gearbox is at.
+ *
+ * v5.12 (2026-12-06): this car's ZF 8HP answered `22 DA12` with **two** bytes, `00 49`, and v5.11
+ * refused a real reading because its first byte alone is `00` — `0x0049` is `73`, and `73 - 40` is
+ * `33 °C` while the coolant read `47 °C` (2026-12-06 10:18, settings screen). A two-byte answer is
+ * therefore read as one 16-bit big-endian value on the `A - 40` scale, and only a **one-byte**
+ * answer keeps the E-series `0.75x - 48` byte. `00 00` is still no value at all, and a 16-bit
+ * value outside a gearbox's range is refused rather than folded back onto its high byte.
  */
 internal fun decodeAtfEseries(data: IntArray): Int? {
     if (data.isEmpty()) return null
+    if (data.size >= 2) {
+        val raw = ((data[0] and 0xFF) shl 8) or (data[1] and 0xFF)
+        if (raw == 0) return null
+        return (raw - 40).takeIf { it in -40..180 }
+    }
     if (data[0] == 0) return null
     val scaled = (data[0] * 0.75 - 48).toInt()
     if (scaled in -40..180) return scaled
     return (data[0] - 40).takeIf { it in -40..180 }
+}
+
+/**
+ * The engaged gear of a `GEAR` DID (`22 5881`, `22 DA0A`, `22 D031`): `1`~`8` → `D1`~`D8`.
+ *
+ * A gear outside `1`~`8` is refused — a register next to the gear's own must not be drawn as a
+ * gear the gearbox does not have.
+ *
+ * v5.12 (2026-12-06): the same two-byte answer the gearbox oil DID gave (`00 49`) is handled here
+ * too. An answer whose high byte is `00` carries its gear in the low byte (`00 03` → `D3`), and
+ * `00 00` — the bytes the `7DF` broadcast answered for a `600C` it does not hold — is refused like
+ * any other `0`, so the fake neutral can never take the badge again.
+ */
+internal fun decodeGear(data: IntArray): Int? {
+    if (data.isEmpty()) return null
+    if (data.size >= 2 && data[0] == 0) {
+        return (data[1] and 0xFF).takeIf { it in 1..8 }
+    }
+    return (data[0] and 0xFF).takeIf { it in 1..8 }
 }

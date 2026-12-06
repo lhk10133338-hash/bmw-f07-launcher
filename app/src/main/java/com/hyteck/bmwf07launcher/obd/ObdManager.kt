@@ -1073,10 +1073,11 @@ class ObdManager private constructor(context: Context) {
         0x4500 -> decodeTorque(data)
         0x4077 -> decodeMafKgPerHour(data)
         0xDA12 -> decodeAtfEseries(data)
-        // v5.10 — the EGS's own `6000`/`600C` on `7E1`. Both bytes are read before the E-series
-        // family readers, because those would take the same byte and scale it another way.
+        // v5.10 — the EGS's own `6000` on `7E1`, read before the E-series family readers, because
+        // those would take the same byte and scale it another way. v5.12: `600C` is gone from the
+        // probe entirely — the car's own `7E1` scan answered nothing in `6000`..`60FF`, and the
+        // `7DF` broadcast answered `00 00` for it, which took the gear badge to a false `N`.
         0x6000 -> decodeAtf6000(data)
-        0x600C -> decodeGear600C(data)
         0xDA0A, 0xD031 -> decodeGear(data)
         // v5.5 — `4034` is the DDE's fuel level as the car's own DID scan on 2026-12-04 found it;
         // its scale is its own, so it is read before the E-series `5824` reader below.
@@ -1184,23 +1185,6 @@ class ObdManager private constructor(context: Context) {
             if (kelvin in -40.0..170.0) return kelvin.toInt()
         }
         return null
-    }
-
-    /**
-     * v5.10 — `22 600C` on `7E1` (`_AKTUELLER_GANG`): `0` = P/N, `1`~`8` = D1~D8.
-     *
-     * Nothing above 8 is a gear this gearbox has, so a byte outside `0`~`8` is rejected instead of
-     * being drawn as a gear that does not exist. `0x602E` (`_ANZEIGE_IST_UND_ZIELGANG`) carries the
-     * same scale with the target gear beside it; `600C` is the one the HUD needs.
-     */
-    private fun decodeGear600C(data: IntArray): Int? {
-        if (data.isEmpty()) return null
-        return data[0].takeIf { it in 0..8 }
-    }
-
-    private fun decodeGear(data: IntArray): Int? {
-        if (data.isEmpty()) return null
-        return data[0].takeIf { it in 1..8 }
     }
 
     /** Soot mass in grams: an unsigned 16-bit in thousandths of a gram. */
@@ -1326,11 +1310,13 @@ class ObdManager private constructor(context: Context) {
     /**
      * BMW UDS `22 5881` — the gear the transmission reports.
      *
-     * The value is only taken when it is a gear the transmission can be in: `1`~`8` → `D1`~`D8`.
-     * v5.10: `0` from the gearbox's own `22 600C` is its P/N position, which the badge shows as
-     * `N` (the car itself does not tell P from N over this DID). Anything else falls through to
-     * [updateGearEstimate], which reads the gear off the speed and the revs. The gear the bar shows
-     * always says where it came from (`EGS` or `RPM`) in the settings screen.
+     * The value is only taken when it is a gear the transmission can be in: `1`~`8` → `D1`~`D8`
+     * ([decodeGear]). v5.10 also accepted a `0` from `22 600C` as the gearbox's P/N position;
+     * v5.12 dropped that DID — the `7DF` broadcast answered `00 00` for it on every poll and the
+     * badge sat at a false `N` while the car was in gear (2026-12-06), so a placeholder is no
+     * longer a gear the car reported. Anything else falls through to [updateGearEstimate], which
+     * reads the gear off the speed and the revs. The gear the bar shows always says where it came
+     * from (`EGS` or `RPM`) in the settings screen.
      */
     private fun readGear(session: Elm327) {
         val plan = gearPlan ?: return
@@ -1714,8 +1700,8 @@ class ObdManager private constructor(context: Context) {
          *
          * `4402`, `4408` and `4001` are the oil temperatures an F10/F07 DDE and an N57 answer;
          * `403B`/`4038`/`4039` its soot load and burn state; `4500` its torque; `4077` its MAF;
-         * `DA12` the gearbox oil; `DA0A`/`D031` the engaged gear. The E-series DIDs that came
-         * before (`5806`, `4600`, `5774`, …) stay in the list as the fallback order.
+         * `DA12` the gearbox oil; `5881`/`DA0A`/`D031` the engaged gear. The E-series DIDs that
+         * came before (`5806`, `4600`, `5774`, …) stay in the list as the fallback order.
          */
         private val OIL_DIDS = intArrayOf(
             0x4402, 0x4408, 0x4001,
@@ -1733,9 +1719,12 @@ class ObdManager private constructor(context: Context) {
             0x4650, 0xDA12
         )
         private val GEAR_DIDS = intArrayOf(
-            // v5.10 — `_AKTUELLER_GANG` on `7E1`: one byte, `0` = P/N and `1`~`8` = D1~D8, the
-            // `0`-based scale the 8HP's EGS keeps on this header.
-            0x600C,
+            // v5.10 — `_AKTUELLER_GANG` was `600C` on `7E1`: one byte, `0` = P/N, `1`~`8` = D1~D8.
+            // v5.12 (2026-12-06) — it is gone from the probe. The car's own `7E1` DID scan answered
+            // nothing in `6000`..`60FF`, and the `7DF` fallback answered `00 00` for `600C` twice a
+            // poll, so the first candidate that "answered" was the one DID the gearbox does not
+            // hold, and the badge never left `N`. Without it, the real gear DIDs below are reached
+            // on the gearbox's own header instead of being hidden behind the fake answer.
             0x5881, 0xDA0A, 0xD031
         )
         private val DPF_SOOT_DIDS = intArrayOf(0x5774, 0x403B, 0x5870)
@@ -1819,6 +1808,8 @@ class ObdManager private constructor(context: Context) {
                     0x4600..0x46FF,
                     // v5.10 — the `60xx` block the gearbox keeps its gear (`600C`) and its oil
                     // temperature (`6000`) in; the user's scan answered all around it on 7E1.
+                    // v5.12 — the scan still walks it (it is how the block was proven empty), but
+                    // nothing from it is probed any more.
                     0x6000..0x60FF,
                     0x5800..0x58FF
                 )
