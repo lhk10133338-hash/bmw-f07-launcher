@@ -47,7 +47,13 @@ internal object DexStrings {
         /** Bare CAN command constants (`ACTION_CAN_LAUNCHER_CMD`) the sniff can listen for. */
         val shortActions: List<String> = emptyList(),
         /** Full dotted action names (`com.ts.can.ACTION_CAN_DATA`) for the platform to confirm. */
-        val actionCandidates: List<String> = emptyList()
+        val actionCandidates: List<String> = emptyList(),
+        /** v5.21: AIDL surfaces named in the DEX (`…ITsCarService$Stub`, `…$Stub$Proxy`, `…ICan`). */
+        val aidl: List<String> = emptyList(),
+        /** v5.21: the vendor service classes the DEX names (`TsCarService`, `CanDataLogService`). */
+        val services: List<String> = emptyList(),
+        /** v5.21: vehicle-data methods/fields, most useful first (`getSpeed`, `GearPos`, …). */
+        val api: List<String> = emptyList()
     ) {
         /** The hint texts only. */
         val hints: List<String> get() = ranked.map { it.text }
@@ -66,6 +72,11 @@ internal object DexStrings {
         val low = LinkedHashMap<String, Int>()
         val shortActions = LinkedHashSet<String>()
         val actionCandidates = LinkedHashSet<String>()
+        // v5.21: the AIDL surface and the vehicle-data API are collected in the same walk, because a
+        // second pass over a 20 MB DEX is another second of the user's press.
+        val aidl = LinkedHashSet<String>()
+        val services = LinkedHashSet<String>()
+        val api = LinkedHashMap<String, Int>()
         forEachString(bytes) { raw ->
             McuProbeText.dexCandidate(raw)?.let { candidate ->
                 val band = when {
@@ -85,6 +96,19 @@ internal object DexStrings {
             McuProbeText.actionCandidate(raw)?.let {
                 if (actionCandidates.size < actionLimit) actionCandidates.add(it)
             }
+            McuProbeText.aidlName(raw)?.let {
+                if (aidl.size < McuProbeText.MAX_AIDL) aidl.add(it)
+            }
+            McuProbeText.serviceClass(raw)?.let {
+                if (services.size < McuProbeText.MAX_AIDL) services.add(it)
+            }
+            McuProbeText.vehicleApi(raw)?.let { hit ->
+                val known = api[hit.text]
+                when {
+                    known == null -> if (api.size < McuProbeText.MAX_API * 2) api[hit.text] = hit.score
+                    hit.score > known -> api[hit.text] = hit.score
+                }
+            }
             true
         }
         val ranked = ArrayList<Map.Entry<String, Int>>(high.size + mid.size + low.size)
@@ -95,7 +119,12 @@ internal object DexStrings {
         return Scan(
             ranked = ranked.take(hintLimit).map { McuProbeText.DexCandidate(it.key, it.value) },
             shortActions = shortActions.toList(),
-            actionCandidates = actionCandidates.toList()
+            actionCandidates = actionCandidates.toList(),
+            aidl = aidl.toList(),
+            services = services.toList(),
+            api = api.entries.sortedWith(compareByDescending { it.value })
+                .take(McuProbeText.MAX_API)
+                .map { it.key }
         )
     }
 

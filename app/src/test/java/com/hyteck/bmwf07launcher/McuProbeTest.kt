@@ -1,11 +1,13 @@
 package com.hyteck.bmwf07launcher
 
 import com.hyteck.bmwf07launcher.mcu.DexStrings
+import com.hyteck.bmwf07launcher.mcu.McuBind
 import com.hyteck.bmwf07launcher.mcu.McuBinder
 import com.hyteck.bmwf07launcher.mcu.McuFile
 import com.hyteck.bmwf07launcher.mcu.McuHeard
 import com.hyteck.bmwf07launcher.mcu.McuPackage
 import com.hyteck.bmwf07launcher.mcu.McuProbeText
+import com.hyteck.bmwf07launcher.mcu.McuProfile
 import com.hyteck.bmwf07launcher.mcu.McuProvider
 import com.hyteck.bmwf07launcher.mcu.McuReport
 import java.io.ByteArrayOutputStream
@@ -356,6 +358,160 @@ class McuProbeTest {
         }
     }
 
+    // ------------------------------------------- v5.21 AIDL and vehicle API
+
+    @Test
+    fun aidlNamesAreReadFromTheirDescriptors() {
+        assertEquals(
+            "com.ts.tsspeechlib.car.ITsCarService\$Stub",
+            McuProbeText.aidlName("Lcom/ts/tsspeechlib/car/ITsCarService\$Stub;")
+        )
+        assertEquals(
+            "com.ts.can.ICanBus\$Stub\$Proxy",
+            McuProbeText.aidlName("Lcom/ts/can/ICanBus\$Stub\$Proxy;")
+        )
+        // The interface itself, without the compiler's suffix.
+        assertEquals("com.ts.car.client.ICarClient", McuProbeText.aidlName("com.ts.car.client.ICarClient"))
+        assertNull("an interface needs a package", McuProbeText.aidlName("ICan"))
+        assertNull("a class is not an interface", McuProbeText.aidlName("Lcom/ts/car/CarService;"))
+        assertNull("a plain word is not an AIDL name", McuProbeText.aidlName("Intent"))
+        assertNull("a framework interface is everywhere", McuProbeText.aidlName("android.os.IServiceManager"))
+    }
+
+    @Test
+    fun vehicleApiKeepsWordsAndDropsLookalikes() {
+        // The brief's own words: speed, rpm, gear, fuel, oil, temp, door, tpms, volt, zmyt, can.
+        for (name in listOf(
+            "getSpeed", "setGear", "rpmValue", "FuelLevel", "engineOilTemp", "DoorState",
+            "TpmsData", "getVoltage", "zmytGetCarSta", "CanData", "canMessage",
+            "Lcom/ts/canui/GearPos;"
+        )) {
+            assertNotNull("\"$name\" names vehicle data", McuProbeText.vehicleApi(name))
+        }
+        // The lookalikes the unfiltered search would drag in, one letter away from a token.
+        for (name in listOf(
+            "candidate", "cancel", "scan", "cannot", "temperature", "coilspring",
+            "speed is too high", "android.intent.action.VIEW", "ACTION_DOWN"
+        )) {
+            assertNull("\"$name\" is not vehicle data", McuProbeText.vehicleApi(name))
+        }
+        // A getter of a vehicle word matters more than a bare `Can…` name.
+        val getter = McuProbeText.vehicleApi("getSpeed")!!
+        val bare = McuProbeText.vehicleApi("CanData")!!
+        assertTrue("${getter.score} > ${bare.score}", getter.score > bare.score)
+        // `zmyt` is the car's own path and ranks above both.
+        assertTrue(McuProbeText.vehicleApi("zmytGetCarSta")!!.score > getter.score)
+    }
+
+    @Test
+    fun oneWalkYieldsTheAidlTheServicesAndTheApi() {
+        val dex = dexOf(
+            listOf(
+                "Lcom/ts/tsspeechlib/car/ITsCarService\$Stub;",
+                "Lcom/ts/can/ICanBus\$Stub\$Proxy;",
+                "Lcom/ts/car/client/CarClientService;",
+                "Lcom/ts/can/CanDataLogService;",
+                "getSpeed", "setGear", "FuelLevel", "candidate", "scan",
+                "com.ts.can.ACTION_CAN_DATA"
+            )
+        )
+        val scan = DexStrings.scan(dex)
+        assertEquals(
+            listOf(
+                "com.ts.tsspeechlib.car.ITsCarService\$Stub",
+                "com.ts.can.ICanBus\$Stub\$Proxy"
+            ),
+            scan.aidl
+        )
+        assertTrue(
+            "the vendor services are named: ${scan.services}",
+            scan.services.contains("com.ts.car.client.CarClientService") &&
+                scan.services.contains("com.ts.can.CanDataLogService")
+        )
+        assertTrue("the getters are found: ${scan.api}", scan.api.contains("getSpeed"))
+        assertFalse("a lookalike is not API: ${scan.api}", scan.api.contains("candidate"))
+        assertFalse("a lookalike is not API: ${scan.api}", scan.api.contains("scan"))
+    }
+
+    // ------------------------------------------------- the v5.21 block
+
+    /** The three judgement sections sit above the v5.20 report, and none of them is cut. */
+    @Test
+    fun theAnswerIsTheFirstThingInTheBox() {
+        val report = verdictReport()
+        val text = McuProbeText.summary(report)
+        val lines = text.split("\n")
+        assertTrue("the box must not grow past ${McuProbeText.MAX_SUMMARY_LINES}", lines.size <= McuProbeText.MAX_SUMMARY_LINES)
+        for (line in lines) {
+            assertTrue("\"$line\" must stay inside ${McuProbeText.MAX_LINE} characters", line.length <= McuProbeText.MAX_LINE)
+        }
+        assertTrue(
+            "the verdict is the first sentence",
+            text.contains("판정: 가능 — TsCarService(com.ts.tsspeechlib.car.ITsCarService)")
+        )
+        // ① com.ts.car.client, its components and its DEX core
+        assertTrue(text.contains("① com.ts.car.client · 서비스 2·제공자 0·리시버 1·액션 1·액티비티 2"))
+        assertTrue(text.contains("액티비티: .car.client.CarMainActivity"))
+        assertTrue(text.contains("AIDL(2): com.ts.tsspeechlib.car.ITsCarService\$Stub"))
+        assertTrue(text.contains("차량API(" ) && text.contains("getSpeed"))
+        // ② MainUI's AIDL and its CAN class
+        assertTrue(text.contains("② MainUI AIDL(1): com.ts.can.ICanBus\$Stub"))
+        assertTrue(text.contains("CAN 클래스: " ) && text.contains("com.ts.can.bmw.zmyt.CanBmwActivity"))
+        // ③ one line per bind attempt, with the descriptor or the reason
+        assertTrue(text.contains("③ 바인딩 3: 성공 1 · 거부 2"))
+        assertTrue(text.contains("TsCarService · 성공 com.ts.tsspeechlib.car.ITsCarService"))
+        assertTrue(text.contains("CanDataLogService · 거부 SecurityException: not exported from uid 1000"))
+        assertTrue(text.contains("MainService · 거부 bindService=false"))
+        // The order is the brief's: the answer, then car.client, MainUI, the binds, then the rest.
+        val roles = listOf("판정:", "① com.ts.car.client", "② MainUI AIDL", "③ 바인딩", "바인더:")
+        for (index in 1 until roles.size) {
+            assertTrue(
+                "\"${roles[index - 1]}\" must come before \"${roles[index]}\"",
+                text.indexOf(roles[index - 1]) < text.indexOf(roles[index])
+            )
+        }
+    }
+
+    @Test
+    fun theVerdictSeparatesAPermissionWallFromNoChannelAtAll() {
+        val refused = listOf(
+            McuBind("com.ts.can.CanDataLogService", false, reason = "not exported from uid 1000")
+        )
+        assertEquals(
+            "불가(권한) — car.client에 AIDL 있음, 바인딩 1개 전부 거부",
+            McuReport(binds = refused, profiles = mapOf(McuProbeText.CAR_CLIENT to McuProfile(aidl = listOf("com.ts.x.ICar\$Stub")))).verdict
+        )
+        assertEquals(
+            "불가 — 바인딩 1개 전부 거부, AIDL 흔적도 없음",
+            McuReport(binds = refused).verdict
+        )
+        assertEquals(
+            "가능 — TsCarService(com.ts.x.ITsCarService)",
+            McuReport(
+                binds = listOf(
+                    McuBind("com.ts.tsspeechlib.car.TsCarService", true, "com.ts.x.ITsCarService")
+                )
+            ).verdict
+        )
+    }
+
+    @Test
+    fun aMissingCarClientSaysWhyInOneLine() {
+        val absent = McuProbeText.summary(McuReport(seconds = 4.0, at = "16:02"))
+        assertTrue(
+            "a missing package is named, not left blank: $absent",
+            absent.contains("① car.client com.ts.car.client · 패키지 목록에 없음")
+        )
+        val unreadable = McuProbeText.summary(
+            McuReport(
+                packages = listOf(McuPackage(McuProbeText.CAR_CLIENT, services = listOf("x.CarService"))),
+                dexNote = mapOf(McuProbeText.CAR_CLIENT to "APK 경로 없음 (NameNotFoundException)"),
+                seconds = 4.0
+            )
+        )
+        assertTrue(unreadable.contains("DEX: APK 경로 없음 (NameNotFoundException)"))
+    }
+
     // --------------------------------------------------------------- helpers
 
     private val PACKAGES = listOf(
@@ -372,6 +528,75 @@ class McuProbeTest {
         "com.ts.can.TpmsService", "com.ts.can.DoorService", "com.ts.can.FuelService",
         "com.ts.can.GearService", "com.ts.can.SpeedService", "com.ts.can.RpmService",
         "com.ts.MainUI.BtService"
+    )
+
+    /**
+     * The v5.21 press as the unit's own answer would look: `com.ts.car.client` read to its DEX, the
+     * three services bound once each, and one of them open.
+     */
+    private fun verdictReport(): McuReport = McuReport(
+        binderNote = "이름이 맞는 서비스 없음 (전체 186개)",
+        packages = listOf(
+            McuPackage(
+                pkg = McuProbeText.CAR_CLIENT,
+                services = listOf(
+                    "com.ts.car.client.CarClientService",
+                    "com.ts.car.client.CarDataService"
+                ),
+                receivers = listOf("com.ts.car.client.BootReceiver"),
+                activities = listOf(
+                    "com.ts.car.client.CarMainActivity",
+                    "com.ts.car.client.CarSettingsActivity"
+                ),
+                actions = listOf("com.ts.car.ACTION_CAN_DATA")
+            ),
+            McuPackage(
+                pkg = McuProbeText.MAIN_UI,
+                services = listOf(
+                    "com.ts.tsspeechlib.car.TsCarService",
+                    "com.ts.can.CanDataLogService",
+                    "com.ts.MainUI.MainService"
+                ),
+                providers = listOf(McuProvider("com.ts.can.CanProvider", "com.ts.can")),
+                receivers = listOf("com.ts.MainUI.BootReceiver")
+            )
+        ),
+        profiles = mapOf(
+            McuProbeText.CAR_CLIENT to McuProfile(
+                aidl = listOf(
+                    "com.ts.tsspeechlib.car.ITsCarService\$Stub",
+                    "com.ts.tsspeechlib.car.ITsCarService\$Stub\$Proxy"
+                ),
+                services = listOf("com.ts.car.client.CarClientService"),
+                api = listOf("getSpeed", "getRpm", "getGear", "getFuel", "CanData", "zmytGetCarSta"),
+                actions = listOf("com.ts.car.ACTION_CAN_DATA")
+            ),
+            McuProbeText.MAIN_UI to McuProfile(
+                aidl = listOf("com.ts.can.ICanBus\$Stub"),
+                api = listOf("getSpeed")
+            )
+        ),
+        binds = listOf(
+            McuBind(
+                "com.ts.tsspeechlib.car.TsCarService", true,
+                "com.ts.tsspeechlib.car.ITsCarService", null, 41
+            ),
+            McuBind(
+                "com.ts.can.CanDataLogService", false,
+                reason = "SecurityException: not exported from uid 1000", ms = 3
+            ),
+            McuBind(
+                "com.ts.MainUI.MainService", false,
+                reason = "bindService=false (서비스 없음·비공개)", ms = 2
+            )
+        ),
+        dex = mapOf(McuProbeText.MAIN_UI to listOf("com.ts.can.bmw.zmyt.CanBmwActivity")),
+        actions = listOf("ACTION_CAN_LAUNCHER_CMD"),
+        files = listOf(McuFile("/storage/emulated/0/TsCarInfo/CanData.txt", false)),
+        logNote = "해당 줄 없음",
+        savedTo = "/storage/emulated/0/Download/bmw_launcher_mcu_probe.txt",
+        seconds = 12.4,
+        at = "16:02"
     )
 
     /** The block exactly as the car's v5.19 press would have produced it, had v5.20 written it. */

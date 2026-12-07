@@ -3,7 +3,13 @@ package com.hyteck.bmwf07launcher.mcu
 import java.util.Locale
 
 /**
- * v5.20 (2026-12-07) — what the `올인원 MCU 탐지` press read, and how it is written down.
+ * v5.21 (2026-12-07) — what the `올인원 MCU 탐지` press read, and how it is written down.
+ *
+ * v5.21 answers one question with one box: may an outside app bind the unit's own services and read
+ * the car from them? The evidence is three `bindService` attempts (success + descriptor, or the
+ * refusal's reason) and the AIDL surface `com.ts.car.client` and `com.ts.MainUI` carry in their DEX.
+ * Those three sections sit at the top of the pinned box, above the v5.20 report, so a single
+ * photograph carries the answer; the whole report still goes to the Download file.
  *
  * The unit is a **Topway** one (`com.ts.MainUI`, `G6BMW.230707(W)`, `YX-BMW-GD-2(TS:176,0)`), and
  * the car's own CAN software inside it names its BMW path `com.ts.can.bmw.zmyt.CanBm…`. The v5.19
@@ -47,16 +53,74 @@ internal data class McuPackage(
     val services: List<String> = emptyList(),
     val providers: List<McuProvider> = emptyList(),
     val receivers: List<String> = emptyList(),
-    val actions: List<String> = emptyList()
+    val actions: List<String> = emptyList(),
+    /** v5.21: the screens the package opens — `com.ts.car.client` is a client app, so it has one. */
+    val activities: List<String> = emptyList()
 ) {
     /** `서비스 3·제공자 1·리시버 5·액션 12` — one line in the pinned box. */
     val counts: String
         get() = "서비스 ${services.size}·제공자 ${providers.size}·리시버 ${receivers.size}·" +
-            "액션 ${actions.size}"
+            "액션 ${actions.size}" +
+            if (activities.isEmpty()) "" else "·액티비티 ${activities.size}"
 
     /** True when the package declared nothing that could carry data — its name alone is enough. */
     val hasComponents: Boolean
-        get() = services.isNotEmpty() || providers.isNotEmpty() || receivers.isNotEmpty()
+        get() = services.isNotEmpty() || providers.isNotEmpty() || receivers.isNotEmpty() ||
+            activities.isNotEmpty()
+}
+
+/**
+ * v5.21 — one `bindService` attempt against one of the unit's own services.
+ *
+ * This is the whole answer to *"이거 할 수는 있는 거니?"*: a vendor service a second app may bind is a
+ * channel this launcher can use, and one the platform refuses (`not exported from uid …`, a missing
+ * signature permission, `bindService=false`) is a wall. Nothing is read from the service and nothing
+ * is sent: the connection is opened, its `IBinder.interfaceDescriptor` is written down, and it is
+ * unbound in the same breath.
+ */
+internal data class McuBind(
+    /** The service class as the unit declares it: `com.ts.tsspeechlib.car.TsCarService`. */
+    val cls: String,
+    /** True when the platform connected and handed a binder. */
+    val bound: Boolean,
+    /** `IBinder.getInterfaceDescriptor()` of the connected binder, when it answered. */
+    val descriptor: String? = null,
+    /** Why it did not connect: `bindService=false`, a `SecurityException`'s message, `800ms 무응답`. */
+    val reason: String? = null,
+    /** How long the attempt took. */
+    val ms: Long = 0L
+) {
+    /** `성공 com.ts.car.ICarService` / `거부 not exported from uid 10123` — one line in the box. */
+    val verdict: String
+        get() = if (bound) {
+            "성공 " + (descriptor?.takeIf { it.isNotBlank() } ?: "(디스크립터 없음)")
+        } else {
+            "거부 " + (reason?.takeIf { it.isNotBlank() } ?: "이유 없음")
+        }
+}
+
+/**
+ * v5.21 — what one package's DEX says about its **AIDL surface** and its **vehicle-data API**.
+ *
+ * `com.ts.car.client` is the unit's own client for the MCU software, so its DEX carries the interface
+ * it binds (`…ITsCarService$Stub`) and the methods it calls for speed, gear, fuel and the rest. Where
+ * those names exist but the bind is refused, the wall is a permission or `exported` flag — a
+ * different answer from "the unit keeps it all inside `MainUI`".
+ */
+internal data class McuProfile(
+    /** AIDL surfaces: `com.ts.tsspeechlib.car.ITsCarService$Stub`, `…$Stub$Proxy`, `…ICan`. */
+    val aidl: List<String> = emptyList(),
+    /** Vendor service classes the DEX names (`TsCarService`, `CanDataLogService`, …). */
+    val services: List<String> = emptyList(),
+    /** Vehicle-data method/field names, most useful first (`getSpeed`, `CanData`, `GearPos`, …). */
+    val api: List<String> = emptyList(),
+    /** Dotted action strings found beside them (`com.ts.can.ACTION_CAN_DATA`). */
+    val actions: List<String> = emptyList(),
+    /** Why nothing was found, when nothing was. */
+    val note: String? = null
+) {
+    val isEmpty: Boolean
+        get() = aidl.isEmpty() && services.isEmpty() && api.isEmpty() && actions.isEmpty()
 }
 
 /**
@@ -108,6 +172,12 @@ internal data class McuReport(
     val dex: Map<String, List<String>> = emptyMap(),
     /** Package name → why its DEX was not read (`APK 읽기 실패`, `classes.dex 없음`, …). */
     val dexNote: Map<String, String> = emptyMap(),
+    /** Package name → its AIDL surface and vehicle-data API, from the same DEX walk (v5.21). */
+    val profiles: Map<String, McuProfile> = emptyMap(),
+    /** The `bindService` attempts, one per service the brief named (v5.21). */
+    val binds: List<McuBind> = emptyList(),
+    /** Why no bind was attempted, when none was. */
+    val bindNote: String? = null,
     /** The actions the temporary receiver was registered for. */
     val actions: List<String> = emptyList(),
     /** What arrived on that receiver during the sniff window. */
@@ -124,7 +194,32 @@ internal data class McuReport(
     /** `HH:mm` of the press, so two photographs can be told apart. */
     val at: String = "",
     val notes: List<String> = emptyList()
-)
+) {
+    /**
+     * The one-line answer the user asked for: whether an outside app (this launcher, SystemUID
+     * included) may bind the unit's own service and read the car's data from it.
+     *
+     * Three cases, and they are different answers: a connection (possible), a refusal while
+     * `com.ts.car.client`'s own DEX carries the AIDL (possible in principle, blocked by a permission
+     * or `exported` flag), and a refusal with no AIDL anywhere (the unit keeps it to itself).
+     */
+    val verdict: String
+        get() {
+            if (binds.isEmpty()) return bindNote ?: "바인딩 시도 없음"
+            val ok = binds.filter { it.bound }
+            if (ok.isNotEmpty()) {
+                return "가능 — " + ok.joinToString(", ") {
+                    "${it.cls.substringAfterLast('.')}(${it.descriptor ?: "-"})"
+                }
+            }
+            val aidl = profiles[McuProbeText.CAR_CLIENT]?.aidl.orEmpty()
+            return if (aidl.isNotEmpty()) {
+                "불가(권한) — car.client에 AIDL 있음, 바인딩 ${binds.size}개 전부 거부"
+            } else {
+                "불가 — 바인딩 ${binds.size}개 전부 거부, AIDL 흔적도 없음"
+            }
+        }
+}
 
 /**
  * The block's own formatting and matching rules, kept out of [McuProbe] so they can be checked on
@@ -135,17 +230,34 @@ internal object McuProbeText {
     /** The block's heading, the same words as the button. */
     const val HEAD = "올인원 MCU 탐지"
 
+    /** v5.21: the unit's own client for its MCU software — the APK whose DEX carries the AIDL. */
+    const val CAR_CLIENT = "com.ts.car.client"
+
+    /** The package that owns the MCU/CAN services themselves. */
+    const val MAIN_UI = "com.ts.MainUI"
+
     /**
      * A summary line is clipped at this many characters, so one long name cannot push the rest out.
      * The box is 2560 px wide at 10 sp monospace, where 140 characters still fit.
      */
     const val MAX_LINE = 140
 
-    /** The pinned box stops growing here; the rest is only in the log and the saved file. */
-    const val MAX_SUMMARY_LINES = 28
+    /**
+     * The pinned box stops growing here; the rest is only in the log and the saved file.
+     *
+     * v5.21 raised it from 28: the three judgement sections (car.client, MainUI AIDL, bind result)
+     * sit above everything else and must not be clipped, so the block below them got longer rather
+     * than being cut. The answer itself is inside the first 16 lines, i.e. one photograph.
+     */
+    const val MAX_SUMMARY_LINES = 38
 
     /** How many DEX hints one package names in the box (the full list goes to the log/file). */
     const val MAX_HINTS = 30
+
+    /** How many AIDL names / vehicle API names / action strings one package keeps (v5.21). */
+    const val MAX_AIDL = 40
+    const val MAX_API = 40
+    const val MAX_PROFILE_ACTIONS = 24
 
     /** How many log samples one block quotes. */
     const val MAX_LOG_SAMPLES = 2
@@ -318,6 +430,26 @@ internal object McuProbeText {
      * `com.ts.can.*` / `Can*` classes, then other `com.ts.*` names, then value words. 0 keeps it out.
      */
     fun dexCandidate(raw: String): DexCandidate? {
+        val (text, isPath) = normaliseName(raw) ?: return null
+        val lower = text.lowercase(Locale.US)
+        if (FRAMEWORK_PREFIXES.any { lower.startsWith(it) }) return null
+        val bare = text.substringAfterLast('.')
+        if (VIEW_CONSTANTS.contains(bare)) return null
+        if (bare.startsWith("ACTION_ARGUMENT_")) return null
+        if (text == bare && bare.startsWith("ACTION_") && !isCanAction(bare)) return null
+        val score = scoreOf(lower, text, bare, isPath)
+        return if (score > 0) DexCandidate(text, score) else null
+    }
+
+    /**
+     * v5.21 — [raw] as a name, or null when it is not one: a `Lcom/ts/can/CanData;` type descriptor
+     * becomes `com.ts.can.CanData`, padding stars are trimmed, a path or URI keeps its slashes, and
+     * anything with a space, a signature or a bracket is refused.
+     *
+     * The second value says whether the name is a path, because a path is shown as written while a
+     * class name has its slashes turned into dots.
+     */
+    fun normaliseName(raw: String): Pair<String, Boolean>? {
         if (raw.length < 4 || raw.length > 200) return null
         if (raw.any { it < ' ' || it > '~' }) return null
         if (raw.any { it == ' ' || it == '\t' || it == '\u0000' }) return null
@@ -337,14 +469,136 @@ internal object McuProbeText {
         if (text.length < 4) return null
         // A signature, a tuple or a comparison is not a name.
         if (text.any { it in "(){}<>,;'\"|\\`=" }) return null
+        return text to isPath
+    }
+
+    // ------------------------------------------------ v5.21 AIDL / vehicle API
+
+    /** An AIDL interface name: `I` + a capital, or the `$Stub`/`$Proxy` the AIDL compiler writes. */
+    private val INTERFACE_SIMPLE = Regex("^I[A-Z][A-Za-z0-9_]{0,60}$")
+
+    /**
+     * The AIDL surface [raw] names, or null.
+     *
+     * The AIDL compiler turns `interface ITsCarService` into three DEX names — `…ITsCarService`,
+     * `…ITsCarService$Stub` and `…ITsCarService$Stub$Proxy` — and finding any of them in
+     * `com.ts.car.client` proves there is an interface to compile against, whatever the bind answer
+     * turns out to be. A service class is not an interface and is left to [serviceClass].
+     */
+    fun aidlName(raw: String): String? {
+        val (text, isPath) = normaliseName(raw) ?: return null
+        if (isPath || !text.contains('.')) return null
         val lower = text.lowercase(Locale.US)
         if (FRAMEWORK_PREFIXES.any { lower.startsWith(it) }) return null
-        val bare = text.substringAfterLast('.')
+        val simple = text.substringAfterLast('.')
+        if (simple.contains('$')) {
+            val inner = simple.substringAfter('$')
+            return if (inner == "Stub" || inner == "Proxy" || inner == "Stub\$Proxy") text else null
+        }
+        return if (INTERFACE_SIMPLE.matches(simple)) text else null
+    }
+
+    /**
+     * A vendor service class the DEX names (`com.ts.tsspeechlib.car.TsCarService`), or null.
+     *
+     * Only `com.ts.` paths qualify: `…Service` is also the suffix of half of AndroidX, and those
+     * names say nothing about the MCU.
+     */
+    fun serviceClass(raw: String): String? {
+        val (text, isPath) = normaliseName(raw) ?: return null
+        if (isPath || !text.startsWith("com.ts.")) return null
+        val simple = text.substringAfterLast('.')
+        if (simple.contains('$')) return null
+        if (simple.length <= 7 || !simple.endsWith("Service")) return null
+        if (!simple.all { it.isLetterOrDigit() || it == '_' }) return null
+        return text
+    }
+
+    /** One vehicle-data name and how much it matters; [text] is what the box shows. */
+    data class ApiHit(val text: String, val score: Int)
+
+    /** The words the brief names as vehicle data: speed, rpm, gear, fuel, oil, temp, door, tpms, volt. */
+    private val API_TOKENS = listOf(
+        "speed", "rpm", "gear", "fuel", "oil", "temp", "door", "tpms", "volt", "zmyt"
+    )
+
+    /** `getSpeed`, `setGear`, `readFuel` — the method shape that reads one value. */
+    private val API_GETTER = Regex("^(get|set|is|read|query)[A-Z][A-Za-z0-9_]*$")
+
+    /**
+     * A name that carries vehicle data ([raw]), and how strongly, or null.
+     *
+     * The brief asks for the identifiers containing `speed`, `rpm`, `gear`, `fuel`, `oil`, `temp`,
+     * `door`, `tpms`, `volt`, `bat`, `zmyt` or `can`, and an unfiltered search answers with half the
+     * DEX (`Candidate`, `cancel`, `scan`, `temperature`). So the tokens are matched as words — a
+     * capital inside a name (`getSpeed`, `GearPos`), or a segment of its own (`engine_speed`) — and
+     * `can` only as a word of its own (`CanData`, `.can.`, `canbus`), never inside `candidate`.
+     *
+     * [score] orders the box: `zmyt` first, then a getter/setter of a vehicle word, then any name
+     * with one, then a bare `Can*`/`can` name.
+     */
+    fun vehicleApi(raw: String): ApiHit? {
+        val (name, isPath) = normaliseName(raw) ?: return null
+        if (isPath) return null
+        val lower = name.lowercase(Locale.US)
+        if (FRAMEWORK_PREFIXES.any { lower.startsWith(it) }) return null
+        val bare = name.substringAfterLast('.')
         if (VIEW_CONSTANTS.contains(bare)) return null
-        if (bare.startsWith("ACTION_ARGUMENT_")) return null
-        if (text == bare && bare.startsWith("ACTION_") && !isCanAction(bare)) return null
-        val score = scoreOf(lower, text, bare, isPath)
-        return if (score > 0) DexCandidate(text, score) else null
+        if (bare.startsWith("ACTION_")) {
+            return if (isCanAction(bare)) ApiHit(name, 3) else null
+        }
+        // An identifier, not a sentence, a format string or a hash.
+        if (bare.length < 4 || !bare.all { it.isLetterOrDigit() || it == '_' || it == '$' }) return null
+        val simple = bare.substringAfterLast('$')
+        var score = 0
+        if (hasToken(name, "zmyt")) score = 6
+        for (token in API_TOKENS) if (hasToken(simple, token)) score = maxOf(score, 3)
+        if (API_GETTER.matches(simple) && API_TOKENS.any { hasToken(simple, it) }) score = maxOf(score, 5)
+        score = maxOf(score, canMention(simple))
+        if (name.split('.').any { it.equals("can", ignoreCase = true) }) score = maxOf(score, 4)
+        return if (score > 0) ApiHit(name, score) else null
+    }
+
+    /** True when [name] carries [token] as a word: `getSpeed`, `GearPos`, `engine_speed`, `RPM`. */
+    private fun hasToken(name: String, token: String): Boolean {
+        val lower = name.lowercase(Locale.US)
+        var from = 0
+        while (true) {
+            val index = lower.indexOf(token, from)
+            if (index < 0) return false
+            val before = name.getOrNull(index - 1)
+            val after = name.getOrNull(index + token.length)
+            // A capital is the camelCase boundary: `getSpeed`, `oilTemp`.
+            if (name[index].isUpperCase()) return true
+            val startOk = before == null || !before.isLetter() || before.isUpperCase()
+            val endOk = after == null || !after.isLetter() || after.isUpperCase()
+            if (startOk && endOk) return true
+            from = index + 1
+        }
+    }
+
+    /** `CanData`/`.can.`/`canbus` score 3; `candidate`, `cancel`, `scan` and `cannot` score 0. */
+    private fun canMention(name: String): Int {
+        val lower = name.lowercase(Locale.US)
+        var from = 0
+        while (true) {
+            val index = lower.indexOf("can", from)
+            if (index < 0) return 0
+            val before = name.getOrNull(index - 1)
+            val after = name.getOrNull(index + 3)
+            // The `Can` of a camelCase word: `CanData`, `getCanSpeed`, and `canMessage` where the
+            // word starts the name with a lowercase letter.
+            if (name[index].isUpperCase() && (after == null || after.isUpperCase() || after.isDigit() || after == '_')) {
+                return 3
+            }
+            if (index == 0 && after != null && after.isUpperCase()) return 3
+            // A segment of its own: `can`, `.can.`, `can_bus`, `canbus`.
+            val startOk = before == null || before == '.' || before == '_' || before == '$'
+            val endOk = after == null || after == '.' || after == '_' || after == '$'
+            if (startOk && endOk) return 3
+            if (lower.startsWith("canbus", index)) return 3
+            from = index + 1
+        }
     }
 
     /** The hint text only — kept for the tests and for callers that do not rank. */
@@ -481,10 +735,28 @@ internal object McuProbeText {
                 "로그 ${report.log.size}"
         )
 
-        // ① binder services, noise already gone
+        // v5.21 — the answer first. "이게 될까?" is answered by the bind attempts, and the verdict
+        // line says it in one sentence before any of the evidence below.
+        box.addAll(chunk("판정: " + report.verdict, maxLines = 2))
+
+        // ① com.ts.car.client: its components, then what its DEX names — AIDL, actions, the
+        //    vehicle-data methods. This is the page the button was pressed for.
+        box.addAll(carClientLines(report, 10))
+
+        // ② com.ts.MainUI's own AIDL and Can* classes, which are the interface behind it.
+        box.addAll(mainUiLines(report, 2))
+
+        // ③ the three bind attempts, one line each: success + descriptor, or the refusal's reason.
+        box.addAll(bindLines(report))
+
+        // The v5.20 report follows, tightened a little while the three sections above are present so
+        // that the file's path and the notes still fit at the bottom.
+        val tight = report.profiles.isNotEmpty() || report.binds.isNotEmpty()
+
+        // ④ binder services, noise already gone
         box.addAll(wrap("바인더: ", binderItems(report), maxLines = 2))
 
-        // ② every package name, not `외 15개`
+        // ⑤ every package name, not `외 15개`
         if (report.packages.isEmpty()) {
             box.add("패키지: " + (report.packageNote ?: "없음"))
         } else {
@@ -492,16 +764,16 @@ internal object McuProbeText {
                 wrap(
                     "패키지(${report.packages.size}): ",
                     report.packages.map { it.pkg },
-                    maxLines = 3
+                    maxLines = if (tight) 2 else 3
                 )
             )
         }
 
-        // ②b what com.ts.MainUI really declares — services, the provider's authority, receivers
-        box.addAll(componentLines(report, 8))
+        // ⑤b what com.ts.MainUI really declares — services, the provider's authority, receivers
+        box.addAll(componentLines(report, if (tight) 5 else 8))
 
-        // ③ the DEX, BMW CAN path first — at least three lines even when the components are many
-        val dexBudget = minOf(6, box.remaining - 5).coerceAtLeast(3)
+        // ⑥ the DEX, BMW CAN path first — at least two lines even when the components are many
+        val dexBudget = minOf(if (tight) 3 else 6, box.remaining - 7).coerceAtLeast(2)
         for (line in dexLines(report, dexBudget)) box.add(line)
 
         // ④ the CAN-data file the vendor's own DEX names
@@ -525,6 +797,21 @@ internal object McuProbeText {
     fun detail(report: McuReport): List<String> {
         val out = ArrayList<String>()
         out.add("%s 시작 · %.1f초 · 등록 액션 %d".format(HEAD, report.seconds, report.actions.size))
+        if (report.binds.isNotEmpty() || report.bindNote != null) {
+            out.add("MCU 판정 ${report.verdict}")
+        }
+        for (bind in report.binds) {
+            out.add("MCU 바인딩 ${bind.cls} · ${bind.verdict} · ${bind.ms}ms")
+        }
+        report.bindNote?.let { out.add("MCU 바인딩 없음: $it") }
+        for ((pkg, profile) in report.profiles) {
+            out.add("MCU AIDL $pkg · ${profile.aidl.size}개 · 차량API ${profile.api.size}개")
+            for (name in profile.aidl) out.add("MCU AIDL $pkg $name")
+            for (name in profile.services) out.add("MCU DEX 서비스 $pkg $name")
+            for (name in profile.api) out.add("MCU API $pkg $name")
+            for (action in profile.actions) out.add("MCU DEX 액션 $pkg $action")
+            profile.note?.let { out.add("MCU DEX 메모 $pkg: $it") }
+        }
         for (hit in report.binder) {
             out.add("MCU 바인더 ${hit.name} → ${hit.descriptor ?: "(디스크립터 없음)"}")
         }
@@ -537,6 +824,7 @@ internal object McuProbeText {
                 out.add("MCU 제공자 ${pkg.pkg} ${provider.name} authority=${provider.authority ?: "-"}")
             }
             for (receiver in pkg.receivers) out.add("MCU 리시버 ${pkg.pkg} $receiver")
+            for (activity in pkg.activities) out.add("MCU 액티비티 ${pkg.pkg} $activity")
         }
         report.packageNote?.let { out.add("MCU 패키지 없음: $it") }
         for ((pkg, hints) in report.dex) {
@@ -566,6 +854,171 @@ internal object McuProbeText {
         return report.binder.map { hit ->
             if (hit.descriptor.isNullOrBlank()) hit.name else "${hit.name} (${hit.descriptor})"
         }
+    }
+
+    /**
+     * v5.21 ① — `com.ts.car.client`: its components first (`서비스 2·리시버 1·액티비티 3`), then what
+     * its DEX names — the AIDL surface, the vehicle-data methods and the actions it listens for.
+     *
+     * This is the section the box exists for this time: the package was in the v5.20 list but was the
+     * fourth alphabetically, so its APK was never opened. When it is missing or its APK cannot be
+     * read, the line says which, because "없음" and "못 읽음" are different answers for the plan.
+     */
+    private fun carClientLines(report: McuReport, budget: Int): List<String> {
+        if (budget <= 0) return emptyList()
+        val pkg = report.packages.firstOrNull { it.pkg == CAR_CLIENT }
+        val profile = report.profiles[CAR_CLIENT]
+        val note = report.dexNote[CAR_CLIENT]
+        if (pkg == null && profile == null) {
+            val why = note ?: "패키지 목록에 없음 (설치 안 됨·조회 거부)"
+            return listOf(clip("① car.client $CAR_CLIENT · $why"))
+        }
+        val out = ArrayList<String>()
+        out.add(clip("① $CAR_CLIENT · " + (pkg?.counts ?: "컴포넌트 조회 안 됨")))
+        if (pkg != null && pkg.services.isNotEmpty() && out.size < budget) {
+            out.addAll(
+                wrap(
+                    "  서비스: ",
+                    pkg.services.map { shortComponent(it, pkg.pkg) },
+                    minOf(1, budget - out.size)
+                )
+            )
+        }
+        if (pkg != null && pkg.providers.isNotEmpty() && out.size < budget) {
+            out.addAll(
+                wrap(
+                    "  제공자: ",
+                    pkg.providers.map { provider ->
+                        "${shortComponent(provider.name, pkg.pkg)} → content://${provider.authority ?: "-"}"
+                    },
+                    minOf(1, budget - out.size)
+                )
+            )
+        }
+        if (pkg != null && pkg.receivers.isNotEmpty() && out.size < budget) {
+            out.addAll(
+                wrap(
+                    "  리시버: ",
+                    pkg.receivers.map { shortComponent(it, pkg.pkg) },
+                    minOf(1, budget - out.size)
+                )
+            )
+        }
+        if (pkg != null && pkg.activities.isNotEmpty() && out.size < budget) {
+            out.addAll(
+                wrap(
+                    "  액티비티: ",
+                    pkg.activities.map { shortComponent(it, pkg.pkg) },
+                    minOf(1, budget - out.size)
+                )
+            )
+        }
+        if (profile == null) {
+            if (out.size < budget) out.add(clip("  DEX: " + (note ?: "읽지 못함")))
+            return out
+        }
+        if (profile.aidl.isNotEmpty() && out.size < budget) {
+            out.addAll(
+                wrap("  AIDL(${profile.aidl.size}): ", profile.aidl, minOf(2, budget - out.size))
+            )
+        }
+        if (profile.api.isNotEmpty() && out.size < budget) {
+            out.addAll(
+                wrap("  차량API(${profile.api.size}): ", profile.api, minOf(2, budget - out.size))
+            )
+        }
+        if (profile.actions.isNotEmpty() && out.size < budget) {
+            out.addAll(
+                wrap("  액션(${profile.actions.size}): ", profile.actions, minOf(1, budget - out.size))
+            )
+        }
+        if (out.size < budget && profile.isEmpty) {
+            out.add(clip("  DEX: " + (profile.note ?: note ?: "AIDL·차량API 흔적 없음")))
+        }
+        return out
+    }
+
+    /**
+     * v5.21 ② — `com.ts.MainUI`'s own AIDL and the CAN classes behind its services.
+     *
+     * The services are declared in its manifest and were already named by v5.20; what was missing is
+     * the interface a client would compile against (`…ITsCarService$Stub`) and the CAN class path
+     * (`com.ts.can.bmw.zmyt.CanBmw…`). If neither is in the DEX, the section prints nothing rather
+     * than an empty heading.
+     */
+    private fun mainUiLines(report: McuReport, budget: Int): List<String> {
+        if (budget <= 0) return emptyList()
+        val profile = report.profiles[MAIN_UI]
+        val can = report.dex[MAIN_UI].orEmpty().filter { hint ->
+            // A class or a package path, not a file path: `/…/TsCarInfo/CanData.txt` carries
+            // `TsCar` as a folder name and is not the CAN class the box is asking for.
+            val isFile = hint.startsWith("/") || hint.contains("://")
+            // A class lives under a package (`com.ts.can.bmw…`) or starts with the vendor's class
+            // name; `AudiZmytGetAirInfo` is another brand's method and stays out of this line.
+            val isClass = hint.contains('.') || hint.startsWith("CanBmw") || hint.startsWith("CanZmyt")
+            !isFile && isClass && (isBmwCan(hint) || hint.contains("CanDataLog") ||
+                hint.contains("TsCarService") || hint.contains("CanBmw") || hint.contains("CanZmyt"))
+        }
+        val aidl = profile?.aidl.orEmpty()
+        if (aidl.isEmpty() && can.isEmpty()) return emptyList()
+        val out = ArrayList<String>()
+        if (aidl.isNotEmpty() && out.size < budget) {
+            out.addAll(wrap("② MainUI AIDL(${aidl.size}): ", aidl, minOf(1, budget - out.size)))
+        }
+        if (can.isNotEmpty() && out.size < budget) {
+            out.addAll(wrap("   CAN 클래스: ", can, minOf(1, budget - out.size)))
+        }
+        return out
+    }
+
+    /**
+     * v5.21 ③ — the three bind attempts, one line each: the service, whether it connected, and the
+     * binder's descriptor or the reason it did not. This is the line the user reads to get his answer.
+     */
+    private fun bindLines(report: McuReport): List<String> {
+        if (report.binds.isEmpty()) {
+            return listOf(clip("③ 바인딩: " + (report.bindNote ?: "시도 안 함")))
+        }
+        val ok = report.binds.count { it.bound }
+        val out = ArrayList<String>()
+        out.add("③ 바인딩 ${report.binds.size}: 성공 $ok · 거부 ${report.binds.size - ok}")
+        for (bind in report.binds) {
+            out.add(clip("  ${bind.cls.substringAfterLast('.')} · ${bind.verdict} · ${bind.ms}ms"))
+        }
+        return out
+    }
+
+    /**
+     * [text] split into at most [maxLines] lines of [MAX_LINE], the continuation lines indented so a
+     * wrapped sentence still reads as one; only the last line may end in `…`.
+     */
+    fun chunk(text: String, maxLines: Int, indent: String = "      "): List<String> {
+        if (maxLines <= 0) return emptyList()
+        val out = ArrayList<String>()
+        var index = 0
+        while (index < text.length && out.size < maxLines) {
+            val head = if (out.isEmpty()) "" else indent
+            val room = (MAX_LINE - head.length).coerceAtLeast(20)
+            val last = out.size == maxLines - 1
+            when {
+                text.length - index <= room -> {
+                    out.add(head + text.substring(index))
+                    index = text.length
+                }
+                last -> {
+                    out.add(head + text.substring(index, index + room - 1) + "…")
+                    index = text.length
+                }
+                else -> {
+                    val slice = text.substring(index, index + room)
+                    val cut = slice.lastIndexOf(' ').takeIf { it > room / 2 } ?: slice.length
+                    out.add(head + slice.substring(0, cut).trimEnd())
+                    index += cut
+                    while (index < text.length && text[index] == ' ') index++
+                }
+            }
+        }
+        return out
     }
 
     /**
@@ -633,7 +1086,7 @@ internal object McuProbeText {
         }
         val shown = out.count { it.startsWith("▣") || it.startsWith("▫") }
         val left = packages.size - shown
-        if (left > 0) out.add("  … 컴포넌트가 있는 패키지 외 ${left}개 (로그에 전체)")
+        if (left > 0) out.add("  … 나머지 ${left}개 패키지의 컴포넌트는 로그·파일에")
         return out
     }
 

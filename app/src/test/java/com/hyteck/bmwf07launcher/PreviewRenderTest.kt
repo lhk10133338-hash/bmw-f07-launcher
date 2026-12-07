@@ -380,13 +380,15 @@ class PreviewRenderTest {
     }
 
     /**
-     * v5.19 (2026-12-07) — the settings screen's OBD block with the new `올인원 MCU 탐지` button and
-     * its block at the top of the pinned box.
+     * v5.21 (2026-12-07) — the settings screen's OBD block with the `올인원 MCU 탐지` button and its
+     * answer box.
      *
      * The user photographs this box, so the two things that could ruin the picture are checked here
      * as well as drawn: the third button of the dump row must still end inside the row (a wrap_content
      * child of a horizontal LinearLayout is clipped at the row's right edge), and the pinned box must
-     * carry the whole block without cutting a line.
+     * carry the whole block without cutting a line. The block itself is the v5.21 one — verdict,
+     * `com.ts.car.client`, `com.ts.MainUI` AIDL and the three bind attempts above the v5.20 report —
+     * because the question this build answers is whether an outside app may bind the unit at all.
      */
     @Test
     fun settingsObdBlockWithTheMcuProbe() {
@@ -395,19 +397,22 @@ class PreviewRenderTest {
         val binding = com.hyteck.bmwf07launcher.databinding.ActivitySettingsBinding
             .inflate(android.view.LayoutInflater.from(themed))
 
+        // The eighteen packages the v5.20 photograph of the real unit listed, `com.ts.car.client`
+        // among them — that name is the reason for this build.
         val packages = listOf(
-            "com.ts.MainUI", "com.ts.activate", "com.ts.apk", "com.ts.canui", "com.ts.set",
-            "com.ts.bt", "com.ts.radio", "com.ts.video", "com.ts.music", "com.ts.navi",
-            "com.ts.dvr", "com.ts.tpms", "com.ts.can", "com.ts.mcu", "com.ts.factory",
-            "com.ts.update", "com.ts.mirror", "com.ts.weather"
+            "com.ts.MainUI", "com.ts.activate", "com.ts.apk", "com.ts.car.client",
+            "com.ts.dvdplayer", "com.ts.fan", "com.ts.filemanager", "com.ts.gallery",
+            "com.ts.gpstest", "com.ts.imei.setup", "com.ts.logoset", "com.ts.mycamera",
+            "com.ts.mytouch", "com.ts.phonestate", "com.ts.touchcheck",
+            "com.ts.tsbTouchableClock", "com.ts.weather", "com.forfan.systemupgrade"
         )
         val services = listOf(
-            "com.ts.can.CanService", "com.ts.can.bmw.zmyt.CanBmwService", "com.ts.MainUI.TsService",
-            "com.ts.MainUI.McuService", "com.ts.can.CanJniService", "com.ts.can.CanInfoService",
-            "com.ts.can.CanDataService", "com.ts.main.MainService", "com.ts.mcu.McuService",
-            "com.ts.can.TpmsService", "com.ts.can.DoorService", "com.ts.can.FuelService",
-            "com.ts.can.GearService", "com.ts.can.SpeedService", "com.ts.can.RpmService",
-            "com.ts.MainUI.BtService"
+            "com.ts.tsspeechlib.TsSpeechService", "com.ts.tsspeechlib.bt.TsBtService",
+            "com.ts.tsspeechlib.car.TsCarService", "com.ts.tsspeechlib.function.TsFunctionService",
+            "com.ts.tsspeechlib.music.TsMusicService", "com.ts.tsspeechlib.radio.TsRadioService",
+            "com.ts.can.CanDataLogService", "com.txnet.sdk.TXService", "com.ts.backcar.BackcarService",
+            "com.ts.main.navigationbar.NaviBarService", "com.ts.bt.BtIntentService",
+            "com.ts.MainUI.MainService"
         )
         val report = com.hyteck.bmwf07launcher.mcu.McuReport(
             binder = listOf(
@@ -416,8 +421,8 @@ class PreviewRenderTest {
                 com.hyteck.bmwf07launcher.mcu.McuBinder("mcu", "com.ts.mcu.IMcu")
             ),
             packages = packages.map { pkg ->
-                if (pkg == "com.ts.MainUI") {
-                    com.hyteck.bmwf07launcher.mcu.McuPackage(
+                when (pkg) {
+                    "com.ts.MainUI" -> com.hyteck.bmwf07launcher.mcu.McuPackage(
                         pkg = pkg,
                         services = services,
                         providers = listOf(
@@ -430,12 +435,57 @@ class PreviewRenderTest {
                             "com.ts.MainUI.CmdReceiver"
                         )
                     )
-                } else {
-                    com.hyteck.bmwf07launcher.mcu.McuPackage(
+                    "com.ts.car.client" -> com.hyteck.bmwf07launcher.mcu.McuPackage(
+                        pkg = pkg,
+                        services = listOf(
+                            "com.ts.car.client.CarClientService",
+                            "com.ts.car.client.CarDataService"
+                        ),
+                        receivers = listOf("com.ts.car.client.BootReceiver"),
+                        activities = listOf("com.ts.car.client.CarMainActivity"),
+                        actions = listOf("com.ts.car.ACTION_CAN_DATA")
+                    )
+                    else -> com.hyteck.bmwf07launcher.mcu.McuPackage(
                         pkg, services = listOf("$pkg.Service")
                     )
                 }
             },
+            profiles = mapOf(
+                "com.ts.car.client" to com.hyteck.bmwf07launcher.mcu.McuProfile(
+                    aidl = listOf(
+                        "com.ts.tsspeechlib.car.ITsCarService\$Stub",
+                        "com.ts.tsspeechlib.car.ITsCarService\$Stub\$Proxy",
+                        "com.ts.car.client.ICarClient"
+                    ),
+                    services = listOf("com.ts.car.client.CarClientService"),
+                    api = listOf(
+                        "getSpeed", "getRpm", "getGear", "getFuelLevel", "setCarInfo",
+                        "CanData", "zmytGetCarSta"
+                    ),
+                    actions = listOf("com.ts.car.ACTION_CAN_DATA")
+                ),
+                "com.ts.MainUI" to com.hyteck.bmwf07launcher.mcu.McuProfile(
+                    aidl = listOf(
+                        "com.ts.tsspeechlib.car.ITsCarService\$Stub",
+                        "com.ts.can.ICanBus\$Stub"
+                    ),
+                    api = listOf("getSpeed", "CanData")
+                )
+            ),
+            binds = listOf(
+                com.hyteck.bmwf07launcher.mcu.McuBind(
+                    "com.ts.tsspeechlib.car.TsCarService", true,
+                    "com.ts.tsspeechlib.car.ITsCarService", null, 38
+                ),
+                com.hyteck.bmwf07launcher.mcu.McuBind(
+                    "com.ts.can.CanDataLogService", false,
+                    reason = "SecurityException: not exported from uid 1000", ms = 4
+                ),
+                com.hyteck.bmwf07launcher.mcu.McuBind(
+                    "com.ts.MainUI.MainService", false,
+                    reason = "SecurityException: not exported from uid 1000", ms = 3
+                )
+            ),
             dex = mapOf(
                 "com.ts.MainUI" to listOf(
                     "com.ts.can.bmw.zmyt.CanBmwActivity",
@@ -501,7 +551,7 @@ class PreviewRenderTest {
         binding.tvObdLog.text = (1..9).joinToString("\n") { line ->
             "21:2$line:07  MCU 바인더 ts.MainUI → com.ts.can.ICanBus"
         }
-        binding.tvVersion.text = "BMW MN-Launcher v5.20 · 2560×720 / Android 14"
+        binding.tvVersion.text = "BMW MN-Launcher v5.21 · 2560×720 / Android 14"
 
         // The unit's own width: the block's 140-character lines have to fit without wrapping.
         val width = 2560
@@ -562,7 +612,7 @@ class PreviewRenderTest {
         canvas.translate(0f, -boxTop.toFloat())
         binding.root.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher-v5.20-Settings-OBD.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher-v5.21-Settings-OBD.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }

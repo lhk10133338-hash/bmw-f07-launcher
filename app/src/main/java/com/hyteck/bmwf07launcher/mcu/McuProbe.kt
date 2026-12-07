@@ -1,9 +1,11 @@
 package com.hyteck.bmwf07launcher.mcu
 
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
 import android.os.SystemClock
@@ -14,6 +16,9 @@ import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
 /**
@@ -42,6 +47,24 @@ import java.util.zip.ZipFile
  *     `logcat -d` already holds;
  *  5. the CAN-data file the vendor's DEX names (`/storage/emulated/0/TsCarInfo/CanData.txt`), read
  *     without being changed: whether it exists, its size, and its last lines.
+ *
+ * ## v5.21 — the question "이거 할 수는 있는 거니?"
+ *
+ * The v5.20 press answered that `MainUI` declares sixteen services, but its DEX walk stopped at the
+ * first three packages alphabetically, and `com.ts.car.client` — the unit's own client for its MCU
+ * software, the one app that must already be reading the car — was the fourth. So v5.21 reads
+ * **`com.ts.car.client` and `com.ts.MainUI`, every `classes*.dex` in both**, and adds two things:
+ *
+ *  - the AIDL surface and the vehicle-data API those DEX names (`…ITsCarService$Stub`, `getSpeed`,
+ *    `GearPos`, `CanData`, …), which say whether an interface exists to compile against;
+ *  - three `bindService` attempts — `TsCarService`, `CanDataLogService`, `MainService` — each opened
+ *    with `BIND_AUTO_CREATE`, waited on for at most 800 ms, its `interfaceDescriptor` written down,
+ *    and unbound at once. A connection means the channel is open to another app; a refusal says it
+ *    is `exported=false` or behind a signature permission, which is a different answer.
+ *
+ * Binding does start the service it binds to (that is what `BIND_AUTO_CREATE` means), which is why
+ * it happens once, on the unit's own known services, and is unbound in the same breath. No method is
+ * called on the binder: the descriptor is all that is read.
  *
  * Nothing is written except the report itself, nothing is sent, installed or started. A broadcast
  * receiver only listens, and the actions are the ones the vendor's own receivers answer. Every step
@@ -83,17 +106,43 @@ object McuProbe {
     private const val MAX_CANDIDATES = 40
 
     /** How many packages get their APK read; the rest are counted, not scanned. */
-    private const val MAX_DEX_PACKAGES = 3
-
-    /** How many DEX entry names are opened per APK: `classes.dex` … `classes3.dex`. */
-    private val DEX_ENTRIES = listOf("classes.dex", "classes2.dex", "classes3.dex")
+    private const val MAX_DEX_PACKAGES = 4
 
     /**
-     * The unit's own APK is read to `classes3.dex`; the packages after it are only read to their
-     * first, because every extra entry costs a full walk of the string table on the unit's own CPU
-     * and `com.ts.MainUI` is where the CAN path lives.
+     * v5.21: the two APKs whose **every** `classes*.dex` is read — the unit's own client, and the
+     * package that owns the services. They are read first whatever the package list's order is,
+     * because that order is alphabetical and v5.20's third-package cut is exactly what hid
+     * `com.ts.car.client`.
      */
-    private const val DEX_ENTRIES_FOR_THE_UNIT = 3
+    private val FOCUS_PACKAGES = listOf(McuProbeText.CAR_CLIENT, McuProbeText.MAIN_UI)
+
+    /** `classes.dex`, `classes2.dex`, … — the entries of one APK that hold code. */
+    private val DEX_ENTRY = Regex("^classes(\\d*)\\.dex$")
+
+    /** How many DEX entries one APK may contribute; no vendor app has more, and the press is short. */
+    private const val MAX_DEX_ENTRIES = 8
+
+    /**
+     * How much code one APK may cost in total. A 40 MB APK would walk for a minute on the unit's CPU
+     * and the box only needs the names, so the entries past this are counted and named instead.
+     */
+    private const val MAX_DEX_BYTES_TOTAL = 64 * 1024 * 1024
+
+    /** A DEX entry is read only to its first line; an entry smaller than this has no string table. */
+    private const val MIN_DEX_BYTES = 0x70
+
+    /**
+     * v5.21: the three services the brief asks to bind. Each attempt is opened with
+     * `BIND_AUTO_CREATE`, waited on for at most [BIND_TIMEOUT_MS], and unbound at once.
+     */
+    private val BIND_TARGETS = listOf(
+        "com.ts.tsspeechlib.car.TsCarService",
+        "com.ts.can.CanDataLogService",
+        "com.ts.MainUI.MainService"
+    )
+
+    /** How long one bind may take before it is written down as unanswered. */
+    private const val BIND_TIMEOUT_MS = 800L
 
     /** An APK entry larger than this is not a plausible `classes.dex` for this purpose. */
     private const val MAX_DEX_BYTES = 24 * 1024 * 1024
@@ -141,7 +190,7 @@ object McuProbe {
         }
         cancel = false
         isRunning = true
-        lastSummary = "${McuProbeText.HEAD} · 탐지 중… (DEX 전체·방송 3초·CanData.txt)"
+        lastSummary = "${McuProbeText.HEAD} · 탐지 중… (car.client DEX 전체·바인딩 3개·방송 3초)"
         val app = context.applicationContext
         Thread({ run(app) }, "MN-MCU").apply {
             isDaemon = true
@@ -169,27 +218,56 @@ object McuProbe {
             val (found, packageNote) = runCatching { installedPackages(app) }
                 .getOrElse { emptyList<McuPackage>() to "패키지 조회 실패: ${it.javaClass.simpleName}" }
 
-            // ③ the APKs: their class/action strings, and the action names worth asking about.
+            // ③ the APKs: their class/action strings, the AIDL surface and the vehicle-data API.
+            //    The focus packages first — `com.ts.car.client` is the reason for this press and it
+            //    is not the first package alphabetically (v5.20's cut at three hid exactly it).
             val dex = LinkedHashMap<String, List<String>>()
             val dexNote = LinkedHashMap<String, String>()
+            val profiles = LinkedHashMap<String, McuProfile>()
             val candidates = LinkedHashSet<String>()
             val canCommands = LinkedHashSet<String>()
             if (!cancel) {
-                for (pkg in found.take(MAX_DEX_PACKAGES)) {
+                val targets = found.sortedWith(
+                    compareBy(
+                        { if (it.pkg in FOCUS_PACKAGES) 0 else 1 },
+                        { rankOf(it.pkg) },
+                        { it.pkg }
+                    )
+                ).take(MAX_DEX_PACKAGES)
+                for (pkg in targets) {
                     runCatching { readDex(app, pkg.pkg) }
-                        .onSuccess { (hints, actions, commands, note) ->
-                            if (hints.isNotEmpty()) dex[pkg.pkg] = hints
-                            if (note != null) dexNote[pkg.pkg] = note
-                            for (action in actions) {
+                        .onSuccess { read ->
+                            if (read.hints.isNotEmpty()) dex[pkg.pkg] = read.hints
+                            if (read.note != null) dexNote[pkg.pkg] = read.note
+                            if (!read.profile.isEmpty) profiles[pkg.pkg] = read.profile
+                            else read.profile.note?.let { dexNote[pkg.pkg] = it }
+                            for (action in read.actions) {
                                 if (candidates.size < MAX_CANDIDATES) candidates.add(action)
                             }
-                            for (command in commands) canCommands.add(command)
+                            for (command in read.commands) canCommands.add(command)
                         }
                         .onFailure { dexNote[pkg.pkg] = "읽기 실패: ${it.javaClass.simpleName}" }
                     if (cancel) break
                 }
-                val rest = found.size - MAX_DEX_PACKAGES
+                val rest = found.size - targets.size
                 if (rest > 0) notes.add("APK를 읽지 않은 패키지 ${rest}개")
+                // A package the platform hides from an ordinary install is a different answer from
+                // one that is not there at all, so it is said out loud rather than left as a blank.
+                if (found.none { it.pkg == McuProbeText.CAR_CLIENT }) {
+                    notes.add("${McuProbeText.CAR_CLIENT} 패키지가 목록에 없음 (숨김·미설치)")
+                }
+            }
+
+            // ③b v5.21: the only question the user asked — can an outside app bind the unit's own
+            //     services? Read-only: connect, read the descriptor, unbind at once.
+            val binds = if (cancel) {
+                emptyList()
+            } else {
+                runCatching { bindProbe(app) }
+                    .getOrElse {
+                        notes.add("bindService 시도 실패: ${it.javaClass.simpleName}")
+                        emptyList()
+                    }
             }
 
             // ②b the receivers' own actions: a PackageInfo carries no filters, so each candidate is
@@ -262,6 +340,8 @@ object McuProbe {
                 packageNote = packageNote,
                 dex = dex,
                 dexNote = dexNote,
+                profiles = profiles,
+                binds = binds,
                 actions = actions.toList(),
                 received = received,
                 files = files,
@@ -365,7 +445,7 @@ object McuProbe {
     private fun installedPackages(context: Context): Pair<List<McuPackage>, String?> {
         val pm = context.packageManager
         val flags = PackageManager.GET_SERVICES or PackageManager.GET_PROVIDERS or
-            PackageManager.GET_RECEIVERS
+            PackageManager.GET_RECEIVERS or PackageManager.GET_ACTIVITIES
         val all = try {
             pm.getInstalledPackages(flags)
         } catch (error: Throwable) {
@@ -383,7 +463,8 @@ object McuProbe {
                     providers = info.providers.orEmpty().map { provider ->
                         McuProvider(provider.name ?: "-", provider.authority)
                     }.distinct(),
-                    receivers = info.receivers.orEmpty().mapNotNull { it.name }.distinct()
+                    receivers = info.receivers.orEmpty().mapNotNull { it.name }.distinct(),
+                    activities = info.activities.orEmpty().mapNotNull { it.name }.distinct()
                 )
             )
         }
@@ -422,37 +503,40 @@ object McuProbe {
      * framework constant in `classes.dex`. Returns the hints, the full action names, the bare CAN
      * command constants and, when the APK could not be read at all, why.
      */
-    private fun readDex(
-        context: Context,
-        pkg: String
-    ): FourLists {
+    private fun readDex(context: Context, pkg: String): DexRead {
         val sourceDir = try {
             context.packageManager.getApplicationInfo(pkg, 0).sourceDir
         } catch (error: Throwable) {
-            return FourLists(
-                emptyList(), emptyList(), emptyList(),
-                "APK 경로 없음 (${error.javaClass.simpleName})"
-            )
+            return DexRead(note = "APK 경로 없음 (${error.javaClass.simpleName})")
         }
-        if (sourceDir.isNullOrBlank()) {
-            return FourLists(emptyList(), emptyList(), emptyList(), "APK 경로 없음")
-        }
+        if (sourceDir.isNullOrBlank()) return DexRead(note = "APK 경로 없음")
         val ranked = LinkedHashMap<String, Int>()
         val actions = LinkedHashSet<String>()
         val commands = LinkedHashSet<String>()
+        val aidl = LinkedHashSet<String>()
+        val services = LinkedHashSet<String>()
+        val api = LinkedHashMap<String, Int>()
         var opened = false
+        var skipped = 0
+        var walked = 0L
         runCatching {
             ZipFile(sourceDir).use { zip ->
-                val entries = if (rankOf(pkg) == 0) {
-                    DEX_ENTRIES.take(DEX_ENTRIES_FOR_THE_UNIT)
-                } else {
-                    DEX_ENTRIES.take(1)
-                }
-                for (name in entries) {
-                    val entry = zip.getEntry(name) ?: continue
-                    if (entry.size <= 0 || entry.size > MAX_DEX_BYTES) continue
+                val entries = dexEntries(zip)
+                val limit = if (pkg in FOCUS_PACKAGES) MAX_DEX_ENTRIES else 1
+                val taken = entries.take(limit)
+                skipped += entries.size - taken.size
+                for (entry in taken) {
+                    if (entry.size < MIN_DEX_BYTES || entry.size > MAX_DEX_BYTES) {
+                        skipped++
+                        continue
+                    }
+                    if (walked + entry.size > MAX_DEX_BYTES_TOTAL) {
+                        skipped++
+                        continue
+                    }
                     val bytes = runCatching { zip.getInputStream(entry).use { it.readBytes() } }
                         .getOrNull() ?: continue
+                    walked += bytes.size
                     opened = true
                     val scan = DexStrings.scan(bytes, hintLimit = 60, actionLimit = 24)
                     for (candidate in scan.ranked) {
@@ -463,6 +547,15 @@ object McuProbe {
                     }
                     actions.addAll(scan.actionCandidates)
                     commands.addAll(scan.shortActions)
+                    for (name in scan.aidl) if (aidl.size < McuProbeText.MAX_AIDL) aidl.add(name)
+                    for (name in scan.services) {
+                        if (services.size < McuProbeText.MAX_AIDL) services.add(name)
+                    }
+                    // The scan already ranked these within the entry, so the merge keeps its order.
+                    for (name in scan.api) {
+                        if (api.size >= McuProbeText.MAX_API * 2) break
+                        api[name] = 1
+                    }
                 }
             }
         }
@@ -471,20 +564,131 @@ object McuProbe {
             .take(McuProbeText.MAX_HINTS)
             .map { it.key }
         val note = when {
+            !opened -> if (skipped > 0) "DEX ${skipped}개 건너뜀 (크기)" else "classes*.dex 없음"
+            skipped > 0 -> "후보 문자열 ${hints.size}개 · DEX ${skipped}개 건너뜀"
             hints.isNotEmpty() || actions.isNotEmpty() -> null
-            opened -> "후보 문자열 없음"
-            else -> "classes.dex 없음"
+            else -> "후보 문자열 없음"
         }
-        return FourLists(hints, actions.toList(), commands.toList(), note)
+        val emptyProfile = aidl.isEmpty() && services.isEmpty() && api.isEmpty()
+        val profile = McuProfile(
+            aidl = aidl.toList(),
+            services = services.toList(),
+            api = api.keys.toList(),
+            actions = actions.toList().take(McuProbeText.MAX_PROFILE_ACTIONS),
+            note = when {
+                !emptyProfile -> null
+                !opened -> note
+                else -> "AIDL·차량API 후보 없음"
+            }
+        )
+        return DexRead(hints, actions.toList(), commands.toList(), profile, note)
     }
 
-    /** Four values out of [readDex]; Kotlin has no tuple of four. */
-    private data class FourLists(
-        val hints: List<String>,
-        val actions: List<String>,
-        val commands: List<String>,
-        val note: String?
+    /** What one APK's DEX gave: hints, actions, CAN commands, the AIDL/API profile, and why not. */
+    private data class DexRead(
+        val hints: List<String> = emptyList(),
+        val actions: List<String> = emptyList(),
+        val commands: List<String> = emptyList(),
+        val profile: McuProfile = McuProfile(),
+        val note: String? = null
     )
+
+    /**
+     * Every `classes.dex`-shaped entry of one APK, in its own numbering order.
+     *
+     * v5.20 held a fixed list of three names; a vendor APK may number to `classes9.dex`, and the
+     * entry that matters (`com.ts.car.client`'s AIDL) may be in any of them. Reading the zip's own
+     * directory costs nothing and cannot miss one.
+     */
+    private fun dexEntries(zip: ZipFile): List<ZipEntry> {
+        val out = ArrayList<ZipEntry>()
+        val all = zip.entries()
+        while (all.hasMoreElements()) {
+            val entry = all.nextElement()
+            if (DEX_ENTRY.matches(entry.name)) out.add(entry)
+        }
+        out.sortWith(compareBy { dexIndex(it.name) })
+        return out
+    }
+
+    /** `classes.dex` = 1, `classes2.dex` = 2, … */
+    private fun dexIndex(name: String): Int {
+        val digits = DEX_ENTRY.matchEntire(name)?.groupValues?.get(1).orEmpty()
+        return if (digits.isEmpty()) 1 else (digits.toIntOrNull() ?: 999) + 1
+    }
+
+    // ------------------------------------------------------- ③b bindService
+
+    /**
+     * The three bind attempts of the brief, one after another on the probe's own thread.
+     *
+     * Each one is `bindService(intent, conn, BIND_AUTO_CREATE)` on the application context, waited
+     * on for at most [BIND_TIMEOUT_MS], and unbound immediately after — the connection is the
+     * evidence, and the service is left as it was found. A `SecurityException` is the platform's
+     * refusal (not exported, or a permission this UID does not hold) and is written down verbatim,
+     * because the reason is the answer.
+     */
+    private fun bindProbe(app: Context): List<McuBind> {
+        val out = ArrayList<McuBind>()
+        for (cls in BIND_TARGETS) {
+            if (cancel) break
+            out.add(attemptBind(app, McuProbeText.MAIN_UI, cls))
+        }
+        return out
+    }
+
+    private fun attemptBind(app: Context, pkg: String, cls: String): McuBind {
+        val began = SystemClock.elapsedRealtime()
+        val latch = CountDownLatch(1)
+        var descriptor: String? = null
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                descriptor = service?.let { binder ->
+                    runCatching { binder.interfaceDescriptor }.getOrNull()
+                }
+                latch.countDown()
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                // The connection dropping is not part of the answer; the unbind below is ours.
+            }
+        }
+        var refusal: String? = null
+        val requested = try {
+            app.bindService(
+                Intent().setClassName(pkg, cls), connection, Context.BIND_AUTO_CREATE
+            )
+        } catch (error: SecurityException) {
+            refusal = "SecurityException: " + (error.message ?: "사유 없음")
+            false
+        } catch (error: Throwable) {
+            val message = error.message?.takeIf { it.isNotBlank() }
+            refusal = error.javaClass.simpleName + (if (message == null) "" else ": $message")
+            false
+        }
+        if (requested) {
+            try {
+                latch.await(BIND_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            // Always released: a bind that did not answer still holds the intent's connection.
+            runCatching { app.unbindService(connection) }
+        }
+        val ms = SystemClock.elapsedRealtime() - began
+        val bound = latch.count == 0L
+        return McuBind(
+            cls = cls,
+            bound = bound,
+            descriptor = descriptor,
+            reason = when {
+                bound -> null
+                !requested -> refusal ?: "bindService=false (서비스 없음·비공개)"
+                else -> "${BIND_TIMEOUT_MS}ms 무응답"
+            },
+            ms = ms
+        )
+    }
 
     // ------------------------------------------------- ④ broadcast + logcat
 
