@@ -149,15 +149,94 @@ internal object TireFrame {
  * outside the tank's range is rejected, so a register next to the real one cannot put `1372 %` on
  * the card — the `012F` PID and the cluster's `5824` stay the fallback until this DID proves itself
  * on the road.
+ *
+ * ## v5.25 (2026-12-08) — the three-byte answer, and the 79 % that never moved
+ *
+ * The user's report — *"연료 잔량은 계속 79야"* — is this DID's answer `4F 5F 37`: byte 0 is `0x4F`,
+ * and byte 0 is all v5.24 read, so the card said `79 %` while the cluster's own gauge stood at
+ * about 69 %. The other two bytes were thrown away, and one of them is the answer:
+ *
+ *  - byte 1, `0x5F` = 95, is the tank's contents in **half litres**: 95 × 0.5 = 47.5 L, and 47.5 L of
+ *    this car's 70 L tank is **68 %** — the gauge's own figure. Byte 0's `79 %` is the raw sender
+ *    value, which the cluster corrects and this launcher should not print as the level;
+ *  - byte 2, `0x37` = 55, is not a tank of this car either way (55 L would be 79 %, which is byte 0
+ *    again), so the half-litre byte is the one read.
+ *
+ * So a **three-byte** answer is decoded from byte 1 as a volume and turned into a percentage of
+ * [FUEL_TANK_LITERS]; the one- and two-byte answers keep the rules above. `4F 5F 37` therefore reads
+ * **68 %**, and a tank that is really being burned moves it in 0.7 % steps instead of sitting still.
+ * The raw bytes stay in the settings block (`연료 4034 raw: 4F 5F 37 (68 % · 47.5 L)`) so the next
+ * report can settle this arithmetic against the gauge in one glance.
  */
+internal const val FUEL_TANK_LITERS = 70f
+
+/** The tank contents the three-byte `4034` answer carries, in litres, when byte 1 can be one. */
+internal fun fuelLiters4034(data: IntArray): Float? {
+    if (data.size < 3) return null
+    val halfLitres = data[1] and 0xFF
+    return (halfLitres * 0.5f).takeIf { it in 2f..FUEL_TANK_LITERS + 8f }
+}
+
 internal fun decodeFuelLevel4034(data: IntArray): Int? {
     if (data.isEmpty()) return null
+    fuelLiters4034(data)?.let { litres ->
+        val percent = Math.round(litres / FUEL_TANK_LITERS * 100f)
+        if (percent in 1..100) return percent
+    }
     if (data.size >= 2) {
         val raw = ((data[0] and 0xFF) shl 8) or (data[1] and 0xFF)
         val percent = raw / 10f
         if (percent in 0f..100f) return Math.round(percent)
     }
     return (data[0] and 0xFF).takeIf { it in 0..100 }
+}
+
+/**
+ * v5.25 — whether the fuel DID has stopped telling the car anything.
+ *
+ * A fuel gauge moves slowly, so "the same byte twice" is not evidence of anything; "the same byte
+ * after this much driving" is. The watch adds up the kilometres the car has covered since the answer
+ * last changed, and only after [triggerKm] of them does it call the value frozen — by then this car
+ * has burned roughly two litres, which is three percent, and no working level sender is still saying
+ * the old number. It is a pure object so the rule can be checked without a car; the manager writes
+ * the one log line and asks the next candidates when it fires.
+ */
+internal class FuelStuckWatch(
+    /** Distance without a change that counts as frozen: ~2 L of diesel at this car's consumption. */
+    private val triggerKm: Float = 25f,
+    /** At least this many answers, so a single re-read cannot trip it. */
+    private val minSamples: Int = 8
+) {
+    private var lastHex: String? = null
+    private var samples = 0
+    var km = 0f
+        private set
+
+    /** True once more than 25 km have passed with one unchanged answer. */
+    var stuck = false
+        private set
+
+    /**
+     * One reading of the DID. Returns true only on the observation that makes it stuck, so the
+     * caller logs once rather than every 16 seconds for the rest of the drive.
+     */
+    fun observe(hex: String, speedKph: Int?, seconds: Float): Boolean {
+        if (stuck) return false
+        if (hex != lastHex) {
+            lastHex = hex
+            km = 0f
+            samples = 0
+            return false
+        }
+        samples++
+        val speed = speedKph ?: 0
+        if (speed > 0 && seconds > 0f) km += speed * seconds.coerceAtMost(60f) / 3600f
+        if (samples >= minSamples && km >= triggerKm) {
+            stuck = true
+            return true
+        }
+        return false
+    }
 }
 
 /**

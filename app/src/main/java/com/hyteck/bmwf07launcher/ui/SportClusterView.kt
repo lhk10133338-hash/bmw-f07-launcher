@@ -209,8 +209,9 @@ class SportClusterView @JvmOverloads constructor(
          * A second-order critically damped spring has neither of those: it starts from rest
          * (velocity `0` at every reading), accelerates, and eases onto the new figure in one
          * S-curve with no overshoot and no snap-back. Its pace is set per frame from the interval
-         * the adapter actually answers at ([emaPollSec]), so a slow bus gives a longer sweep and a
-         * fast one a shorter one. v5.13 shortened that pace to a quarter of the poll (see
+         * the adapter actually answers at ([emaSpeedSec] / [emaRpmSec]), so a slow bus gives a
+         * longer sweep and a fast one a shorter one. v5.13 shortened that pace to a quarter of the
+         * poll (see
          * [POLL_SMOOTH_FACTOR]): the S-curve is unchanged in shape, it is simply over in ~0.34 s
          * instead of ~1.15 s, which is what the user asked for after watching it lag.
          */
@@ -221,7 +222,7 @@ class SportClusterView @JvmOverloads constructor(
         internal const val MAX_POLL_S = 0.90f
 
         /**
-         * `smoothTime = emaPollSec × 0.20` — the spring arrives well inside one poll interval.
+         * `smoothTime = interval × 0.20` — the spring arrives well inside one poll interval.
          *
          * v5.12 fitted the spring to the whole poll (0.85 × 0.45 s), so a new reading took ~1.15 s
          * to reach 95 % of the change. The user's report of 2026-12-06 — *"너무 느리게 올라갔다
@@ -457,15 +458,35 @@ class SportClusterView @JvmOverloads constructor(
      * between two readings is what makes the needle continuous (the user's *"바늘이 툭툭"* was the
      * 0.28 s ease finishing long before the next reading and the forecast pulling it back).
      *
-     * [emaPollSec] is the interval this unit actually answers at — 0.45 s until the second reading,
-     * then an exponential average of the real gaps, held inside 0.20~0.90 s. [targetSpeed] /
+     * [emaSpeedSec] / [emaRpmSec] are the intervals this unit actually answers the speed and the
+     * revs at — 0.45 s until the second arrival, then an exponential average of the real gaps, held
+     * inside 0.20~0.90 s. [targetSpeed] /
      * [targetRpm] are the reading itself, kept so [frameNeeded] can tell "the needle has arrived"
      * from "the reading is still far".
      */
     private val speedSpring = NeedleSpring()
     private val rpmSpring = NeedleSpring()
-    private var emaPollSec = DEFAULT_POLL_S
-    private var lastRawAt = 0L
+
+    /**
+     * v5.25 — each needle's own pace, measured from its own value's arrivals.
+     *
+     * v5.24 measured one interval from every reading, and a reading can now come from either
+     * source: the 올인원's speed at 120 ms, the vLinker's set a few times a second. The average of
+     * that mix is neither cadence, so the spring was fitted to a rhythm the car never answers at.
+     * The speed's spring now follows the gaps between two *speed* values and the revs' spring the
+     * gaps between two *rev* values — one pace at a time, and a 120 ms source gives a stiffer
+     * spring than a 500 ms one.
+     */
+    private var emaSpeedSec = DEFAULT_POLL_S
+    private var emaRpmSec = DEFAULT_POLL_S
+    private var lastSpeedAt = 0L
+    private var lastRpmAt = 0L
+
+    /** v5.25 — the reading the text chips were last built from (speed and revs excluded). */
+    private var textKey: HudReading? = null
+
+    /** v5.25 — the revs and torque the torque/power pair was last built from. */
+    private var powerKey: Long = Long.MIN_VALUE
     private var targetSpeed: Float? = null
     private var targetRpm: Float? = null
     private var lastFrameAt = 0L
@@ -631,20 +652,32 @@ class SportClusterView @JvmOverloads constructor(
 
     fun setReading(next: HudReading) {
         if (reading == next) return
-        // v5.12 — how long this adapter really takes between two answers, measured here because
-        // this is where the previous reading's arrival time is still known. The spring's pace is
-        // taken from it, so the needle's motion is fitted to this unit rather than to a fixed
-        // constant: 0.45 s until the second reading, then an average of the real gaps.
         val now = SystemClock.elapsedRealtime()
-        val dt = if (lastRawAt == 0L) 0f else (now - lastRawAt) / 1000f
-        if (dt >= POLL_GAP_MIN_S && dt <= POLL_GAP_MAX_S) {
-            emaPollSec = (emaPollSec * (1f - POLL_EMA) + dt * POLL_EMA)
-                .coerceIn(MIN_POLL_S, MAX_POLL_S)
+        // v5.25 — one pace per needle, from its own value's arrivals (see [emaSpeedSec]).
+        if (next.speedKph != reading.speedKph) {
+            emaSpeedSec = paced(emaSpeedSec, now, lastSpeedAt)
+            lastSpeedAt = now
         }
-        lastRawAt = now
+        if (next.rpm != reading.rpm) {
+            emaRpmSec = paced(emaRpmSec, now, lastRpmAt)
+            lastRpmAt = now
+        }
         reading = next
-        refreshText(next)
+        refreshTextIfChanged(next)
         invalidate()
+    }
+
+    /**
+     * v5.25 — the average interval of a value that just arrived, or the one already known.
+     *
+     * A gap outside `0.05~2.0 s` is a pause or a burst on this bus rather than its cadence, and the
+     * first arrival after a pause has nothing to average against.
+     */
+    private fun paced(previous: Float, now: Long, lastAt: Long): Float {
+        if (lastAt == 0L) return previous
+        val dt = (now - lastAt) / 1000f
+        if (dt < POLL_GAP_MIN_S || dt > POLL_GAP_MAX_S) return previous
+        return (previous * (1f - POLL_EMA) + dt * POLL_EMA).coerceIn(MIN_POLL_S, MAX_POLL_S)
     }
 
     fun setClock(main: String) {
@@ -670,11 +703,33 @@ class SportClusterView @JvmOverloads constructor(
     }
 
     /**
-     * v5.15 — everything a reading writes as text, made once per reading (see the fields above).
+     * v5.15 — everything a reading writes as text.
      *
      * The values themselves are formatted exactly as the draw used to: the same `$it°C`, `%.1f`,
      * `REGEN …g` and `--` fallbacks, so the screen reads the same.
+     *
+     * v5.25 — and built only when the values behind them changed. The chips are made from the
+     * temperatures, the tank, the tires and the torque; the speed and the revs are drawn from the
+     * needles' own animated values, so a reading that only moves those (eight times a second from
+     * the 올인원) no longer rebuilds eight cells and a dozen strings for nothing. The torque and
+     * power pair does follow the revs, so it is refreshed on its own when those move.
      */
+    private fun refreshTextIfChanged(reading: HudReading) {
+        val key = reading.copy(speedKph = null, rpm = null)
+        if (key != textKey) {
+            textKey = key
+            refreshText(reading)
+        }
+        val power = ((reading.rpm ?: -1).toLong() shl 32) or
+            ((reading.torqueNm ?: -1).toLong() and 0xFFFFFFFFL)
+        if (power != powerKey) {
+            powerKey = power
+            val (torque, hp) = torqueAndPower(reading)
+            torqueText = torque
+            powerText = hp
+        }
+    }
+
     private fun refreshText(reading: HudReading) {
         cells = buildCells(reading)
         boostText = reading.boostBar?.let { "%.1f".format(it) }
@@ -687,9 +742,6 @@ class SportClusterView @JvmOverloads constructor(
         tireTemp[1] = reading.tpms.fl.celsius?.let { "$it°C" } ?: "--°C"
         tireTemp[2] = reading.tpms.rr.celsius?.let { "$it°C" } ?: "--°C"
         tireTemp[3] = reading.tpms.rl.celsius?.let { "$it°C" } ?: "--°C"
-        val (torque, power) = torqueAndPower(reading)
-        torqueText = torque
-        powerText = power
     }
 
     private fun psiText(bar: Float?): String =
@@ -747,8 +799,12 @@ class SportClusterView @JvmOverloads constructor(
         lastFrameAt = 0L
         // v5.12: a gap taken across the time this screen was away is not the adapter's interval,
         // and the needle starts from rest when the screen comes back.
-        lastRawAt = 0L
-        emaPollSec = DEFAULT_POLL_S
+        emaSpeedSec = DEFAULT_POLL_S
+        emaRpmSec = DEFAULT_POLL_S
+        lastSpeedAt = 0L
+        lastRpmAt = 0L
+        textKey = null
+        powerKey = Long.MIN_VALUE
         speedSpring.reset(0f)
         rpmSpring.reset(0f)
         displaySpeed = null
@@ -862,13 +918,17 @@ class SportClusterView @JvmOverloads constructor(
             displaySpeed = SPEED_MAX * speedCeremony
             speedSpring.reset(displaySpeed!!)
         } else {
-            displaySpeed = springNeedle(speedSpring, targetSpeed, displaySpeed, dt, SPEED_MAX)
+            displaySpeed = springNeedle(
+                speedSpring, targetSpeed, displaySpeed, dt, SPEED_MAX, needleOmega(emaSpeedSec)
+            )
         }
         if (rpmCeremony >= 0f) {
             displayRpm = RPM_MAX * rpmCeremony
             rpmSpring.reset(displayRpm!!)
         } else {
-            displayRpm = springNeedle(rpmSpring, targetRpm, displayRpm, dt, RPM_MAX)
+            displayRpm = springNeedle(
+                rpmSpring, targetRpm, displayRpm, dt, RPM_MAX, needleOmega(emaRpmSec)
+            )
         }
 
         val speed = displaySpeed
@@ -915,7 +975,8 @@ class SportClusterView @JvmOverloads constructor(
         target: Float?,
         previous: Float?,
         dt: Float,
-        max: Float
+        max: Float,
+        omega: Float
     ): Float? {
         if (target == null) return null
         if (previous == null) {
@@ -923,7 +984,7 @@ class SportClusterView @JvmOverloads constructor(
             return target
         }
         if (dt <= 0f) return previous
-        spring.step(target, dt, needleOmega(emaPollSec), max)
+        spring.step(target, dt, omega, max)
         return spring.position
     }
 

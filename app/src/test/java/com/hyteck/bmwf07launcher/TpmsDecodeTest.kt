@@ -1,9 +1,11 @@
 package com.hyteck.bmwf07launcher
 
+import com.hyteck.bmwf07launcher.obd.FuelStuckWatch
 import com.hyteck.bmwf07launcher.obd.TireFrame
 import com.hyteck.bmwf07launcher.obd.TireReading
 import com.hyteck.bmwf07launcher.obd.TpmsReading
 import com.hyteck.bmwf07launcher.obd.decodeFuelLevel4034
+import com.hyteck.bmwf07launcher.obd.fuelLiters4034
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -112,5 +114,48 @@ class TpmsDecodeTest {
         // Outside a tank: the DID next to it must not become a fuel level.
         assertNull(decodeFuelLevel4034(intArrayOf(0xFF)))
         assertNull(decodeFuelLevel4034(intArrayOf()))
+    }
+
+    /**
+     * v5.25 — the three-byte answer the car really sent on 2026-12-08 while the cluster stood at 69 %.
+     *
+     * `4F 5F 37`: byte 0 alone is 79 %, which is what the user kept seeing; byte 1 is 95 half-litres,
+     * 47.5 L of this car's 70 L tank, which is 68 %. The tank's own volume is the number the gauge is
+     * drawn from, so that is the one the card shows.
+     */
+    @Test
+    fun theThreeByteFuelAnswerIsTheTanksContentsNotItsHighByte() {
+        assertEquals(47.5f, fuelLiters4034(intArrayOf(0x4F, 0x5F, 0x37)) ?: 0f, 0.001f)
+        assertEquals(68, decodeFuelLevel4034(intArrayOf(0x4F, 0x5F, 0x37)))
+        // A full tank (140 half-litres) is 100 %, a nearly empty one still reads low, not zero.
+        assertEquals(100, decodeFuelLevel4034(intArrayOf(0xE6, 0x8C, 0x00)))
+        assertEquals(3, decodeFuelLevel4034(intArrayOf(0x08, 0x04, 0x00)))
+        // A byte that cannot be a volume of this tank leaves the older readings in charge.
+        assertNull(fuelLiters4034(intArrayOf(0x4F, 0x00, 0x37)))
+        assertEquals(79, decodeFuelLevel4034(intArrayOf(0x4F, 0x00, 0x37)))
+    }
+
+    /**
+     * v5.25 — the frozen fuel answer: only a long drive makes it one.
+     *
+     * A level sender that does not move over 3 km is a full tank, not a fault; one that has not moved
+     * over 25 km while the car drove has stopped saying anything (this car burns ~2 L in that
+     * distance, three percent of the tank). A change resets the distance, and a standing car never
+     * trips it however long it idles.
+     */
+    @Test
+    fun theFuelWatchNeedsDistanceAndForgivesAChangingAnswer() {
+        val watch = FuelStuckWatch(triggerKm = 25f, minSamples = 3)
+        repeat(5) { assertFalse(watch.observe("4F 5F 37", 100, 60f)) }
+        // 5 × 100 km/h × 60 s = 8.3 km — still a plausible tank.
+        assertFalse(watch.stuck)
+        assertFalse(watch.observe("4F 5F 38", 100, 60f))
+        assertEquals(0f, watch.km, 0.001f)
+        repeat(16) { watch.observe("4F 5F 38", 100, 60f) }
+        assertTrue("26 km of one answer is a frozen one", watch.stuck)
+
+        val parked = FuelStuckWatch(triggerKm = 25f, minSamples = 3)
+        repeat(50) { assertFalse(parked.observe("4F 5F 37", 0, 60f)) }
+        assertFalse(parked.stuck)
     }
 }

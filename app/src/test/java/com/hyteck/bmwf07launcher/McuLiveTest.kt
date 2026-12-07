@@ -334,6 +334,45 @@ class McuLiveTest {
         assertEquals(binder.codes.size, binder.codes.distinct().size)
     }
 
+    /**
+     * v5.25 — one tick asks the fast values and only every eighth one the slow ones.
+     *
+     * The speed is the value the needle is drawn from, so it is in every tick; the odometer, the
+     * tank, the volume ceiling, the door array and the illumination state cannot move between two
+     * ticks and are asked once a second instead. Twelve transacts on every 120 ms tick was the load
+     * the user's cluster was fighting.
+     */
+    @Test
+    fun aTickAsksEveryFastValueAndTheSlowOnesOnceASecond() {
+        val fastTick = McuLiveValue.valuesForTick(1)
+        assertTrue(McuLiveValue.SPEED in fastTick && McuLiveValue.BACK_CAR in fastTick)
+        assertTrue(McuLiveValue.values().count { it.fast } >= 5)
+        assertTrue(McuLiveValue.TOTAL_KILOMETERS !in fastTick)
+        assertTrue(McuLiveValue.CAR_DOOR_INFO !in fastTick)
+        // Every eighth tick is the slow one, and it asks all twelve.
+        val slowTick = McuLiveValue.valuesForTick(McuLiveValue.SLOW_EVERY_TICKS)
+        assertTrue(McuLiveValue.TOTAL_KILOMETERS in slowTick)
+        assertTrue(McuLiveValue.ILLUMINATION_ON in slowTick)
+        assertEquals(McuLiveValue.values().toSet(), slowTick)
+        // A poll of a fast tick sends only the fast codes, the slow tick sends the rest too.
+        val plan = mcuPlans(
+            listOf(
+                McuAidlInterface(
+                    name = MCU_CAR_INTERFACE,
+                    methods = listOf(
+                        McuAidlMethod("GetSpeed", "int", emptyList(), 1),
+                        McuAidlMethod("GetTotalKilometers", "int", emptyList(), 3)
+                    )
+                )
+            )
+        ).single()
+        val binder = FakeUnitBinder()
+        mcuPoll(binder, plan, fastTick)
+        assertEquals(1, binder.codes.size)
+        mcuPoll(binder, plan, slowTick)
+        assertEquals(3, binder.codes.size)
+    }
+
     /** A refused getter throws, so the poll loop can tell a dead channel from a quiet one. */
     @Test
     fun aRefusedGetterIsNotSwallowed() {

@@ -124,7 +124,7 @@ class PreviewRenderTest {
         view.setNowPlaying(media)
         view.setNaviState(navi)
         view.setMapNote("NAVER MAP")
-        val bitmap = render(view, "BMW-MN-Launcher-v5.24-Home.png")
+        val bitmap = render(view, "BMW-MN-Launcher-v5.25-Home.png")
 
         // v5.24: the 올인원's line is on the telemetry card's subtitle row, right-aligned in the
         // space that line leaves. The picture is the proof by eye below; these two are the proof
@@ -223,7 +223,7 @@ class PreviewRenderTest {
         view.setReading(reading)
         view.setClock("PM 9:58")
         view.setNowPlaying(media)
-        val bitmap = render(view, "BMW-MN-Launcher-v5.24-Sport.png")
+        val bitmap = render(view, "BMW-MN-Launcher-v5.25-Sport.png")
 
         // v5.24: `VOL 28/30` sits in the empty bar between the shift lights (which end near
         // 1,769 px) and the clock (which starts near 2,374 px) — right-aligned against the clock.
@@ -755,7 +755,7 @@ class PreviewRenderTest {
         binding.tvObdLog.text = (1..9).joinToString("\n") { line ->
             "21:2$line:07  MCU 바인더 ts.MainUI → com.ts.can.ICanBus"
         }
-        binding.tvVersion.text = "BMW MN-Launcher v5.24 · 2560×720 / Android 14"
+        binding.tvVersion.text = "BMW MN-Launcher v5.25 · 2560×720 / Android 14"
 
         // The unit's own width: the block's 140-character lines have to fit without wrapping.
         val width = 2560
@@ -837,7 +837,7 @@ class PreviewRenderTest {
         canvas.translate(0f, -boxTop.toFloat())
         binding.root.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher-v5.24-Settings-OBD.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher-v5.25-Settings-OBD.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }

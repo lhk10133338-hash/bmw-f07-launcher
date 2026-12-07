@@ -359,6 +359,16 @@ class LauncherActivity : ScaledActivity() {
         if (!isFinishing && !isDestroyed) handler.post { renderReading() }
     }
 
+    /**
+     * v5.25 — the reading the screen is already showing.
+     *
+     * The two sources deliver at different paces (the 올인원 eight times a second, the vLinker
+     * several times), and every delivery used to repaint all three screens whether or not a single
+     * number had changed. A parked car's identical snapshots eight times a second were pure work
+     * on the unit's own CPU — the very frames the cluster needs while the car moves.
+     */
+    private var lastReading: HudReading? = null
+
     // ------------------------------------------------------------ modes (v5.0)
 
     /**
@@ -403,16 +413,23 @@ class LauncherActivity : ScaledActivity() {
      * the dongle unplugged — the bar is handed an empty reading and draws its own `--` values, so
      * the layout is the same in every state.
      */
-    private fun renderReading() {
+    private fun renderReading(force: Boolean = false) {
         if (!::settings.isInitialized) return
         val base = if (settings.obdHud) lastObdStatus.toHudReading() else HudReading()
         val reading = base.withMcu(McuLiveClient.state)
+        // v5.25: nothing changed since the last paint — the same numbers are already on the glass.
+        if (!force && reading == lastReading) return
+        lastReading = reading
         hud?.setReading(reading)
         if (::binding.isInitialized) {
-            // v5.0: one reading, three screens — the same immutable snapshot (v4.21's single
-            // MN-OBD poll) paints the split bar, the home cards and the cluster.
-            binding.homeLayer.setReading(reading)
-            binding.sportLayer.setReading(reading)
+            // v5.0: one reading, three screens — but only the one in front of the driver is drawn
+            // (v5.25). The screens that are not showing are painted once when they come back
+            // ([setMode] forces that), so their cards are never older than the switch.
+            when (mode) {
+                LauncherMode.SPLIT -> Unit
+                LauncherMode.IDRIVE_HOME -> binding.homeLayer.setReading(reading)
+                LauncherMode.SPORT -> binding.sportLayer.setReading(reading)
+            }
         }
     }
 
@@ -453,8 +470,15 @@ class LauncherActivity : ScaledActivity() {
         // v5.24: the 올인원's own channel, for as long as this activity lives. It never blocks the
         // main thread (its own `MN-MCU-LIVE` thread), and a phone or an emulator simply reports
         // that the unit is not there.
+        //
+        // v5.25: it starts [MCU_START_DELAY_MS] after the screen is up rather than inside onCreate.
+        // Two reasons, both from the user's 2026-12-08 report: the boot's music request is made
+        // 1.5 s in, and the vendor APK's DEX (read once, on the engine's own thread) and two
+        // `BIND_AUTO_CREATE`s of the unit's services had no business running in that window.
         McuLiveClient.addListener(mcuListener)
-        McuLiveClient.start(this, this)
+        handler.postDelayed({
+            if (!isFinishing && !isDestroyed) McuLiveClient.start(this, this)
+        }, MCU_START_DELAY_MS)
         if (settings.obdEnabled) obd.start() else onObdStatus(obd.statusNow())
 
         ratio = settings.ratio
@@ -673,6 +697,10 @@ class LauncherActivity : ScaledActivity() {
         }
 
         applyModeVisibility(next)
+
+        // v5.25: the screen that just came forward is painted once with the current reading —
+        // while it was behind another one it was deliberately not repainted.
+        if (::settings.isInitialized) renderReading(force = true)
 
         when (next) {
             LauncherMode.SPLIT -> enterSplit()
@@ -919,7 +947,44 @@ class LauncherActivity : ScaledActivity() {
             // already up is driven exactly as before.
             wakeMusicInBackground(pkg)
             scheduleAutoPlay(pkg, AutoPlayReason.OPEN)
+            // v5.25: and it is looked at again a few seconds later while the player still says it
+            // is not playing (see [scheduleStartupMusicRetry]).
+            scheduleStartupMusicRetry(pkg, 0)
         }, STARTUP_AUTO_PLAY_DELAY_MS)
+        wakeLog("부팅 음악: ${STARTUP_AUTO_PLAY_DELAY_MS / 1000}초 뒤 요청, 재시도 ${STARTUP_MUSIC_RETRIES.size}회 예약 ($pkg)")
+    }
+
+    /**
+     * v5.25 — the boot's music, asked for again while the player is still silent.
+     *
+     * The user's report of 2026-12-08 was that the auto-play that had worked up to v5.23 stopped
+     * working on v5.24, with the coroutine of the boot unchanged: the request is one shot, and a
+     * player that was still coming up (a fresh install, a process the system had just stopped, a
+     * media service that was not ready for a key) missed it for the whole drive. A second and a
+     * third look cost nothing when the first one worked — [MusicWake.mayWake] keeps a playing
+     * player from being sent anything at all, which is the v5.17 rule this reuses — and they are
+     * what makes the boot self-correcting instead of silent.
+     */
+    private fun scheduleStartupMusicRetry(pkg: String, attempt: Int) {
+        val delay = STARTUP_MUSIC_RETRIES.getOrNull(attempt) ?: return
+        handler.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            if (mode == LauncherMode.SPLIT) return@postDelayed
+            if (!settings.autoPlayMusic || settings.musicPackage != pkg) return@postDelayed
+            probePlayer(pkg) { probe ->
+                if (isFinishing || isDestroyed) return@probePlayer
+                if (!MusicWake.mayWake(probe.appPlaying)) {
+                    wakeLog("음악 재시도 ${attempt + 1} 생략 — 이미 재생 중")
+                    return@probePlayer
+                }
+                wakeLog(
+                    "음악 재시도 ${attempt + 1}/${STARTUP_MUSIC_RETRIES.size} — " +
+                        "${delay / 1000}초가 지나도 멈춰 있어 한 번 더 요청"
+                )
+                wakeMusicInBackground(pkg)
+                scheduleStartupMusicRetry(pkg, attempt + 1)
+            }
+        }, delay)
     }
 
     /**
@@ -3464,6 +3529,23 @@ class LauncherActivity : ScaledActivity() {
 
         /** v5.4 — how long after the screen is up the boot's music request is made. */
         private const val STARTUP_AUTO_PLAY_DELAY_MS = 1_500L
+
+        /**
+         * v5.25 — the moments the boot's music is asked for again while the player is still silent.
+         *
+         * The first lands after the 올인원 channel has been up for a few seconds ([MCU_START_DELAY_MS]
+         * + the binding), the second well after it: a player whose process had to come up twice, or
+         * a unit that took its time with the audio source, still ends the boot playing.
+         */
+        private val STARTUP_MUSIC_RETRIES = longArrayOf(10_000L, 15_000L)
+
+        /**
+         * v5.25 — how long after the screen is up the 올인원 channel is opened.
+         *
+         * Long enough that the boot's music request has gone out on a quiet unit, short enough that
+         * the volume and the reverse are live before the driver leaves the drive.
+         */
+        private const val MCU_START_DELAY_MS = 5_000L
 
         /** v5.4 — PLAY keys one request may send, and how long the session it starts is awaited. */
         private const val MAX_AUTO_PLAY_KEYS = 1

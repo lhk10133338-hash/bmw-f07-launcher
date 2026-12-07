@@ -272,6 +272,18 @@ class ObdManager private constructor(context: Context) {
     @Volatile
     private var fuelRawPct: Int? = null
 
+    /** v5.25 — the litres the same answer carries (byte 1 × 0.5), for the same line. */
+    @Volatile
+    private var fuelRawLitres: Float? = null
+
+    /** v5.25 — has this session's `4034` stopped moving while the car drove (see [FuelStuckWatch]). */
+    @Volatile
+    private var fuel4034Stuck = false
+
+    /** When the `4034` answer was last read, so the watch can turn speed into distance. */
+    private var fuelWatchAt = 0L
+    private var fuelWatch = FuelStuckWatch()
+
     /**
      * The settings screen's fixed probe block: what this session took, and from which answer.
      *
@@ -279,8 +291,16 @@ class ObdManager private constructor(context: Context) {
      * paint a heading with nothing under it.
      */
     fun probeSummaryText(): String {
-        val fuel = fuelRawHex?.let { hex -> fuelRawPct?.let { "$hex ($it%)" } ?: hex }
-        return ProbeSummary.text(probeFindings, fuel)
+        val fuel = fuelRawHex?.let { hex ->
+            val pct = fuelRawPct
+            val litres = fuelRawLitres
+            when {
+                pct != null && litres != null -> "$hex ($pct% · %.1fL)".format(litres)
+                pct != null -> "$hex ($pct%)"
+                else -> hex
+            }
+        }
+        return ProbeSummary.text(probeFindings, fuel, fuel4034Stuck)
     }
 
     /** A probe candidate whose answer has already been written to the log, so each is logged once. */
@@ -678,6 +698,10 @@ class ObdManager private constructor(context: Context) {
         fuelRawLogged = false
         fuelRawHex = null
         fuelRawPct = null
+        fuelRawLitres = null
+        fuel4034Stuck = false
+        fuelWatchAt = 0L
+        fuelWatch = FuelStuckWatch()
         probeFindings = emptyList()
         tpmsPlan = null
         tpmsCursor = 0
@@ -759,6 +783,14 @@ class ObdManager private constructor(context: Context) {
         if (rpm != null) lastRpm = rpm
         val speed = session.speed()
         if (speed != null) lastSpeed = speed
+        // v5.25 — the two values the needle is drawn from go out the moment they are read.
+        //
+        // v5.24 published once at the end of the round, after the slow read of that round (a gear
+        // DID, a fuel DID, a probe candidate) — each of which may take its own timeout. The speed
+        // itself was already in hand, so the cluster was waiting up to half a second for a value
+        // that had arrived. The slow part of the round still publishes again when it is done, and a
+        // snapshot that carries the same numbers is dropped by the screens ([HudReading] equality).
+        if (rpm != null || speed != null) publish(buildStatus())
         if (round % VOLTAGE_EVERY_ROUNDS == 0) {
             session.voltage(VOLTAGE_TIMEOUT)?.let { lastVoltage = it }
         }
@@ -1394,6 +1426,8 @@ class ObdManager private constructor(context: Context) {
     private fun logFuelRaw(raw: IntArray) {
         fuelRawHex = hexOf(raw)
         fuelRawPct = decodeFuelLevel4034(raw)
+        fuelRawLitres = fuelLiters4034(raw)
+        fuel4034Stuck = fuelWatch.stuck
         if (fuelRawLogged) return
         fuelRawLogged = true
         ObdLog.add("연료 4034 raw: " + hexOf(raw))
@@ -1453,8 +1487,39 @@ class ObdManager private constructor(context: Context) {
             stdFuel.missed()
         }
         val plan = fuelPlan ?: return
-        val value = readPlan(session, plan) ?: return
+        // v5.25 — the answer itself is taken before the decode, because the watch below needs the
+        // bytes: a `4034` that keeps answering the same three bytes over 25 km is not telling the
+        // car where its fuel is, and the next candidates have to be asked instead.
+        val data = session.readDid(plan.route, plan.did, EXTENDED_TIMEOUT) ?: return
+        if (plan.did == 0x4034) {
+            logFuelRaw(data)
+            watchFuel4034(data)
+            if (fuel4034Stuck) return
+        }
+        val value = plan.decode(data) ?: return
         if (steady(lastFuel, value, FUEL_STEP)) lastFuel = value
+    }
+
+    /**
+     * v5.25 — the frozen-`4034` watch, and the fallback it fires.
+     *
+     * When the same bytes come back after 25 km of driving (see [FuelStuckWatch]), the launcher says
+     * so once in its log, asks `012F` again (it was given up on early in the session) and puts the
+     * cluster's own `5824` in front of the probe queue. Nothing is thrown away: the last number
+     * stays on the card until something better answers, and the settings block marks it (`고정 의심`).
+     */
+    private fun watchFuel4034(data: IntArray) {
+        val now = SystemClock.elapsedRealtime()
+        val seconds = if (fuelWatchAt == 0L) 0f else (now - fuelWatchAt) / 1000f
+        fuelWatchAt = now
+        if (!fuelWatch.observe(hexOf(data), lastSpeed, seconds)) return
+        fuel4034Stuck = true
+        ObdLog.add(
+            "연료 4034 고정 — %.1fkm 동안 " + hexOf(data) + " 그대로 · 012F·5824로 넘어갑니다"
+                .format(fuelWatch.km)
+        )
+        stdFuel.reset()
+        probeQueue.addFirst(Probe("FUEL LEVEL", kombiCandidates(intArrayOf(0x5824)), tolerance = 3))
     }
 
     /** `010B` boost, with the same one-session skip as the oil and the fuel. */

@@ -48,22 +48,44 @@ internal const val MCU_FUNCTION_SERVICE = "com.ts.tsspeechlib.function.TsFunctio
  * that carries it. Nothing outside it is ever called — no setter, no command, no method with a
  * parameter — because the whole purpose of the client is to look at a moving car.
  */
-internal enum class McuLiveValue(val iface: String, val method: String) {
-    SPEED(MCU_CAR_INTERFACE, "GetSpeed"),
-    OIL_LEFT_OVER(MCU_CAR_INTERFACE, "GetOilLeftOver"),
-    TOTAL_KILOMETERS(MCU_CAR_INTERFACE, "GetTotalKilometers"),
-    LEFT_TURN_SIGNAL(MCU_CAR_INTERFACE, "GetLeftTurnSignal"),
-    RIGHT_TURN_SIGNAL(MCU_CAR_INTERFACE, "GetRightTurnSignal"),
-    EMERGENCY(MCU_CAR_INTERFACE, "GetEmergency"),
-    CAR_DOOR_INFO(MCU_CAR_INTERFACE, "GetCarDoorInfo"),
-    CURRENT_VOLUME(MCU_FUNCTION_INTERFACE, "getCurrentVolume"),
-    MAX_VOLUME(MCU_FUNCTION_INTERFACE, "getMaxVolume"),
-    VOLUME_MUTE(MCU_FUNCTION_INTERFACE, "isVolumeMute"),
-    BACK_CAR(MCU_FUNCTION_INTERFACE, "isBackCar"),
-    ILLUMINATION_ON(MCU_FUNCTION_INTERFACE, "isIllOn");
+internal enum class McuLiveValue(val iface: String, val method: String, val fast: Boolean) {
+    /** The needle's own value: asked on every tick (v5.25). */
+    SPEED(MCU_CAR_INTERFACE, "GetSpeed", fast = true),
+    /** Changes with the tank, not with the road: once a second is more than enough (v5.25). */
+    OIL_LEFT_OVER(MCU_CAR_INTERFACE, "GetOilLeftOver", fast = false),
+    TOTAL_KILOMETERS(MCU_CAR_INTERFACE, "GetTotalKilometers", fast = false),
+    LEFT_TURN_SIGNAL(MCU_CAR_INTERFACE, "GetLeftTurnSignal", fast = true),
+    RIGHT_TURN_SIGNAL(MCU_CAR_INTERFACE, "GetRightTurnSignal", fast = true),
+    EMERGENCY(MCU_CAR_INTERFACE, "GetEmergency", fast = true),
+    CAR_DOOR_INFO(MCU_CAR_INTERFACE, "GetCarDoorInfo", fast = false),
+    CURRENT_VOLUME(MCU_FUNCTION_INTERFACE, "getCurrentVolume", fast = true),
+    MAX_VOLUME(MCU_FUNCTION_INTERFACE, "getMaxVolume", fast = false),
+    VOLUME_MUTE(MCU_FUNCTION_INTERFACE, "isVolumeMute", fast = true),
+    BACK_CAR(MCU_FUNCTION_INTERFACE, "isBackCar", fast = true),
+    ILLUMINATION_ON(MCU_FUNCTION_INTERFACE, "isIllOn", fast = false);
 
     /** True for the values the function service carries, so a poll asks each binder only its own. */
     val fromFunction: Boolean get() = iface == MCU_FUNCTION_INTERFACE
+
+    companion object {
+        /**
+         * v5.25 — what one tick asks.
+         *
+         * The user's report on v5.24 was that the cluster still lagged the car. Twelve `transact`s
+         * on every 120 ms tick is twelve binder round trips a tick, and half of them answer values
+         * that cannot change between two ticks (the odometer, the tank, the volume ceiling, the
+         * illumination state). They are asked on every [SLOW_EVERY_TICKS]th tick instead, so the
+         * speed — the one value the needle is drawn from — is asked first and alone in the fast
+         * path.
+         */
+        fun valuesForTick(tick: Int, everySlow: Int = SLOW_EVERY_TICKS): Set<McuLiveValue> {
+            val slowDue = everySlow <= 1 || tick % everySlow == 0
+            return values().filterTo(LinkedHashSet()) { it.fast || slowDue }
+        }
+
+        /** One slow value per second at the client's 120 ms tick. */
+        const val SLOW_EVERY_TICKS = 8
+    }
 }
 
 /**
@@ -226,9 +248,14 @@ private val READABLE_TYPES = setOf("int", "long", "short", "byte", "boolean", "i
  * (`DeadObjectException`), which is how the caller learns to unbind and start again. Nothing is
  * written: the only parcel contents are the interface token and the code.
  */
-internal fun mcuPoll(binder: IBinder, plan: McuLivePlan): Map<McuLiveValue, Any?> {
+internal fun mcuPoll(
+    binder: IBinder,
+    plan: McuLivePlan,
+    only: Set<McuLiveValue>? = null
+): Map<McuLiveValue, Any?> {
     val out = HashMap<McuLiveValue, Any?>(plan.values.size)
     for ((value, method) in plan.values) {
+        if (only != null && value !in only) continue
         val code = method.transaction ?: continue
         out[value] = mcuTransact(binder, plan.interfaceName, method, code)
     }

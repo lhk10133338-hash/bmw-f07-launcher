@@ -195,6 +195,7 @@ internal object McuLiveClient {
             }
             var note = ""
             var polled = 0
+            var tick = 0
             val poller = Poller()
             try {
                 while (running.get()) {
@@ -206,7 +207,10 @@ internal object McuLiveClient {
                         note = "기능 서비스 연결 끊김"
                         break
                     }
-                    val answers = poller.poll(carPlan, carBinder, functionPlan, functionBinder)
+                    // v5.25 — the fast values (the speed first of all) are asked on every tick;
+                    // the ones that cannot move between two ticks are asked once a second.
+                    val wanted = McuLiveValue.valuesForTick(tick++)
+                    val answers = poller.poll(carPlan, carBinder, functionPlan, functionBinder, wanted)
                     if (answers == null) {
                         note = "폴링 ${POLL_TIMEOUT_MS}ms 무응답"
                         break
@@ -386,15 +390,18 @@ internal object McuLiveClient {
             carPlan: McuLivePlan?,
             carBinder: IBinder?,
             functionPlan: McuLivePlan?,
-            functionBinder: IBinder?
+            functionBinder: IBinder?,
+            wanted: Set<McuLiveValue> = McuLiveValue.values().toSet()
         ): Map<McuLiveValue, Any?>? {
             if (carPlan == null && functionPlan == null) return emptyMap()
             val future = executor.submit(
                 Callable {
-                    val out = HashMap<McuLiveValue, Any?>(McuLiveValue.values().size)
-                    if (carPlan != null && carBinder != null) out.putAll(mcuPoll(carBinder, carPlan))
+                    val out = HashMap<McuLiveValue, Any?>(wanted.size)
+                    if (carPlan != null && carBinder != null) {
+                        out.putAll(mcuPoll(carBinder, carPlan, wanted))
+                    }
                     if (functionPlan != null && functionBinder != null) {
-                        out.putAll(mcuPoll(functionBinder, functionPlan))
+                        out.putAll(mcuPoll(functionBinder, functionPlan, wanted))
                     }
                     out
                 }

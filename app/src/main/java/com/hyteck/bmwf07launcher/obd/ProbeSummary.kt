@@ -56,14 +56,16 @@ internal object ProbeSummary {
      * Empty when there is nothing to report yet — no connection, or not one answer so far — so the
      * caller leaves the block out instead of painting an empty heading.
      */
-    fun text(findings: List<ProbeFinding>, fuelRaw: String?): String {
+    fun text(findings: List<ProbeFinding>, fuelRaw: String?, fuelStuck: Boolean = false): String {
         if (findings.isEmpty() && fuelRaw == null) return ""
         val lines = ArrayList<String>()
         lines.add(HEAD)
         val sorted = findings.sortedBy { order(it.name) }
         for (finding in sorted.filter { it.adopted }) lines.add(line(finding))
         for (finding in sorted.filterNot { it.adopted }) lines.add(line(finding))
-        if (fuelRaw != null) lines.add(fuelLine(fuelRaw))
+        if (fuelRaw != null) {
+            lines.add(fuelLine(fuelRaw) + if (fuelStuck) " · 주행 중 무변화, 고정 의심" else "")
+        }
         return lines.joinToString("\n")
     }
 
