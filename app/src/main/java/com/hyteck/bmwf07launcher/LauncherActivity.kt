@@ -56,6 +56,8 @@ import com.hyteck.bmwf07launcher.engine.Side
 import com.hyteck.bmwf07launcher.engine.SplitEngine
 import com.hyteck.bmwf07launcher.engine.SystemSplitEngine
 import com.hyteck.bmwf07launcher.engine.VirtualDisplayEngine
+import com.hyteck.bmwf07launcher.mcu.McuLiveClient
+import com.hyteck.bmwf07launcher.mcu.McuLiveState
 import com.hyteck.bmwf07launcher.obd.ObdLog
 import com.hyteck.bmwf07launcher.obd.ObdManager
 import com.hyteck.bmwf07launcher.obd.ObdStatus
@@ -68,6 +70,7 @@ import com.hyteck.bmwf07launcher.ui.RatioMenu
 import com.hyteck.bmwf07launcher.ui.SportClusterView
 import com.hyteck.bmwf07launcher.ui.TopHud
 import com.hyteck.bmwf07launcher.ui.toHudReading
+import com.hyteck.bmwf07launcher.ui.withMcu
 import com.hyteck.bmwf07launcher.util.applyImmersive
 import com.hyteck.bmwf07launcher.util.dp
 import com.hyteck.bmwf07launcher.util.setOnLongPressAction
@@ -341,6 +344,21 @@ class LauncherActivity : ScaledActivity() {
     /** v4.20: the OBD snapshot is already posted on the main thread by [ObdManager]. */
     private val obdListener: (ObdStatus) -> Unit = { status -> onObdStatus(status) }
 
+    /**
+     * v5.24 — the last vLinker snapshot, kept because the 올인원's values arrive between two OBD
+     * snapshots. The HUD is repainted from this one with [McuLiveClient]'s state folded in
+     * ([renderReading]); nothing here waits for the other source.
+     */
+    private var lastObdStatus: ObdStatus = ObdStatus()
+
+    /**
+     * The 올인원's live state, delivered on the poll thread (`MN-MCU-LIVE`); the repaint is posted
+     * to this activity's own thread, which is also the thread [onObdStatus] arrives on.
+     */
+    private val mcuListener: (McuLiveState) -> Unit = { state ->
+        if (!isFinishing && !isDestroyed) handler.post { renderReading() }
+    }
+
     // ------------------------------------------------------------ modes (v5.0)
 
     /**
@@ -371,10 +389,24 @@ class LauncherActivity : ScaledActivity() {
 
     private fun onObdStatus(status: ObdStatus) {
         if (!::settings.isInitialized) return
-        // v4.21: the whole F1 bar is fed from one snapshot. Without a reading — OBD off, the HUD
-        // switch off, the dongle unplugged — the bar is handed an empty reading and draws its own
-        // `--` values, so the layout is the same in every state.
-        val reading = if (settings.obdHud) status.toHudReading() else HudReading()
+        lastObdStatus = status
+        renderReading()
+    }
+
+    /**
+     * v5.24 — one reading, from both sources.
+     *
+     * The vLinker's snapshot ([com.hyteck.bmwf07launcher.obd.ObdStatus.toHudReading]) is the base;
+     * [withMcu] then takes the 올인원's speed while it moves (falling back to the vLinker's), turns
+     * the gear to `R` the moment the unit says the reverse is engaged, and carries the volume and
+     * the signals to the cards that print them. Without a reading — OBD off, the HUD switch off,
+     * the dongle unplugged — the bar is handed an empty reading and draws its own `--` values, so
+     * the layout is the same in every state.
+     */
+    private fun renderReading() {
+        if (!::settings.isInitialized) return
+        val base = if (settings.obdHud) lastObdStatus.toHudReading() else HudReading()
+        val reading = base.withMcu(McuLiveClient.state)
         hud?.setReading(reading)
         if (::binding.isInitialized) {
             // v5.0: one reading, three screens — the same immutable snapshot (v4.21's single
@@ -418,6 +450,11 @@ class LauncherActivity : ScaledActivity() {
         // permission or a sleeping dongle can never touch the panes.
         val obd = ObdManager.get(this)
         obd.addListener(obdListener)
+        // v5.24: the 올인원's own channel, for as long as this activity lives. It never blocks the
+        // main thread (its own `MN-MCU-LIVE` thread), and a phone or an emulator simply reports
+        // that the unit is not there.
+        McuLiveClient.addListener(mcuListener)
+        McuLiveClient.start(this, this)
         if (settings.obdEnabled) obd.start() else onObdStatus(obd.statusNow())
 
         ratio = settings.ratio
@@ -3178,6 +3215,8 @@ class LauncherActivity : ScaledActivity() {
         hudClockOff.clear()
         ObdManager.get(this).removeListener(obdListener)
         ObdManager.get(this).stop()
+        McuLiveClient.removeListener(mcuListener)
+        McuLiveClient.stop(this)
         ShizukuBridge.removeListener(shizukuStateListener)
         binding.introView.onFinished = null
         binding.introView.stop()

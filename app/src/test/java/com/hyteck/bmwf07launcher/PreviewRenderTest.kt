@@ -16,6 +16,7 @@ import com.hyteck.bmwf07launcher.ui.IdriveHomeView
 import com.hyteck.bmwf07launcher.ui.SportClusterView
 import android.graphics.PointF
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -45,7 +46,13 @@ class PreviewRenderTest {
     private val width = 2560
     private val height = 720
 
-    /** A realistic driving state: cruising at 118 km/h in 5th, FLO playing, Naver Map guiding. */
+    /**
+     * A realistic driving state: cruising at 118 km/h in 5th, FLO playing, Naver Map guiding.
+     *
+     * v5.24: the 올인원 is connected too — `VOL 28/30`, the left indicator on, one door open — so
+     * the two screens' new line is in the pictures. The speed shown is the hybrid's (the unit's
+     * `GetSpeed` is what the reading carries once folded in; see `McuLiveTest`).
+     */
     private val reading = HudReading(
         battery = 14.2,
         coolant = 92,
@@ -63,7 +70,11 @@ class PreviewRenderTest {
             fr = TireReading(2.4f, 36),
             rl = TireReading(2.6f, 41),
             rr = TireReading(2.5f, 35)
-        )
+        ),
+        mcuLive = true,
+        volumeText = "VOL 28/30",
+        turnLeft = true,
+        doorOpen = true
     )
 
     private val media = NowPlaying.Snapshot(
@@ -87,7 +98,7 @@ class PreviewRenderTest {
         lightAt = android.os.SystemClock.elapsedRealtime()
     )
 
-    private fun render(view: android.view.View, name: String, background: Int = Color.BLACK) {
+    private fun render(view: android.view.View, name: String, background: Int = Color.BLACK): Bitmap {
         view.measure(
             android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
             android.view.View.MeasureSpec.makeMeasureSpec(height, android.view.View.MeasureSpec.EXACTLY)
@@ -101,6 +112,7 @@ class PreviewRenderTest {
         File(dir, name).outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
+        return bitmap
     }
 
     @Test
@@ -112,7 +124,48 @@ class PreviewRenderTest {
         view.setNowPlaying(media)
         view.setNaviState(navi)
         view.setMapNote("NAVER MAP")
-        render(view, "BMW-MN-Launcher-v5.5-iDriveHome.png")
+        val bitmap = render(view, "BMW-MN-Launcher-v5.24-Home.png")
+
+        // v5.24: the 올인원's line is on the telemetry card's subtitle row, right-aligned in the
+        // space that line leaves. The picture is the proof by eye below; these two are the proof
+        // by number — the accent-coloured words exist in the row, and not one pixel of them is
+        // left of where the OBD subtitle ends (the card never moves to make room).
+        val accent = accentBox(bitmap, 480, 55, 860, 90)
+        assertNotNull("the 올인원's line must be drawn on the telemetry card", accent)
+        assertTrue("the line left the card: $accent", accent!!.right <= 856)
+        assertTrue(
+            "the line starts at ${accent.left}px, over the OBD subtitle (which ends near 560px)",
+            accent.left > 560
+        )
+        assertTrue("the line sits on the subtitle row", accent.top in 55..90)
+    }
+
+    /** The bounding box of the accent-coloured pixels inside [l, t, r, b], or null for none. */
+    private fun accentBox(
+        bitmap: Bitmap,
+        l: Int,
+        t: Int,
+        r: Int,
+        b: Int
+    ): android.graphics.Rect? {
+        var out: android.graphics.Rect? = null
+        for (y in t until b) {
+            for (x in l until r) {
+                val color = bitmap.getPixel(x, y)
+                val red = color shr 16 and 0xFF
+                val green = color shr 8 and 0xFF
+                val blue = color and 0xFF
+                // #2ED9FF and its anti-aliased neighbours: a bright cyan, not the card's grey.
+                if (red in 20..120 && green >= 180 && blue >= 220) {
+                    val box = out ?: android.graphics.Rect(x, y, x + 1, y + 1).also { out = it }
+                    box.left = minOf(box.left, x)
+                    box.top = minOf(box.top, y)
+                    box.right = maxOf(box.right, x + 1)
+                    box.bottom = maxOf(box.bottom, y + 1)
+                }
+            }
+        }
+        return out
     }
 
     /**
@@ -170,7 +223,14 @@ class PreviewRenderTest {
         view.setReading(reading)
         view.setClock("PM 9:58")
         view.setNowPlaying(media)
-        render(view, "BMW-MN-Launcher-v5.5-Sport.png")
+        val bitmap = render(view, "BMW-MN-Launcher-v5.24-Sport.png")
+
+        // v5.24: `VOL 28/30` sits in the empty bar between the shift lights (which end near
+        // 1,769 px) and the clock (which starts near 2,374 px) — right-aligned against the clock.
+        val volume = accentBox(bitmap, 1_790, 18, 2_420, 60)
+        assertNotNull("the volume must be drawn on the cluster's top bar", volume)
+        assertTrue("the volume is at ${volume!!.left}px, over the shift lights", volume.left > 1_780)
+        assertTrue("the volume ends at ${volume.right}px, over the clock", volume.right < 2_400)
     }
 
     /**
@@ -666,10 +726,36 @@ class PreviewRenderTest {
         )
         val block = com.hyteck.bmwf07launcher.mcu.McuProbeText.summary(report)
         binding.tvDidScanResult.text = block
+        // v5.24: the row above the box, with the 올인원's own live line at its end — the line the
+        // car's drive will be judged by when the vLinker has nothing to say.
+        val liveLine = com.hyteck.bmwf07launcher.mcu.McuLiveState(
+            carBound = true,
+            functionBound = true,
+            speed = 48,
+            oilLeftOver = 7_300,
+            totalKilometers = 186_432,
+            leftTurn = true,
+            doors = listOf(0, 1, 0, 0),
+            volume = 28,
+            maxVolume = 30,
+            mute = false,
+            backCar = 0,
+            updatedAt = android.os.SystemClock.elapsedRealtime()
+        ).statusLine()
+        binding.tvObdStatus.text = listOf(
+            "상태: 연결됨",
+            "연결: BLE · Vgate vLinker BM+",
+            "배터리: 14.2V",
+            "냉각수: 92°C",
+            "RPM: 4200",
+            "차속: 48 km/h",
+            "기어: S5 (EGS)",
+            liveLine
+        ).joinToString("\n")
         binding.tvObdLog.text = (1..9).joinToString("\n") { line ->
             "21:2$line:07  MCU 바인더 ts.MainUI → com.ts.can.ICanBus"
         }
-        binding.tvVersion.text = "BMW MN-Launcher v5.23 · 2560×720 / Android 14"
+        binding.tvVersion.text = "BMW MN-Launcher v5.24 · 2560×720 / Android 14"
 
         // The unit's own width: the block's 140-character lines have to fit without wrapping.
         val width = 2560
@@ -719,6 +805,16 @@ class PreviewRenderTest {
             blockLines.size,
             box.layout?.lineCount ?: -1
         )
+        // v5.24: the live line is on the status row, in one piece.
+        assertTrue(
+            "the 올인원 line must be the status row's last line: ${binding.tvObdStatus.text}",
+            binding.tvObdStatus.text.endsWith(liveLine)
+        )
+        assertTrue(
+            "the live line must name all four values: $liveLine",
+            liveLine.contains("속도 48") && liveLine.contains("볼륨 28/30") &&
+                liveLine.contains("후진 0") && liveLine.contains("도어 열림")
+        )
         val lineHeight = box.lineHeight
         assertTrue("the pinned box must be laid out", box.measuredHeight > 0)
         assertTrue(
@@ -741,7 +837,7 @@ class PreviewRenderTest {
         canvas.translate(0f, -boxTop.toFloat())
         binding.root.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher-v5.23-Settings-OBD.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher-v5.24-Settings-OBD.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }

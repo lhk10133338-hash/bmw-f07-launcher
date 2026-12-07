@@ -1077,7 +1077,33 @@ class SportClusterView @JvmOverloads constructor(
         text.letterSpacing = 0.02f
         text.textAlign = Paint.Align.RIGHT
         text.color = INK
+        val clockWidth = text.measureText(clockMain)
         canvas.drawText(clockMain, BAR_R - 24f, baseline, text)
+
+        // v5.24: the unit's volume, in the clear space between the shift lights and the clock.
+        drawVolume(canvas, BAR_R - 24f - clockWidth - 34f, barMid)
+    }
+
+    /**
+     * v5.24 — `VOL 28/30` on the cluster's top bar.
+     *
+     * The bar has its mark and model on the left, thirty shift lights in the middle and the clock at
+     * the right; between the lights and the clock there is empty bar, which is where the volume goes
+     * — right-aligned against the clock so a one-digit and a two-digit level share one edge. A unit
+     * that has not answered draws nothing, so the bar is the v5.23 one on a phone or without the
+     * 올인원.
+     */
+    private fun drawVolume(canvas: Canvas, right: Float, barMid: Float) {
+        if (!reading.mcuLive) return
+        val label = reading.volumeText ?: return
+        text.typeface = orbitronBold
+        text.textSize = 21f
+        text.letterSpacing = 0.10f
+        text.textAlign = Paint.Align.RIGHT
+        text.color = 0xFF2ED9FF.toInt()
+        val metrics = text.fontMetrics
+        val baseline = barMid - (metrics.ascent + metrics.descent) / 2f
+        canvas.drawText(label, right, baseline, text)
     }
 
     /**

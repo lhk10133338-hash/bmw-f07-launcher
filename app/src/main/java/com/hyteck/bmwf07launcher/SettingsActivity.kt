@@ -26,6 +26,8 @@ import com.hyteck.bmwf07launcher.data.Preset
 import com.hyteck.bmwf07launcher.data.LauncherMode
 import com.hyteck.bmwf07launcher.data.Settings
 import com.hyteck.bmwf07launcher.engine.Privileges
+import com.hyteck.bmwf07launcher.mcu.McuLiveClient
+import com.hyteck.bmwf07launcher.mcu.McuLiveState
 import com.hyteck.bmwf07launcher.mcu.McuProbe
 import com.hyteck.bmwf07launcher.obd.ObdLog
 import com.hyteck.bmwf07launcher.obd.ObdManager
@@ -40,6 +42,7 @@ import com.hyteck.bmwf07launcher.ui.AppPickerDialog
 import com.hyteck.bmwf07launcher.ui.HudReading
 import com.hyteck.bmwf07launcher.ui.TopHud
 import com.hyteck.bmwf07launcher.ui.toHudReading
+import com.hyteck.bmwf07launcher.ui.withMcu
 import com.hyteck.bmwf07launcher.util.BootFileBrowser
 import com.hyteck.bmwf07launcher.util.BootMediaPicker
 import com.hyteck.bmwf07launcher.util.applyImmersive
@@ -125,6 +128,14 @@ class SettingsActivity : ScaledActivity() {
 
     /** The engine posts on the main thread already; this only paints the row. */
     private val obdListener: (ObdStatus) -> Unit = { status -> updateObdUi(status) }
+
+    /** v5.24 — the last vLinker snapshot, so the 올인원's line can repaint between two of them. */
+    private var lastObdStatus: ObdStatus = ObdStatus()
+
+    /** v5.24 — the 올인원's live state, from its poll thread; the row is repainted on this one. */
+    private val mcuListener: (McuLiveState) -> Unit = {
+        if (::binding.isInitialized) mainHandler.post { updateObdUi(lastObdStatus) }
+    }
 
     /**
      * Keeps the log box fresh while this screen is open (the engine writes off the UI thread).
@@ -237,6 +248,10 @@ class SettingsActivity : ScaledActivity() {
         setupMcuProbe()
         setupPermissions()
 
+        // v5.24: the settings screen holds the live channel too, so its line keeps moving while it
+        // is the screen in front (the launcher behind it holds its own count).
+        McuLiveClient.start(this, this)
+
         updateVideoName()
         // v5.8: the footer reads the build's own version instead of the v5.0 it was typed as.
         binding.tvVersion.text =
@@ -256,6 +271,7 @@ class SettingsActivity : ScaledActivity() {
         updateShizukuLabel()
         if (::binding.isInitialized) {
             ObdManager.get(this).addListener(obdListener)
+            McuLiveClient.addListener(mcuListener)
             updateObdUi(ObdManager.get(this).statusNow())
             mainHandler.removeCallbacks(obdLogTick)
             mainHandler.post(obdLogTick)
@@ -277,10 +293,12 @@ class SettingsActivity : ScaledActivity() {
     override fun onPause() {
         super.onPause()
         mainHandler.removeCallbacks(obdLogTick)
+        McuLiveClient.removeListener(mcuListener)
     }
 
     override fun onDestroy() {
         ObdManager.get(this).removeListener(obdListener)
+        McuLiveClient.stop(this)
         mainHandler.removeCallbacksAndMessages(null)
         hud?.release()
         hud = null
@@ -1148,6 +1166,7 @@ class SettingsActivity : ScaledActivity() {
 
     private fun updateObdUi(status: ObdStatus) {
         if (!::binding.isInitialized) return
+        lastObdStatus = status
         val name = settings.obdAdapterName
         val address = settings.obdAddress
         binding.tvObdAdapter.text = if (name == null && address == null) {
@@ -1172,8 +1191,14 @@ class SettingsActivity : ScaledActivity() {
         status.dpfGrams?.let { lines.add("DPF: ${it} g" + if (status.dpfRegen) " · 재생 중" else "") }
         status.torqueNm?.let { lines.add("토크: ${it} Nm") }
         if (status.message.isNotBlank()) lines.add(status.message)
+        // v5.24: the 올인원's own four values, always on one line — the answer the car's drive
+        // will be judged by when the vLinker has nothing to say.
+        lines.add(McuLiveClient.state.statusLine())
         binding.tvObdStatus.text = lines.joinToString("\n")
-        hud?.setReading(if (settings.obdHud) status.toHudReading() else HudReading())
+        hud?.setReading(
+            if (settings.obdHud) lastObdStatus.toHudReading().withMcu(McuLiveClient.state)
+            else HudReading()
+        )
     }
 
     /**

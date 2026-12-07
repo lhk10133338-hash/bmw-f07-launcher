@@ -1,5 +1,9 @@
 package com.hyteck.bmwf07launcher.ui
 
+import com.hyteck.bmwf07launcher.mcu.McuLiveClient
+import com.hyteck.bmwf07launcher.mcu.McuLiveState
+import com.hyteck.bmwf07launcher.mcu.gearWithReverse
+import com.hyteck.bmwf07launcher.mcu.hybridSpeed
 import com.hyteck.bmwf07launcher.obd.ObdStatus
 import com.hyteck.bmwf07launcher.obd.TpmsReading
 
@@ -37,8 +41,52 @@ data class HudReading(
     /** 엔진 회전수 (`010C`). */
     val rpm: Int? = null,
     /** v5.5 — 네 바퀴의 RDC 공기압·온도. 미수신이면 빈 값 (카드는 `-- bar`). */
-    val tpms: TpmsReading = TpmsReading()
+    val tpms: TpmsReading = TpmsReading(),
+    /**
+     * v5.24 — true while the 올인원 answered: the home card's own line then prints
+     * [volumeText] and the signals beside the OBD badge. When it is false the card is exactly the
+     * v5.23 one, so a car without the unit (or a unit that refused the bind) loses nothing.
+     */
+    val mcuLive: Boolean = false,
+    /** `VOL 28/30`, `MUTE`, or null — the unit's own volume (v5.24). */
+    val volumeText: String? = null,
+    val turnLeft: Boolean = false,
+    val turnRight: Boolean = false,
+    val hazard: Boolean = false,
+    val doorOpen: Boolean = false
+) {
+    /**
+     * True when the vLinker has answered anything at all — the OBD suffix of the telemetry card's
+     * line. v5.24 needs it because the reading may now carry the unit's values with no OBD data at
+     * all, and `reading == HudReading()` would then claim a connected adapter.
+     */
+    val hasObdData: Boolean
+        get() = battery != null || coolant != null || oil != null || atf != null ||
+            boostBar != null || dpfGrams != null || econKmL != null || fuelPct != null ||
+            rpm != null || tpms != TpmsReading()
+}
+
+/**
+ * v5.24 — this reading with the 올인원's live values folded in.
+ *
+ * The speed is the hybrid the brief asks for: the unit's `GetSpeed` while it moves, the vLinker's
+ * while the unit answers `0` (parked, or its CAN link asleep). The gear turns `R` the moment
+ * `isBackCar == 1`, so the reverse is on the screen before the adapter has read a single frame.
+ * The rest travels beside the OBD values, for the cards that print them.
+ */
+internal fun HudReading.withMcu(mcu: McuLiveState): HudReading = copy(
+    speedKph = hybridSpeed(mcu.speed, speedKph),
+    gear = gearWithReverse(gear, mcu.backCar),
+    mcuLive = mcu.connected,
+    volumeText = mcu.volumeText,
+    turnLeft = mcu.leftTurn && mcu.connected,
+    turnRight = mcu.rightTurn && mcu.connected,
+    hazard = mcu.hazard && mcu.connected,
+    doorOpen = mcu.doorOpen && mcu.connected
 )
+
+/** The launcher's current reading: the last OBD snapshot with [McuLiveClient]'s state folded in. */
+internal fun HudReading.withMcu(): HudReading = withMcu(McuLiveClient.state)
 
 /**
  * What the OBD session reports, as the bar wants it.
