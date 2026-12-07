@@ -486,6 +486,64 @@ class PreviewRenderTest {
                     reason = "SecurityException: not exported from uid 1000", ms = 3
                 )
             ),
+            aidl = listOf(
+                com.hyteck.bmwf07launcher.mcu.McuAidlInterface(
+                    name = "com.ts.tsspeechlib.car.ITsSpeechCar",
+                    pkg = "com.ts.MainUI",
+                    methods = listOf(
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getCarSpeed", "int", transaction = 1),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getCarRpm", "int", transaction = 2),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getGearPos", "int", transaction = 3),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getGearName", "java.lang.String", transaction = 4),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getFuelLevel", "int", transaction = 5),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getOilTemp", "int", transaction = 6),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getCoolantTemp", "int", transaction = 7),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("isCarOn", "boolean", transaction = 8),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("isDoorOpen", "boolean", listOf("int"), 9),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("isTpmsWarning", "boolean", transaction = 10),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getVoltage", "int", transaction = 11),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getOutsideTemp", "int", transaction = 12),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("setCarInfo", "void", listOf("int"), 13),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("sendCmd", "void", listOf("java.lang.String"), 14)
+                    ),
+                    stub = true,
+                    proxy = true
+                ),
+                com.hyteck.bmwf07launcher.mcu.McuAidlInterface(
+                    name = "com.ts.tsspeechlib.ITsSpeech",
+                    pkg = "com.ts.MainUI",
+                    methods = listOf(
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("isSpeaking", "boolean", transaction = 1),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getVolume", "int", transaction = 2),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("setVolume", "void", listOf("int"), 3)
+                    ),
+                    stub = true,
+                    proxy = true
+                ),
+                com.hyteck.bmwf07launcher.mcu.McuAidlInterface(
+                    name = "com.ts.tsspeechlib.bt.ITsSpeechBt",
+                    pkg = "com.ts.MainUI",
+                    methods = listOf(
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("isConnected", "boolean", transaction = 1),
+                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getDeviceName", "java.lang.String", transaction = 2)
+                    ),
+                    stub = true,
+                    proxy = true
+                )
+            ),
+            calls = listOf(
+                com.hyteck.bmwf07launcher.mcu.McuCall("getCarSpeed():int", 1, "0", ok = true, ms = 4),
+                com.hyteck.bmwf07launcher.mcu.McuCall("getCarRpm():int", 2, "0", ok = true, ms = 3),
+                com.hyteck.bmwf07launcher.mcu.McuCall("getGearPos():int", 3, "3", ok = true, ms = 3),
+                com.hyteck.bmwf07launcher.mcu.McuCall("getGearName():String", 4, "\"D3\"", ok = true, ms = 3),
+                com.hyteck.bmwf07launcher.mcu.McuCall("getFuelLevel():int", 5, "62", ok = true, ms = 4),
+                com.hyteck.bmwf07launcher.mcu.McuCall("getOilTemp():int", 6, "98", ok = true, ms = 3),
+                com.hyteck.bmwf07launcher.mcu.McuCall("getCoolantTemp():int", 7, "92", ok = true, ms = 3),
+                com.hyteck.bmwf07launcher.mcu.McuCall("isCarOn():boolean", 8, "true", ok = true, ms = 3),
+                com.hyteck.bmwf07launcher.mcu.McuCall(
+                    "isTpmsWarning():boolean", 10, "", ok = false, ms = 500, note = "500ms 무응답"
+                )
+            ),
             dex = mapOf(
                 "com.ts.MainUI" to listOf(
                     "com.ts.can.bmw.zmyt.CanBmwActivity",
@@ -551,7 +609,7 @@ class PreviewRenderTest {
         binding.tvObdLog.text = (1..9).joinToString("\n") { line ->
             "21:2$line:07  MCU 바인더 ts.MainUI → com.ts.can.ICanBus"
         }
-        binding.tvVersion.text = "BMW MN-Launcher v5.21 · 2560×720 / Android 14"
+        binding.tvVersion.text = "BMW MN-Launcher v5.22 · 2560×720 / Android 14"
 
         // The unit's own width: the block's 140-character lines have to fit without wrapping.
         val width = 2560
@@ -612,7 +670,7 @@ class PreviewRenderTest {
         canvas.translate(0f, -boxTop.toFloat())
         binding.root.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher-v5.21-Settings-OBD.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher-v5.22-Settings-OBD.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }

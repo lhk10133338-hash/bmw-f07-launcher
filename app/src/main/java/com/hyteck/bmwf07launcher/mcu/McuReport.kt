@@ -5,11 +5,13 @@ import java.util.Locale
 /**
  * v5.21 (2026-12-07) — what the `올인원 MCU 탐지` press read, and how it is written down.
  *
- * v5.21 answers one question with one box: may an outside app bind the unit's own services and read
- * the car from them? The evidence is three `bindService` attempts (success + descriptor, or the
- * refusal's reason) and the AIDL surface `com.ts.car.client` and `com.ts.MainUI` carry in their DEX.
- * Those three sections sit at the top of the pinned box, above the v5.20 report, so a single
- * photograph carries the answer; the whole report still goes to the Download file.
+ * v5.22 answers the question v5.21 opened: the unit's `TsCarService` binds in 36 ms and reports
+ * `com.ts.tsspeechlib.car.ITsSpeechCar`, so what is behind that binder? [McuAidl] reads the
+ * interface's every method out of the vendor's DEX (with the `TRANSACTION_` number each one is
+ * called by) and then calls the strictly read-only ones once. The box therefore leads with that
+ * method list and the values it returned — ① and ② — before the v5.21 evidence (the other AIDL
+ * surfaces, `com.ts.car.client`'s components, MainUI's own AIDL, the bind results) and the v5.20
+ * report below it.
  *
  * The unit is a **Topway** one (`com.ts.MainUI`, `G6BMW.230707(W)`, `YX-BMW-GD-2(TS:176,0)`), and
  * the car's own CAN software inside it names its BMW path `com.ts.can.bmw.zmyt.CanBm…`. The v5.19
@@ -18,7 +20,7 @@ import java.util.Locale
  * lines with AOSP statistics services and Android's touch constants. v5.20 keeps the same read-only
  * probe and fixes only what is written down: noise is filtered where it is matched, DEX strings are
  * ranked (the BMW CAN path first, then `content://` URIs and `Can*` classes, then the rest), and the
- * box is allowed 28 lines of 140 characters so nothing that matters is cut.
+ * box is allowed enough lines that nothing that matters is cut.
  *
  * Nothing here touches Android: the classes are plain data and the formatting is plain Kotlin, so
  * the whole block can be checked without a head unit (see `McuProbeTest`). [McuProbe] beside it is
@@ -100,6 +102,78 @@ internal data class McuBind(
 }
 
 /**
+ * v5.22 — one method of the unit's own AIDL interface, as its DEX declares it.
+ *
+ * [transaction] is the number the matching `$Stub` keeps in `TRANSACTION_<name>`, which is the code
+ * a `transact` call has to carry; without it the method is known by name only.
+ */
+internal data class McuAidlMethod(
+    val name: String,
+    val ret: String,
+    val params: List<String> = emptyList(),
+    val transaction: Int? = null
+) {
+    /** `getCarSpeed():int`, `isDoorOpen(int):boolean` — parameters and return type as declared. */
+    val signature: String
+        get() = name + "(" + params.joinToString(",") { McuAidl.short(it) } + "):" +
+            McuAidl.short(ret)
+
+    /** True only for a method this probe may call (see [McuAidl.isReadOnly]). */
+    val readOnly: Boolean
+        get() = McuAidl.isReadOnly(name, ret, params)
+
+    /** `1 getCarSpeed():int` — the transaction number first, `?` when the stub did not say. */
+    val display: String
+        get() = (transaction?.toString() ?: "?") + " " + signature
+}
+
+/**
+ * v5.22 — one AIDL interface the unit's APK carries: its methods, and whether the compiler's
+ * `$Stub`/`$Stub$Proxy` were in the same DEX (which is what proves it is a real AIDL and not a
+ * class that merely starts with `I`).
+ */
+internal data class McuAidlInterface(
+    /** The interface as the DEX names it: `com.ts.tsspeechlib.car.ITsSpeechCar`. */
+    val name: String,
+    /** The package whose APK it was read from. */
+    val pkg: String = "",
+    val methods: List<McuAidlMethod> = emptyList(),
+    val stub: Boolean = false,
+    val proxy: Boolean = false,
+    /** Why the interface carries no methods, when it carries none. */
+    val note: String? = null
+) {
+    /** `ITsSpeechCar` — the half the box can afford to print. */
+    val simple: String get() = name.substringAfterLast('.')
+
+    /** The methods this probe is allowed to call. */
+    val readOnly: List<McuAidlMethod> get() = methods.filter { it.readOnly }
+
+    /** The methods whose `TRANSACTION_` constant the stub carried. */
+    val numbered: List<McuAidlMethod> get() = methods.filter { it.transaction != null }
+}
+
+/**
+ * v5.22 — one read-only binder call and what came back.
+ *
+ * [method] is the signature, [code] the transaction number it was sent as, [value] the reply as a
+ * string. A refused or unanswered call keeps its [note] instead (`값 없음`, `500ms 무응답`, the
+ * service's own exception message), because "the unit would not answer" is an answer too.
+ */
+internal data class McuCall(
+    val method: String,
+    val code: Int,
+    val value: String = "",
+    val ok: Boolean = false,
+    val ms: Long = 0L,
+    val note: String? = null
+) {
+    /** `getCarSpeed():int=0` / `getCarSpeed():int(실패: 500ms 무응답)` — one item in the box. */
+    val display: String
+        get() = if (ok) "$method=$value" else "$method(실패: ${note ?: "-"})"
+}
+
+/**
  * v5.21 — what one package's DEX says about its **AIDL surface** and its **vehicle-data API**.
  *
  * `com.ts.car.client` is the unit's own client for the MCU software, so its DEX carries the interface
@@ -174,6 +248,14 @@ internal data class McuReport(
     val dexNote: Map<String, String> = emptyMap(),
     /** Package name → its AIDL surface and vehicle-data API, from the same DEX walk (v5.21). */
     val profiles: Map<String, McuProfile> = emptyMap(),
+    /** v5.22: the unit's AIDL interfaces, read from its DEX as classes — `ITsSpeechCar` first. */
+    val aidl: List<McuAidlInterface> = emptyList(),
+    /** v5.22: why no AIDL interface was read, when none was. */
+    val aidlNote: String? = null,
+    /** v5.22: what the read-only getters of the bound interface returned. */
+    val calls: List<McuCall> = emptyList(),
+    /** v5.22: why no getter was called (no bind, a descriptor mismatch, nothing read-only…). */
+    val callNote: String? = null,
     /** The `bindService` attempts, one per service the brief named (v5.21). */
     val binds: List<McuBind> = emptyList(),
     /** Why no bind was attempted, when none was. */
@@ -208,9 +290,10 @@ internal data class McuReport(
             if (binds.isEmpty()) return bindNote ?: "바인딩 시도 없음"
             val ok = binds.filter { it.bound }
             if (ok.isNotEmpty()) {
+                val answered = calls.count { it.ok }
                 return "가능 — " + ok.joinToString(", ") {
                     "${it.cls.substringAfterLast('.')}(${it.descriptor ?: "-"})"
-                }
+                } + if (calls.isEmpty()) "" else " · 실값 $answered/${calls.size}"
             }
             val aidl = profiles[McuProbeText.CAR_CLIENT]?.aidl.orEmpty()
             return if (aidl.isNotEmpty()) {
@@ -249,10 +332,20 @@ internal object McuProbeText {
      * sit above everything else and must not be clipped, so the block below them got longer rather
      * than being cut. The answer itself is inside the first 16 lines, i.e. one photograph.
      */
-    const val MAX_SUMMARY_LINES = 38
+    const val MAX_SUMMARY_LINES = 50
 
     /** How many DEX hints one package names in the box (the full list goes to the log/file). */
     const val MAX_HINTS = 30
+
+    /**
+     * v5.22: how many lines `ITsSpeechCar`'s method list may take. Six lines of 140 characters hold
+     * about forty `1 getCarSpeed():int` items, which is every method this unit's interface has;
+     * whatever does not fit is counted (`…외 N개`) and all of it is in the saved file.
+     */
+    const val MAX_AIDL_METHOD_LINES = 6
+
+    /** v5.22: how many lines the values read from those methods may take. */
+    const val MAX_CALL_LINES = 3
 
     /** How many AIDL names / vehicle API names / action strings one package keeps (v5.21). */
     const val MAX_AIDL = 40
@@ -731,22 +824,33 @@ internal object McuProbeText {
         box.add(head.toString())
         box.add(
             "수: 바인더 ${report.binder.size} · 패키지 ${report.packages.size} · " +
-                "등록 액션 ${report.actions.size} · 방송 ${report.received.size}종 · " +
-                "로그 ${report.log.size}"
+                "AIDL ${report.aidl.size} · 등록 액션 ${report.actions.size} · " +
+                "방송 ${report.received.size}종 · 로그 ${report.log.size}"
         )
 
         // v5.21 — the answer first. "이게 될까?" is answered by the bind attempts, and the verdict
         // line says it in one sentence before any of the evidence below.
         box.addAll(chunk("판정: " + report.verdict, maxLines = 2))
 
-        // ① com.ts.car.client: its components, then what its DEX names — AIDL, actions, the
-        //    vehicle-data methods. This is the page the button was pressed for.
-        box.addAll(carClientLines(report, 10))
+        // v5.22 ① — the interface the user asked for, every method with its return type and the
+        // number of its TRANSACTION constant. It sits above everything else: this is the list the
+        // next press (and the next version) is built on.
+        box.addAll(aidlLines(report))
 
-        // ② com.ts.MainUI's own AIDL and Can* classes, which are the interface behind it.
+        // v5.22 ② — what those getters actually answered on the bound binder.
+        box.addAll(callLines(report))
+
+        // v5.22 ③ — the other AIDL surfaces the two APKs carry beside it.
+        box.addAll(otherAidlLines(report))
+
+        // ④ com.ts.car.client: its components, then what its DEX names — AIDL, actions, the
+        //    vehicle-data methods. This is the page the button was pressed for.
+        box.addAll(carClientLines(report, 6))
+
+        // ⑤ com.ts.MainUI's own AIDL and Can* classes, which are the interface behind it.
         box.addAll(mainUiLines(report, 2))
 
-        // ③ the three bind attempts, one line each: success + descriptor, or the refusal's reason.
+        // ⑥ the bind attempts, one line each: success + descriptor, or the refusal's reason.
         box.addAll(bindLines(report))
 
         // The v5.20 report follows, tightened a little while the three sections above are present so
@@ -800,6 +904,29 @@ internal object McuProbeText {
         if (report.binds.isNotEmpty() || report.bindNote != null) {
             out.add("MCU 판정 ${report.verdict}")
         }
+        for (iface in report.aidl) {
+            out.add(
+                "MCU AIDL ${iface.name} · 메서드 ${iface.methods.size} · " +
+                    "TRANSACTION ${iface.numbered.size} · ${iface.pkg}" +
+                    (if (iface.proxy) " · Stub·Proxy" else if (iface.stub) " · Stub" else "")
+            )
+            for (method in iface.methods) {
+                out.add(
+                    "MCU AIDL ${iface.name} " +
+                        (method.transaction?.let { "code=$it" } ?: "code=? ") + " " +
+                        method.signature + (if (method.readOnly) " 읽기전용" else "")
+                )
+            }
+            iface.note?.let { out.add("MCU AIDL 메모 ${iface.name}: $it") }
+        }
+        report.aidlNote?.let { out.add("MCU AIDL 없음: $it") }
+        for (call in report.calls) {
+            out.add(
+                "MCU 실값 ${call.method} = " + (if (call.ok) call.value else "실패(" + (call.note ?: "") + ")") +
+                    " · code ${call.code} · ${call.ms}ms"
+            )
+        }
+        report.callNote?.let { out.add("MCU 실값 없음: $it") }
         for (bind in report.binds) {
             out.add("MCU 바인딩 ${bind.cls} · ${bind.verdict} · ${bind.ms}ms")
         }
@@ -847,6 +974,83 @@ internal object McuProbeText {
         return out
     }
 
+    /**
+     * v5.22 ① — `ITsSpeechCar`'s every method, the transaction number first.
+     *
+     * This is the list the press exists for: the interface bound in 36 ms, with each method's name,
+     * its parameters, its return type and the number its `TRANSACTION_` constant folded to. Six lines
+     * hold it all for a 40-method interface; whatever is left over is counted on the last line and
+     * written in full to the saved file, so nothing is lost by being shortened here.
+     */
+    private fun aidlLines(report: McuReport): List<String> {
+        val primary = report.aidl.firstOrNull()
+        if (primary == null) {
+            val why = report.aidlNote ?: "DEX에서 AIDL 인터페이스를 읽지 못함"
+            return listOf(clip("① “ITsSpeechCar” 없음: $why"))
+        }
+        val out = ArrayList<String>()
+        out.add(
+            clip(
+                "① ${primary.simple} · ${primary.name} · 메서드 ${primary.methods.size} · " +
+                    "TRANSACTION ${primary.numbered.size} · " +
+                    (if (primary.proxy) "Stub·Proxy" else if (primary.stub) "Stub" else "인터페이스만")
+            )
+        )
+        if (primary.name != McuAidl.PRIMARY) {
+            out.add(clip("  ※ ${McuAidl.PRIMARY} 는 DEX에 없음"))
+        }
+        if (primary.methods.isEmpty()) {
+            out.add(clip("  " + (primary.note ?: "메서드 없음")))
+            return out
+        }
+        out.addAll(
+            wrap("  ", primary.methods.map { it.display }, maxLines = MAX_AIDL_METHOD_LINES)
+        )
+        val readOnly = primary.readOnly
+        if (readOnly.isEmpty()) {
+            out.add("  읽기전용 getter 없음 (인자 0·단순 반환형만 호출)")
+        } else {
+            out.add(
+                clip(
+                    "  읽기전용 ${readOnly.size}개: " +
+                        readOnly.take(6).joinToString(", ") { it.name } +
+                        if (readOnly.size > 6) " …" else ""
+                )
+            )
+        }
+        return out
+    }
+
+    /**
+     * v5.22 ② — what the read-only getters answered.
+     *
+     * A refused or unanswered call keeps its reason here (`500ms 무응답`, the service's own exception
+     * message), because that is the next version's question; only the value is elided.
+     */
+    private fun callLines(report: McuReport): List<String> {
+        if (report.calls.isEmpty()) {
+            return listOf(clip("② 실값: " + (report.callNote ?: "호출 없음")))
+        }
+        val ok = report.calls.count { it.ok }
+        val out = ArrayList<String>()
+        out.add(
+            clip(
+                "② 실값 $ok/${report.calls.size}개" +
+                    (report.callNote?.let { " · $it" } ?: "")
+            )
+        )
+        out.addAll(wrap("  ", report.calls.map { it.display }, maxLines = MAX_CALL_LINES))
+        return out
+    }
+
+    /** v5.22 ③ — the other AIDL interfaces the same two APKs carry, by method count. */
+    private fun otherAidlLines(report: McuReport): List<String> {
+        val rest = report.aidl.drop(1)
+        if (rest.isEmpty()) return emptyList()
+        val items = rest.map { iface -> "${iface.simple}(${iface.methods.size})" }
+        return wrap("③ 다른 AIDL ${rest.size}: ", items, maxLines = 1)
+    }
+
     private fun binderItems(report: McuReport): List<String> {
         if (report.binder.isEmpty()) {
             return listOf(report.binderNote?.let { "없음 ($it)" } ?: "없음")
@@ -857,7 +1061,7 @@ internal object McuProbeText {
     }
 
     /**
-     * v5.21 ① — `com.ts.car.client`: its components first (`서비스 2·리시버 1·액티비티 3`), then what
+     * v5.21 ④ — `com.ts.car.client`: its components first (`서비스 2·리시버 1·액티비티 3`), then what
      * its DEX names — the AIDL surface, the vehicle-data methods and the actions it listens for.
      *
      * This is the section the box exists for this time: the package was in the v5.20 list but was the
@@ -871,10 +1075,10 @@ internal object McuProbeText {
         val note = report.dexNote[CAR_CLIENT]
         if (pkg == null && profile == null) {
             val why = note ?: "패키지 목록에 없음 (설치 안 됨·조회 거부)"
-            return listOf(clip("① car.client $CAR_CLIENT · $why"))
+            return listOf(clip("④ car.client $CAR_CLIENT · $why"))
         }
         val out = ArrayList<String>()
-        out.add(clip("① $CAR_CLIENT · " + (pkg?.counts ?: "컴포넌트 조회 안 됨")))
+        out.add(clip("④ $CAR_CLIENT · " + (pkg?.counts ?: "컴포넌트 조회 안 됨")))
         if (pkg != null && pkg.services.isNotEmpty() && out.size < budget) {
             out.addAll(
                 wrap(
@@ -939,7 +1143,7 @@ internal object McuProbeText {
     }
 
     /**
-     * v5.21 ② — `com.ts.MainUI`'s own AIDL and the CAN classes behind its services.
+     * v5.21 ⑤ — `com.ts.MainUI`'s own AIDL and the CAN classes behind its services.
      *
      * The services are declared in its manifest and were already named by v5.20; what was missing is
      * the interface a client would compile against (`…ITsCarService$Stub`) and the CAN class path
@@ -963,7 +1167,7 @@ internal object McuProbeText {
         if (aidl.isEmpty() && can.isEmpty()) return emptyList()
         val out = ArrayList<String>()
         if (aidl.isNotEmpty() && out.size < budget) {
-            out.addAll(wrap("② MainUI AIDL(${aidl.size}): ", aidl, minOf(1, budget - out.size)))
+            out.addAll(wrap("⑤ MainUI AIDL(${aidl.size}): ", aidl, minOf(1, budget - out.size)))
         }
         if (can.isNotEmpty() && out.size < budget) {
             out.addAll(wrap("   CAN 클래스: ", can, minOf(1, budget - out.size)))
@@ -972,16 +1176,16 @@ internal object McuProbeText {
     }
 
     /**
-     * v5.21 ③ — the three bind attempts, one line each: the service, whether it connected, and the
+     * v5.21 ⑥ — the bind attempts, one line each: the service, whether it connected, and the
      * binder's descriptor or the reason it did not. This is the line the user reads to get his answer.
      */
     private fun bindLines(report: McuReport): List<String> {
         if (report.binds.isEmpty()) {
-            return listOf(clip("③ 바인딩: " + (report.bindNote ?: "시도 안 함")))
+            return listOf(clip("⑥ 바인딩: " + (report.bindNote ?: "시도 안 함")))
         }
         val ok = report.binds.count { it.bound }
         val out = ArrayList<String>()
-        out.add("③ 바인딩 ${report.binds.size}: 성공 $ok · 거부 ${report.binds.size - ok}")
+        out.add("⑥ 바인딩 ${report.binds.size}: 성공 $ok · 거부 ${report.binds.size - ok}")
         for (bind in report.binds) {
             out.add(clip("  ${bind.cls.substringAfterLast('.')} · ${bind.verdict} · ${bind.ms}ms"))
         }

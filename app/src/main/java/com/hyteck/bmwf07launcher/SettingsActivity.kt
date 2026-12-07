@@ -1140,7 +1140,7 @@ class SettingsActivity : ScaledActivity() {
                 toast("올인원 MCU 탐지를 중지합니다")
             } else {
                 McuProbe.start(this)
-                toast("올인원 MCU 탐지 시작 · 10~25초 뒤 고정 박스에 남깁니다")
+                toast("올인원 MCU 탐지 시작 · 12~30초 뒤 고정 박스에 남깁니다")
             }
             binding.tvDidScanResult.text = didScanResultText()
         }

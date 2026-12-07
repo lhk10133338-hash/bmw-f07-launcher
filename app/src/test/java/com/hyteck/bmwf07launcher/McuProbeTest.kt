@@ -1,8 +1,12 @@
 package com.hyteck.bmwf07launcher
 
 import com.hyteck.bmwf07launcher.mcu.DexStrings
+import com.hyteck.bmwf07launcher.mcu.McuAidl
+import com.hyteck.bmwf07launcher.mcu.McuAidlInterface
+import com.hyteck.bmwf07launcher.mcu.McuAidlMethod
 import com.hyteck.bmwf07launcher.mcu.McuBind
 import com.hyteck.bmwf07launcher.mcu.McuBinder
+import com.hyteck.bmwf07launcher.mcu.McuCall
 import com.hyteck.bmwf07launcher.mcu.McuFile
 import com.hyteck.bmwf07launcher.mcu.McuHeard
 import com.hyteck.bmwf07launcher.mcu.McuPackage
@@ -268,7 +272,10 @@ class McuProbeTest {
         assertTrue(text.contains("패키지: 이름이 맞는 패키지 없음"))
         assertTrue(text.contains("로그: logcat 권한 없음"))
         assertTrue(text.contains("※ 표준 UID 설치"))
-        assertTrue("no empty DEX section is invented", !text.contains("DEX"))
+        assertTrue(
+            "no empty DEX hint section is invented",
+            !text.contains("★ BMW CAN") && !text.contains("DEX com.ts")
+        )
     }
 
     @Test
@@ -435,7 +442,7 @@ class McuProbeTest {
 
     // ------------------------------------------------- the v5.21 block
 
-    /** The three judgement sections sit above the v5.20 report, and none of them is cut. */
+    /** The v5.22 answer sits above the rest, and none of it is cut. */
     @Test
     fun theAnswerIsTheFirstThingInTheBox() {
         val report = verdictReport()
@@ -447,29 +454,107 @@ class McuProbeTest {
         }
         assertTrue(
             "the verdict is the first sentence",
-            text.contains("판정: 가능 — TsCarService(com.ts.tsspeechlib.car.ITsCarService)")
+            text.contains("판정: 가능 — TsCarService(com.ts.tsspeechlib.car.ITsSpeechCar)")
         )
-        // ① com.ts.car.client, its components and its DEX core
-        assertTrue(text.contains("① com.ts.car.client · 서비스 2·제공자 0·리시버 1·액션 1·액티비티 2"))
+        // v5.22 ① the interface's methods, each with the number it is called by
+        assertTrue(
+            "the interface heads the box: $text",
+            text.contains("① ITsSpeechCar · com.ts.tsspeechlib.car.ITsSpeechCar · 메서드 4 · TRANSACTION 4")
+        )
+        assertTrue(text.contains("1 getCarSpeed():int"))
+        assertTrue(text.contains("4 getGearName():String"))
+        // v5.22 ② what those getters answered
+        assertTrue(text.contains("② 실값 3/4개"))
+        assertTrue(text.contains("getCarSpeed():int=118"))
+        assertTrue(text.contains("getGearName():String=\"D5\""))
+        assertTrue("a refused call keeps its reason", text.contains("getCarRpm():int(실패: 500ms 무응답)"))
+        // v5.22 ③ the other interfaces
+        assertTrue(text.contains("③ 다른 AIDL 1: ITsSpeech(3)"))
+        // ④ com.ts.car.client, its components and its DEX core
+        assertTrue(text.contains("④ com.ts.car.client · 서비스 2·제공자 0·리시버 1·액션 1·액티비티 2"))
         assertTrue(text.contains("액티비티: .car.client.CarMainActivity"))
         assertTrue(text.contains("AIDL(2): com.ts.tsspeechlib.car.ITsCarService\$Stub"))
-        assertTrue(text.contains("차량API(" ) && text.contains("getSpeed"))
-        // ② MainUI's AIDL and its CAN class
-        assertTrue(text.contains("② MainUI AIDL(1): com.ts.can.ICanBus\$Stub"))
-        assertTrue(text.contains("CAN 클래스: " ) && text.contains("com.ts.can.bmw.zmyt.CanBmwActivity"))
-        // ③ one line per bind attempt, with the descriptor or the reason
-        assertTrue(text.contains("③ 바인딩 3: 성공 1 · 거부 2"))
-        assertTrue(text.contains("TsCarService · 성공 com.ts.tsspeechlib.car.ITsCarService"))
+        assertTrue(text.contains("차량API(") && text.contains("getSpeed"))
+        // ⑤ MainUI's AIDL and its CAN class
+        assertTrue(text.contains("⑤ MainUI AIDL(1): com.ts.can.ICanBus\$Stub"))
+        assertTrue(text.contains("CAN 클래스: ") && text.contains("com.ts.can.bmw.zmyt.CanBmwActivity"))
+        // ⑥ one line per bind attempt, with the descriptor or the reason
+        assertTrue(text.contains("⑥ 바인딩 3: 성공 1 · 거부 2"))
+        assertTrue(text.contains("TsCarService · 성공 com.ts.tsspeechlib.car.ITsSpeechCar"))
         assertTrue(text.contains("CanDataLogService · 거부 SecurityException: not exported from uid 1000"))
         assertTrue(text.contains("MainService · 거부 bindService=false"))
-        // The order is the brief's: the answer, then car.client, MainUI, the binds, then the rest.
-        val roles = listOf("판정:", "① com.ts.car.client", "② MainUI AIDL", "③ 바인딩", "바인더:")
+        // The order is the brief's: the interface and its values first, then the rest.
+        val roles = listOf(
+            "판정:", "① ITsSpeechCar", "② 실값", "③ 다른 AIDL", "④ com.ts.car.client",
+            "⑤ MainUI AIDL", "⑥ 바인딩", "바인더:"
+        )
         for (index in 1 until roles.size) {
             assertTrue(
                 "\"${roles[index - 1]}\" must come before \"${roles[index]}\"",
                 text.indexOf(roles[index - 1]) < text.indexOf(roles[index])
             )
         }
+    }
+
+    /** A twelve-method interface survives the box: the last method is named, not counted away. */
+    @Test
+    fun everyMethodOfTheInterfaceIsNamedInTheBox() {
+        val methods = listOf(
+            "getCarSpeed" to "int", "getCarRpm" to "int", "getGearPos" to "int",
+            "getGearName" to "java.lang.String", "getFuelLevel" to "int", "getOilTemp" to "int",
+            "isCarOn" to "boolean", "isDoorOpen" to "boolean", "setCarInfo" to "void",
+            "sendCmd" to "void", "getRawData" to "byte[]", "getSpeed" to "int"
+        ).mapIndexed { index, (name, ret) ->
+            McuAidlMethod(
+                name = name,
+                ret = ret,
+                params = when (name) {
+                    "isDoorOpen", "getSpeed" -> listOf("int")
+                    "sendCmd" -> listOf("java.lang.String")
+                    else -> emptyList()
+                },
+                transaction = index + 1
+            )
+        }
+        val text = McuProbeText.summary(
+            McuReport(
+                aidl = listOf(
+                    McuAidlInterface(
+                        name = "com.ts.tsspeechlib.car.ITsSpeechCar",
+                        pkg = "com.ts.MainUI",
+                        methods = methods,
+                        stub = true,
+                        proxy = true
+                    )
+                ),
+                seconds = 4.0,
+                at = "17:05"
+            )
+        )
+        for (method in methods) {
+            assertTrue(
+                "\"${method.name}\" must be in the box: $text",
+                text.contains("${method.transaction} ${method.name}(")
+            )
+        }
+        for (line in text.split("\n")) {
+            assertTrue("\"$line\" must stay inside ${McuProbeText.MAX_LINE} characters", line.length <= McuProbeText.MAX_LINE)
+        }
+    }
+
+    @Test
+    fun aMissingInterfaceSaysWhyInsteadOfGoingBlank() {
+        val text = McuProbeText.summary(
+            McuReport(
+                aidlNote = "APK를 읽지 못해 메서드를 알 수 없음",
+                callNote = "연결된 바인더 없음 → 실값 호출 생략",
+                seconds = 2.0,
+                at = "17:05"
+            )
+        )
+        assertTrue(text.contains("① “ITsSpeechCar” 없음: APK를 읽지 못해 메서드를 알 수 없음"))
+        assertTrue(text.contains("② 실값: 연결된 바인더 없음 → 실값 호출 생략"))
+        assertFalse("no empty ③ section is invented", text.contains("③ 다른 AIDL"))
     }
 
     @Test
@@ -500,7 +585,7 @@ class McuProbeTest {
         val absent = McuProbeText.summary(McuReport(seconds = 4.0, at = "16:02"))
         assertTrue(
             "a missing package is named, not left blank: $absent",
-            absent.contains("① car.client com.ts.car.client · 패키지 목록에 없음")
+            absent.contains("④ car.client com.ts.car.client · 패키지 목록에 없음")
         )
         val unreadable = McuProbeText.summary(
             McuReport(
@@ -579,7 +664,7 @@ class McuProbeTest {
         binds = listOf(
             McuBind(
                 "com.ts.tsspeechlib.car.TsCarService", true,
-                "com.ts.tsspeechlib.car.ITsCarService", null, 41
+                McuAidl.PRIMARY, null, 41
             ),
             McuBind(
                 "com.ts.can.CanDataLogService", false,
@@ -589,6 +674,37 @@ class McuProbeTest {
                 "com.ts.MainUI.MainService", false,
                 reason = "bindService=false (서비스 없음·비공개)", ms = 2
             )
+        ),
+        aidl = listOf(
+            McuAidlInterface(
+                name = McuAidl.PRIMARY,
+                pkg = McuProbeText.MAIN_UI,
+                methods = listOf(
+                    McuAidlMethod("getCarSpeed", "int", transaction = 1),
+                    McuAidlMethod("getCarRpm", "int", transaction = 2),
+                    McuAidlMethod("getGearPos", "int", transaction = 3),
+                    McuAidlMethod("getGearName", "java.lang.String", transaction = 4)
+                ),
+                stub = true,
+                proxy = true
+            ),
+            McuAidlInterface(
+                name = "com.ts.tsspeechlib.ITsSpeech",
+                pkg = McuProbeText.MAIN_UI,
+                methods = listOf(
+                    McuAidlMethod("isSpeaking", "boolean", transaction = 1),
+                    McuAidlMethod("getVolume", "int", transaction = 2),
+                    McuAidlMethod("setVolume", "void", listOf("int"), 3)
+                ),
+                stub = true,
+                proxy = true
+            )
+        ),
+        calls = listOf(
+            McuCall("getCarSpeed():int", 1, "118", ok = true, ms = 4),
+            McuCall("getCarRpm():int", 2, "", ok = false, ms = 500, note = "500ms 무응답"),
+            McuCall("getGearPos():int", 3, "3", ok = true, ms = 3),
+            McuCall("getGearName():String", 4, "\"D5\"", ok = true, ms = 3)
         ),
         dex = mapOf(McuProbeText.MAIN_UI to listOf("com.ts.can.bmw.zmyt.CanBmwActivity")),
         actions = listOf("ACTION_CAN_LAUNCHER_CMD"),

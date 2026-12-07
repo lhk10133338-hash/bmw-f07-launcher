@@ -18,6 +18,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
@@ -63,8 +64,24 @@ import java.util.zip.ZipFile
  *    is `exported=false` or behind a signature permission, which is a different answer.
  *
  * Binding does start the service it binds to (that is what `BIND_AUTO_CREATE` means), which is why
- * it happens once, on the unit's own known services, and is unbound in the same breath. No method is
- * called on the binder: the descriptor is all that is read.
+ * it happens once, on the unit's own known services, and is unbound in the same breath. In v5.21 no
+ * method was called on the binder: the descriptor was all that was read.
+ *
+ * ## v5.22 — what is behind the binder
+ *
+ * The v5.21 press on the car answered its own question: `TsCarService` bound in 36 ms and handed a
+ * binder whose descriptor is `com.ts.tsspeechlib.car.ITsSpeechCar`, and `com.ts.car.client` carries
+ * the compiler's `$Stub`/`$Stub$Proxy` for it. So this build reads that interface as **classes**
+ * ([DexClasses]) — every method with its parameter and return types, and the number each
+ * `TRANSACTION_` constant folded to — and then, while `TsCarService` is still bound, calls the ones
+ * that are **certainly read-only** ([McuAidl.isReadOnly]: `get…`/`is…`, no parameter, a primitive or
+ * `String` return, and no mutating verb anywhere in the name) through a plain `Parcel` transaction.
+ *
+ * Nothing else is ever called: no `set*`, `open*`, `close*`, `send*`, `cmd*`, `write*`, `control*`,
+ * `reset*` or method that takes an argument. A getter that never answers costs one line and stops the
+ * rest of the walk, so a stuck vendor method cannot hang the press. `TsSpeechService` and
+ * `CarClientService` are bound once as well, their descriptors read and unbound — the brief asks for
+ * their `interfaceDescriptor` only, not a value.
  *
  * Nothing is written except the report itself, nothing is sent, installed or started. A broadcast
  * receiver only listens, and the actions are the ones the vendor's own receivers answer. Every step
@@ -132,13 +149,22 @@ object McuProbe {
     private const val MIN_DEX_BYTES = 0x70
 
     /**
-     * v5.21: the three services the brief asks to bind. Each attempt is opened with
-     * `BIND_AUTO_CREATE`, waited on for at most [BIND_TIMEOUT_MS], and unbound at once.
+     * v5.22: the services the brief asks to bind, each with the package that owns it. The first one
+     * is the interface whose getters are called; the rest are bound for their descriptor alone.
      */
     private val BIND_TARGETS = listOf(
-        "com.ts.tsspeechlib.car.TsCarService",
-        "com.ts.can.CanDataLogService",
-        "com.ts.MainUI.MainService"
+        BindTarget(McuProbeText.MAIN_UI, "com.ts.tsspeechlib.car.TsCarService", readValues = true),
+        BindTarget(McuProbeText.MAIN_UI, "com.ts.can.CanDataLogService", readValues = false),
+        BindTarget(McuProbeText.MAIN_UI, "com.ts.MainUI.MainService", readValues = false),
+        BindTarget(McuProbeText.MAIN_UI, "com.ts.tsspeechlib.TsSpeechService", readValues = false),
+        BindTarget(McuProbeText.CAR_CLIENT, "com.ts.car.client.CarClientService", readValues = false)
+    )
+
+    /** One `bindService` target: the package, the service class, and whether its getters are read. */
+    private data class BindTarget(
+        val pkg: String,
+        val cls: String,
+        val readValues: Boolean
     )
 
     /** How long one bind may take before it is written down as unanswered. */
@@ -190,7 +216,7 @@ object McuProbe {
         }
         cancel = false
         isRunning = true
-        lastSummary = "${McuProbeText.HEAD} · 탐지 중… (car.client DEX 전체·바인딩 3개·방송 3초)"
+        lastSummary = "${McuProbeText.HEAD} · 탐지 중… (ITsSpeechCar 메서드·실값·바인딩 5개·방송 3초)"
         val app = context.applicationContext
         Thread({ run(app) }, "MN-MCU").apply {
             isDaemon = true
@@ -224,6 +250,7 @@ object McuProbe {
             val dex = LinkedHashMap<String, List<String>>()
             val dexNote = LinkedHashMap<String, String>()
             val profiles = LinkedHashMap<String, McuProfile>()
+            val aidl = LinkedHashMap<String, McuAidlInterface>()
             val candidates = LinkedHashSet<String>()
             val canCommands = LinkedHashSet<String>()
             if (!cancel) {
@@ -241,6 +268,12 @@ object McuProbe {
                             if (read.note != null) dexNote[pkg.pkg] = read.note
                             if (!read.profile.isEmpty) profiles[pkg.pkg] = read.profile
                             else read.profile.note?.let { dexNote[pkg.pkg] = it }
+                            // v5.22: the same APK read as classes — the interface's methods and
+                            // their TRANSACTION numbers. Two DEX entries can carry the interface
+                            // and its stub, so a later reading fills in what an earlier one lacked.
+                            for (iface in read.aidl) {
+                                aidl[iface.name] = McuAidl.merge(aidl[iface.name], iface)
+                            }
                             for (action in read.actions) {
                                 if (candidates.size < MAX_CANDIDATES) candidates.add(action)
                             }
@@ -258,15 +291,16 @@ object McuProbe {
                 }
             }
 
-            // ③b v5.21: the only question the user asked — can an outside app bind the unit's own
-            //     services? Read-only: connect, read the descriptor, unbind at once.
-            val binds = if (cancel) {
-                emptyList()
+            // ③b v5.21/v5.22: can an outside app bind the unit's own services, and if so what do
+            //     their read-only getters answer? The binder stays connected only for those calls.
+            val interfaces = aidl.values.sortedWith(compareBy({ McuAidl.rank(it.name) }, { it.name }))
+            val (binds, calls, callNote) = if (cancel) {
+                Triple(emptyList(), emptyList(), "취소됨")
             } else {
-                runCatching { bindProbe(app) }
+                runCatching { bindProbe(app, interfaces) }
                     .getOrElse {
                         notes.add("bindService 시도 실패: ${it.javaClass.simpleName}")
-                        emptyList()
+                        Triple(emptyList(), emptyList(), "바인딩 실패: ${it.javaClass.simpleName}")
                     }
             }
 
@@ -333,6 +367,11 @@ object McuProbe {
             }
 
             val seconds = (SystemClock.elapsedRealtime() - began) / 1000.0
+            val aidlNote = when {
+                interfaces.isNotEmpty() -> null
+                dex.isEmpty() -> "APK를 읽지 못해 메서드를 알 수 없음"
+                else -> "APK의 DEX에 ${McuAidl.PRIMARY} 없음 (\$Stub 있는 com.ts.* 인터페이스 없음)"
+            }
             val base = McuReport(
                 binder = binder,
                 binderNote = binderNote,
@@ -341,6 +380,10 @@ object McuProbe {
                 dex = dex,
                 dexNote = dexNote,
                 profiles = profiles,
+                aidl = interfaces,
+                aidlNote = aidlNote,
+                calls = calls,
+                callNote = callNote,
                 binds = binds,
                 actions = actions.toList(),
                 received = received,
@@ -516,6 +559,7 @@ object McuProbe {
         val aidl = LinkedHashSet<String>()
         val services = LinkedHashSet<String>()
         val api = LinkedHashMap<String, Int>()
+        val interfaces = LinkedHashMap<String, McuAidlInterface>()
         var opened = false
         var skipped = 0
         var walked = 0L
@@ -556,6 +600,13 @@ object McuProbe {
                         if (api.size >= McuProbeText.MAX_API * 2) break
                         api[name] = 1
                     }
+                    // v5.22: the same bytes read as classes — the interface's methods, their
+                    // parameters and return types, and its `TRANSACTION_` numbers.
+                    val found = runCatching { McuAidl.interfaces(bytes, pkg) }
+                        .getOrDefault(emptyList())
+                    for (iface in found) {
+                        interfaces[iface.name] = McuAidl.merge(interfaces[iface.name], iface)
+                    }
                 }
             }
         }
@@ -581,7 +632,7 @@ object McuProbe {
                 else -> "AIDL·차량API 후보 없음"
             }
         )
-        return DexRead(hints, actions.toList(), commands.toList(), profile, note)
+        return DexRead(hints, actions.toList(), commands.toList(), profile, note, interfaces.values.toList())
     }
 
     /** What one APK's DEX gave: hints, actions, CAN commands, the AIDL/API profile, and why not. */
@@ -590,7 +641,9 @@ object McuProbe {
         val actions: List<String> = emptyList(),
         val commands: List<String> = emptyList(),
         val profile: McuProfile = McuProfile(),
-        val note: String? = null
+        val note: String? = null,
+        /** v5.22: the AIDL interfaces read as classes, with their methods and transaction numbers. */
+        val aidl: List<McuAidlInterface> = emptyList()
     )
 
     /**
@@ -620,32 +673,54 @@ object McuProbe {
     // ------------------------------------------------------- ③b bindService
 
     /**
-     * The three bind attempts of the brief, one after another on the probe's own thread.
+     * The bind attempts of the brief, one after another on the probe's own thread.
      *
      * Each one is `bindService(intent, conn, BIND_AUTO_CREATE)` on the application context, waited
      * on for at most [BIND_TIMEOUT_MS], and unbound immediately after — the connection is the
-     * evidence, and the service is left as it was found. A `SecurityException` is the platform's
-     * refusal (not exported, or a permission this UID does not hold) and is written down verbatim,
-     * because the reason is the answer.
+     * evidence, and the service is left as it was found. v5.22 keeps `TsCarService` bound just long
+     * enough to read its read-only getters ([McuAidl.callGetters]) and then unbinds it like the rest.
+     * A `SecurityException` is the platform's refusal (not exported, or a permission this UID does
+     * not hold) and is written down verbatim, because the reason is the answer.
      */
-    private fun bindProbe(app: Context): List<McuBind> {
-        val out = ArrayList<McuBind>()
-        for (cls in BIND_TARGETS) {
+    private fun bindProbe(
+        app: Context,
+        interfaces: List<McuAidlInterface>
+    ): Triple<List<McuBind>, List<McuCall>, String?> {
+        val binds = ArrayList<McuBind>()
+        val calls = ArrayList<McuCall>()
+        var callNote: String? = null
+        for (target in BIND_TARGETS) {
             if (cancel) break
-            out.add(attemptBind(app, McuProbeText.MAIN_UI, cls))
+            val outcome = attemptBind(app, target, interfaces)
+            binds.add(outcome.bind)
+            calls.addAll(outcome.calls)
+            if (callNote == null) callNote = outcome.callNote
         }
-        return out
+        return Triple(binds, calls, callNote)
     }
 
-    private fun attemptBind(app: Context, pkg: String, cls: String): McuBind {
+    /** One bind, the values it gave, and why it gave none. */
+    private data class BindOutcome(
+        val bind: McuBind,
+        val calls: List<McuCall> = emptyList(),
+        val callNote: String? = null
+    )
+
+    private fun attemptBind(
+        app: Context,
+        target: BindTarget,
+        interfaces: List<McuAidlInterface>
+    ): BindOutcome {
         val began = SystemClock.elapsedRealtime()
         val latch = CountDownLatch(1)
-        var descriptor: String? = null
+        // Written from the main thread in `onServiceConnected`, read on the probe's thread after the
+        // latch: the two references are the hand-over, the binder is never touched on the callback.
+        val service = AtomicReference<IBinder?>(null)
+        val descriptor = AtomicReference<String?>(null)
         val connection = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                descriptor = service?.let { binder ->
-                    runCatching { binder.interfaceDescriptor }.getOrNull()
-                }
+            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                service.set(binder)
+                descriptor.set(binder?.let { runCatching { it.interfaceDescriptor }.getOrNull() })
                 latch.countDown()
             }
 
@@ -656,7 +731,7 @@ object McuProbe {
         var refusal: String? = null
         val requested = try {
             app.bindService(
-                Intent().setClassName(pkg, cls), connection, Context.BIND_AUTO_CREATE
+                Intent().setClassName(target.pkg, target.cls), connection, Context.BIND_AUTO_CREATE
             )
         } catch (error: SecurityException) {
             refusal = "SecurityException: " + (error.message ?: "사유 없음")
@@ -672,15 +747,24 @@ object McuProbe {
             } catch (interrupted: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
+        }
+        // v5.22: the getters are read while the connection is still open; the binder goes with the
+        // unbind, so this is the only window in which the values exist.
+        val values = if (target.readValues) {
+            readValues(service.get(), descriptor.get(), interfaces)
+        } else {
+            emptyList<McuCall>() to null
+        }
+        if (requested) {
             // Always released: a bind that did not answer still holds the intent's connection.
             runCatching { app.unbindService(connection) }
         }
         val ms = SystemClock.elapsedRealtime() - began
         val bound = latch.count == 0L
-        return McuBind(
-            cls = cls,
+        val bind = McuBind(
+            cls = target.cls,
             bound = bound,
-            descriptor = descriptor,
+            descriptor = descriptor.get(),
             reason = when {
                 bound -> null
                 !requested -> refusal ?: "bindService=false (서비스 없음·비공개)"
@@ -688,6 +772,34 @@ object McuProbe {
             },
             ms = ms
         )
+        return BindOutcome(bind, values.first, values.second)
+    }
+
+    /**
+     * The read-only getters of the interface the service declares, called once each.
+     *
+     * Every reason not to call anything is a line in the box rather than silence: no binder, no
+     * descriptor, no matching interface in the DEX (the extraction failed, so neither the method
+     * names nor their transaction numbers are known), or nothing in it that is safe to call.
+     */
+    private fun readValues(
+        binder: IBinder?,
+        descriptor: String?,
+        interfaces: List<McuAidlInterface>
+    ): Pair<List<McuCall>, String?> {
+        if (binder == null) return emptyList<McuCall>() to "연결된 바인더 없음 → 실값 호출 생략"
+        if (descriptor.isNullOrBlank()) {
+            return emptyList<McuCall>() to "디스크립터 없음 → 실값 호출 생략"
+        }
+        val iface = interfaces.firstOrNull { it.name == descriptor }
+            ?: return emptyList<McuCall>() to
+                "DEX에 $descriptor 메서드 없음 → 실값 호출 생략"
+        if (iface.readOnly.isEmpty()) {
+            return emptyList<McuCall>() to "${iface.simple}에 읽기전용 getter 없음"
+        }
+        val calls = McuAidl.callGetters(binder, descriptor, iface.readOnly)
+        val note = if (iface.name == McuAidl.PRIMARY) null else "디스크립터가 $descriptor"
+        return calls to note
     }
 
     // ------------------------------------------------- ④ broadcast + logcat
