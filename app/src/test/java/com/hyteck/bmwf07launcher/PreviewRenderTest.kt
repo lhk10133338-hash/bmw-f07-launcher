@@ -15,6 +15,7 @@ import com.hyteck.bmwf07launcher.ui.HudReading
 import com.hyteck.bmwf07launcher.ui.IdriveHomeView
 import com.hyteck.bmwf07launcher.ui.SportClusterView
 import android.graphics.PointF
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -502,7 +503,8 @@ class PreviewRenderTest {
         }
         binding.tvVersion.text = "BMW MN-Launcher v5.20 · 2560×720 / Android 14"
 
-        val width = 1280
+        // The unit's own width: the block's 140-character lines have to fit without wrapping.
+        val width = 2560
         binding.root.measure(
             android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
             android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED)
@@ -532,7 +534,12 @@ class PreviewRenderTest {
                 line.length <= com.hyteck.bmwf07launcher.mcu.McuProbeText.MAX_LINE
             )
         }
-        // Nothing in it is cut by the view: the box is as tall as the lines it holds.
+        // Nothing in it wraps or is cut: the view's own layout has exactly the block's lines.
+        assertEquals(
+            "the box laid the block out in ${box.layout?.lineCount} lines, not ${blockLines.size}",
+            blockLines.size,
+            box.layout?.lineCount ?: -1
+        )
         val lineHeight = box.lineHeight
         assertTrue("the pinned box must be laid out", box.measuredHeight > 0)
         assertTrue(
