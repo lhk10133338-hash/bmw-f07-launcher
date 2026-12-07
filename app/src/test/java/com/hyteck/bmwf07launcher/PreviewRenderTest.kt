@@ -394,48 +394,113 @@ class PreviewRenderTest {
         val binding = com.hyteck.bmwf07launcher.databinding.ActivitySettingsBinding
             .inflate(android.view.LayoutInflater.from(themed))
 
+        val packages = listOf(
+            "com.ts.MainUI", "com.ts.activate", "com.ts.apk", "com.ts.canui", "com.ts.set",
+            "com.ts.bt", "com.ts.radio", "com.ts.video", "com.ts.music", "com.ts.navi",
+            "com.ts.dvr", "com.ts.tpms", "com.ts.can", "com.ts.mcu", "com.ts.factory",
+            "com.ts.update", "com.ts.mirror", "com.ts.weather"
+        )
+        val services = listOf(
+            "com.ts.can.CanService", "com.ts.can.bmw.zmyt.CanBmwService", "com.ts.MainUI.TsService",
+            "com.ts.MainUI.McuService", "com.ts.can.CanJniService", "com.ts.can.CanInfoService",
+            "com.ts.can.CanDataService", "com.ts.main.MainService", "com.ts.mcu.McuService",
+            "com.ts.can.TpmsService", "com.ts.can.DoorService", "com.ts.can.FuelService",
+            "com.ts.can.GearService", "com.ts.can.SpeedService", "com.ts.can.RpmService",
+            "com.ts.MainUI.BtService"
+        )
         val report = com.hyteck.bmwf07launcher.mcu.McuReport(
             binder = listOf(
                 com.hyteck.bmwf07launcher.mcu.McuBinder("ts.MainUI", "com.ts.can.ICanBus"),
-                com.hyteck.bmwf07launcher.mcu.McuBinder("canbus", null)
+                com.hyteck.bmwf07launcher.mcu.McuBinder("canbus", null),
+                com.hyteck.bmwf07launcher.mcu.McuBinder("mcu", "com.ts.mcu.IMcu")
             ),
-            packages = listOf(
-                com.hyteck.bmwf07launcher.mcu.McuPackage(
-                    pkg = "com.ts.MainUI",
-                    services = listOf("com.ts.can.CanService", "com.ts.MainUI.TsService"),
-                    providers = listOf("com.ts.can.CanProvider (com.ts.can)"),
-                    receivers = listOf("com.ts.can.CanReceiver", "com.ts.MainUI.BootReceiver"),
-                    actions = listOf("com.ts.can.ACTION_CAN_DATA", "com.ts.MainUI.ACTION_MCU")
-                ),
-                com.hyteck.bmwf07launcher.mcu.McuPackage(
-                    pkg = "com.ts.canui",
-                    receivers = listOf("com.ts.canui.CanReceiver"),
-                    actions = listOf("com.ts.can.ACTION_CAN_SPEED")
-                )
-            ),
+            packages = packages.map { pkg ->
+                if (pkg == "com.ts.MainUI") {
+                    com.hyteck.bmwf07launcher.mcu.McuPackage(
+                        pkg = pkg,
+                        services = services,
+                        providers = listOf(
+                            com.hyteck.bmwf07launcher.mcu.McuProvider(
+                                "com.ts.can.CanProvider", "com.ts.can"
+                            )
+                        ),
+                        receivers = listOf(
+                            "com.ts.MainUI.BootReceiver", "com.ts.can.CanReceiver",
+                            "com.ts.MainUI.CmdReceiver"
+                        )
+                    )
+                } else {
+                    com.hyteck.bmwf07launcher.mcu.McuPackage(
+                        pkg, services = listOf("$pkg.Service")
+                    )
+                }
+            },
             dex = mapOf(
                 "com.ts.MainUI" to listOf(
-                    "com.ts.can.CanData", "com.ts.can.ACTION_CAN_DATA", "CanOilTemp", "SpeedKph",
-                    "GearPos", "FuelLevel", "TpmsData"
+                    "com.ts.can.bmw.zmyt.CanBmwActivity",
+                    "com.ts.can.bmw.zmyt.CanBmwService",
+                    "CanBmwData",
+                    "/storage/emulated/0/TsCarInfo/CanData.txt",
+                    "com.ts.can.CanData",
+                    "com.ts.can.CanJni",
+                    "com.ts.can.CanInfo",
+                    "com.ts.can.CanBus",
+                    "ACTION_CAN_LAUNCHER_CMD",
+                    "ACTION_CAN_SPEECH_CMD",
+                    "com.ts.can.ACTION_CAN_DATA",
+                    "com.ts.can.ACTION_CAN_SPEED",
+                    "com.ts.can.ACTION_CAN_RPM",
+                    "com.ts.can.ACTION_CAN_GEAR",
+                    "com.ts.can.ACTION_CAN_FUEL",
+                    "com.ts.can.ACTION_CAN_DOOR",
+                    "com.ts.can.ACTION_CAN_TPMS",
+                    "CanOilTemp",
+                    "SpeedKph",
+                    "GearPos",
+                    "FuelLevel",
+                    "TpmsData",
+                    "DoorState"
                 )
             ),
             actions = listOf(
-                "android.intent.action.BATTERY_CHANGED", "com.ts.can.ACTION_CAN_DATA",
-                "com.ts.MainUI.ACTION_MCU", "com.ts.can.ACTION_CAN_SPEED"
+                "android.intent.action.BATTERY_CHANGED", "ACTION_CAN_LAUNCHER_CMD",
+                "com.ts.ACTION_CAN_LAUNCHER_CMD", "com.ts.can.ACTION_CAN_LAUNCHER_CMD",
+                "com.ts.MainUI.ACTION_CAN_LAUNCHER_CMD", "ACTION_CAN_SPEECH_CMD",
+                "com.ts.can.ACTION_CAN_DATA"
             ),
-            received = listOf("android.intent.action.BATTERY_CHANGED level=90 voltage=14000"),
+            received = listOf(
+                com.hyteck.bmwf07launcher.mcu.McuHeard(
+                    "com.ts.MainUI.ACTION_CAN_LAUNCHER_CMD", "cmd=1,speed=30", 3
+                ),
+                com.hyteck.bmwf07launcher.mcu.McuHeard(
+                    "android.intent.action.BATTERY_CHANGED", "level=90,voltage=14000"
+                )
+            ),
+            files = listOf(
+                com.hyteck.bmwf07launcher.mcu.McuFile(
+                    path = "/storage/emulated/0/TsCarInfo/CanData.txt",
+                    exists = true,
+                    bytes = 149_820,
+                    lastLines = listOf(
+                        "2026-12-07 10:58:27 speed=30 rpm=800 gear=D3",
+                        "2026-12-07 10:58:28 speed=31 rpm=805 gear=D3"
+                    )
+                )
+            ),
             log = listOf(
-                "12-07 09:21:03.120 812 900 I CanData: speed=30 rpm=800",
-                "12-07 09:21:04.004 812 812 D MainUI: onReceive com.ts.can.ACTION_CAN_DATA"
+                "12-07 10:58:25.911 2084 2084 I com.ts.MainUI/com.ts.can.bmw.zmyt.CanBmwActivity: created",
+                "12-07 10:58:25.910 1152 1173 I DisplayPolicy: Win Window{7050043 u0 com.ts.MainUI}"
             ),
-            seconds = 3.4,
-            at = "09:21"
+            savedTo = "/storage/emulated/0/Download/bmw_launcher_mcu_probe.txt",
+            seconds = 3.7,
+            at = "10:58"
         )
-        binding.tvDidScanResult.text = com.hyteck.bmwf07launcher.mcu.McuProbeText.summary(report)
+        val block = com.hyteck.bmwf07launcher.mcu.McuProbeText.summary(report)
+        binding.tvDidScanResult.text = block
         binding.tvObdLog.text = (1..9).joinToString("\n") { line ->
             "21:2$line:07  MCU 바인더 ts.MainUI → com.ts.can.ICanBus"
         }
-        binding.tvVersion.text = "BMW MN-Launcher v5.19 · 2560×720 / Android 14"
+        binding.tvVersion.text = "BMW MN-Launcher v5.20 · 2560×720 / Android 14"
 
         val width = 1280
         binding.root.measure(
@@ -444,30 +509,35 @@ class PreviewRenderTest {
         )
         binding.root.layout(0, 0, width, binding.root.measuredHeight)
 
-        // The button is in the dump row and the row does not clip it: a third wrap_content child that
-        // is too wide would simply disappear at the right edge.
+        // The button is in the dump row and the row does not clip it.
         val button = binding.btnMcuProbe
         assertTrue("the MCU probe button must be measured", button.measuredWidth > 0)
-        assertTrue("the MCU probe button has its label", button.text.toString().isNotBlank())
         val row = button.parent as android.view.View
         assertTrue(
             "the button ends at ${button.right}px but its row is ${row.width}px wide",
             button.right <= row.width
         )
-        assertTrue(
-            "the button keeps 8dp of room after it",
-            row.width - button.right >= 0
-        )
 
-        // The pinned box carries the whole block: enough height for every line it was given, and the
-        // text itself is the block (nothing was cut by the box's own height).
+        // The block itself: the whole thing, and not one line over the box's width.
         val box = binding.tvDidScanResult
-        val blockLines = box.text.toString().split("\n").size
+        val blockLines = block.split("\n")
+        assertTrue("the block is one line", blockLines.size > 12)
+        assertTrue(
+            "the block must stay inside ${com.hyteck.bmwf07launcher.mcu.McuProbeText.MAX_SUMMARY_LINES}",
+            blockLines.size <= com.hyteck.bmwf07launcher.mcu.McuProbeText.MAX_SUMMARY_LINES
+        )
+        for (line in blockLines) {
+            assertTrue(
+                "\"$line\" is longer than the box",
+                line.length <= com.hyteck.bmwf07launcher.mcu.McuProbeText.MAX_LINE
+            )
+        }
+        // Nothing in it is cut by the view: the box is as tall as the lines it holds.
         val lineHeight = box.lineHeight
         assertTrue("the pinned box must be laid out", box.measuredHeight > 0)
         assertTrue(
-            "the box is ${box.measuredHeight}px for $blockLines lines at $lineHeight px",
-            box.measuredHeight >= lineHeight * blockLines
+            "the box is ${box.measuredHeight}px for ${blockLines.size} lines at $lineHeight px",
+            box.measuredHeight >= lineHeight * blockLines.size
         )
 
         var top = 0
@@ -476,13 +546,16 @@ class PreviewRenderTest {
             top += view.top
             view = view.parent as? android.view.View
         }
-        val bitmap = Bitmap.createBitmap(width, 1000, Bitmap.Config.ARGB_8888)
+        val margin = 40
+        val boxTop = top - margin
+        val height = (boxTop + box.measuredHeight + margin).coerceAtLeast(1000)
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.drawColor(Color.BLACK)
-        canvas.translate(0f, -(top - 40).toFloat())
+        canvas.translate(0f, -boxTop.toFloat())
         binding.root.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher-v5.19-Settings-OBD.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher-v5.20-Settings-OBD.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }

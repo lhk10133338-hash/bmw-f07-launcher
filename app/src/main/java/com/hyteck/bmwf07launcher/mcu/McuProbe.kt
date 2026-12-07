@@ -4,49 +4,58 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.IBinder
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.hyteck.bmwf07launcher.obd.ObdLog
+import java.io.File
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipFile
 
 /**
- * v5.19 (2026-12-07) — the `올인원 MCU 탐지` press: what the unit's own MCU/CAN software exposes.
+ * v5.20 (2026-12-07) — the `올인원 MCU 탐지` press: what the unit's own MCU/CAN software exposes.
  *
  * ## Why this exists
  *
  * The user's head unit is a **Topway** board (`com.ts.MainUI`, `G6BMW.230707(W)`,
- * `YX-BMW-GD-2(TS:176,0)`), not the KSW one the earlier notes assumed. Its MCU already carries the
- * car's CAN frames — speed and rpm reach this launcher through the OBD adapter, but the gear, fuel,
- * doors, outside temperature, TPMS and the iDrive buttons come over that MCU link instead. Whether
- * they can be read from the unit is not something the OBD port can answer; it depends on what the
- * vendor's own processes publish inside the unit. So this probe **looks, and only looks**:
+ * `YX-BMW-GD-2(TS:176,0)`), not the KSW one the earlier notes assumed. Its own BMW CAN software sits
+ * at `com.ts.can.bmw.zmyt.CanBm…`, and the MCU already carries the car's CAN frames: speed and rpm
+ * reach this launcher through the OBD adapter, but the gear, fuel, doors, outside temperature, TPMS
+ * and the iDrive buttons come over that MCU link instead. Whether they can be read from the unit is
+ * not something the OBD port can answer; it depends on what the vendor's own processes publish
+ * inside the unit. So this probe **looks, and only looks**:
  *
  *  1. the system's binder services whose names look like the unit's (`ts`, `can`, `mcu`, `bmw`,
  *     `forfan`, `syu`, `wits`, …) and their `interfaceDescriptor`;
  *  2. the installed packages with those names, and the services, providers (with authority) and
  *     receivers they declare — plus the broadcast actions each receiver really answers, which the
  *     platform answers through `queryBroadcastReceivers` (a `PackageInfo` carries no filters);
- *  3. the class and action strings inside their APKs' `classes.dex` / `classes2.dex`;
- *  4. three seconds of those actions on a temporary receiver, plus the matching lines `logcat -d`
- *     already holds.
+ *  3. the class and action strings inside their APKs' `classes.dex` / `classes2.dex`, ranked so the
+ *     BMW CAN path and the CAN-data path come first (v5.19 stopped at 24 in table order and missed
+ *     them);
+ *  4. three seconds of those actions on a temporary receiver — including the `ACTION_CAN_*`
+ *     commands the vendor's DEX names, with the extras they carry — plus the matching lines
+ *     `logcat -d` already holds;
+ *  5. the CAN-data file the vendor's DEX names (`/storage/emulated/0/TsCarInfo/CanData.txt`), read
+ *     without being changed: whether it exists, its size, and its last lines.
  *
- * Nothing is written, sent, installed or started. A broadcast receiver only listens, and the
- * actions are the ones the vendor's own receivers answer. Every step is wrapped on its own, so a
- * refused hidden API, a package the platform hides, an unreadable APK or a logcat without
- * `READ_LOGS` becomes one line of the report instead of a crash.
+ * Nothing is written except the report itself, nothing is sent, installed or started. A broadcast
+ * receiver only listens, and the actions are the ones the vendor's own receivers answer. Every step
+ * is wrapped on its own, so a refused hidden API, a package the platform hides, an unreadable APK,
+ * a missing file or a logcat without `READ_LOGS` becomes one line of the report instead of a crash.
  *
  * ## Where the result goes
  *
  * [lastSummary] is what the settings screen pins in its fixed box (the one the user photographs),
- * and the same findings go into [ObdLog] under `MCU …` so the scrolling log keeps them too. The
- * probe runs on its own thread (`MN-MCU`), never on the UI thread, and it does not touch Bluetooth
- * or the OBD adapter at all.
+ * the same findings go into [ObdLog] under `MCU …`, and the whole report is written once to
+ * `/storage/emulated/0/Download/bmw_launcher_mcu_probe.txt` (falling back to the app's own files
+ * directory), because a photograph of a 28-line box is a summary, not the record. The probe runs on
+ * its own thread (`MN-MCU`), never on the UI thread, and it does not touch Bluetooth or the OBD
+ * adapter at all.
  */
 object McuProbe {
 
@@ -76,11 +85,43 @@ object McuProbe {
     /** How many packages get their APK read; the rest are counted, not scanned. */
     private const val MAX_DEX_PACKAGES = 3
 
+    /** How many DEX entry names are opened per APK: `classes.dex` … `classes3.dex`. */
+    private val DEX_ENTRIES = listOf("classes.dex", "classes2.dex", "classes3.dex")
+
     /** An APK entry larger than this is not a plausible `classes.dex` for this purpose. */
     private const val MAX_DEX_BYTES = 24 * 1024 * 1024
 
     /** How many binder names get their descriptor asked (each is a cross-process call). */
     private const val MAX_DESCRIPTORS = 40
+
+    /** How many `MCU …` lines one press leaves in the scrolling log before the summary repeats. */
+    private const val MAX_LOG_DETAIL = 70
+
+    /**
+     * The CAN command constants the vendor's own logcat and DEX name. They are listened for in every
+     * spelling the platform could have registered — a bare string, and prefixed with the packages
+     * this unit's software uses — because a receiver registered at runtime is not visible to
+     * `queryBroadcastReceivers` and only a real registration can answer.
+     */
+    private val CAN_COMMANDS = listOf("ACTION_CAN_LAUNCHER_CMD", "ACTION_CAN_SPEECH_CMD")
+
+    /** The prefixes a vendor action may carry, in the order most likely first. */
+    private val ACTION_PREFIXES = listOf("com.ts.", "com.ts.can.", "com.ts.MainUI.")
+
+    /**
+     * The CAN-data file the vendor's DEX names, in the spellings the platform may resolve.
+     * `/sdcard` is the same file as `/storage/emulated/0` through a symlink, and the press checks
+     * both spellings on purpose: on this unit either one may be the one that resolves.
+     */
+    @android.annotation.SuppressLint("SdCardPath")
+    private val CAN_DATA_PATHS = listOf(
+        "/storage/emulated/0/TsCarInfo/CanData.txt",
+        "/sdcard/TsCarInfo/CanData.txt",
+        "/storage/emulated/0/TsCarInfo/candata.txt"
+    )
+
+    /** The folder the CAN-data file sits in, listed once so a differently named dump is not missed. */
+    private const val CAN_DATA_FOLDER = "/storage/emulated/0/TsCarInfo"
 
     /**
      * Starts a probe. A press while one is running stops it, the way the DID scan's button does —
@@ -93,7 +134,7 @@ object McuProbe {
         }
         cancel = false
         isRunning = true
-        lastSummary = "${McuProbeText.HEAD} · 탐지 중…"
+        lastSummary = "${McuProbeText.HEAD} · 탐지 중… (DEX 전체·방송 3초·CanData.txt)"
         val app = context.applicationContext
         Thread({ run(app) }, "MN-MCU").apply {
             isDaemon = true
@@ -125,15 +166,17 @@ object McuProbe {
             val dex = LinkedHashMap<String, List<String>>()
             val dexNote = LinkedHashMap<String, String>()
             val candidates = LinkedHashSet<String>()
+            val canCommands = LinkedHashSet<String>()
             if (!cancel) {
                 for (pkg in found.take(MAX_DEX_PACKAGES)) {
                     runCatching { readDex(app, pkg.pkg) }
-                        .onSuccess { (hints, actions, note) ->
+                        .onSuccess { (hints, actions, commands, note) ->
                             if (hints.isNotEmpty()) dex[pkg.pkg] = hints
                             if (note != null) dexNote[pkg.pkg] = note
                             for (action in actions) {
                                 if (candidates.size < MAX_CANDIDATES) candidates.add(action)
                             }
+                            for (command in commands) canCommands.add(command)
                         }
                         .onFailure { dexNote[pkg.pkg] = "읽기 실패: ${it.javaClass.simpleName}" }
                     if (cancel) break
@@ -159,10 +202,23 @@ object McuProbe {
                 notes.add("APK의 액션 후보 ${candidates.size}개 중 리시버가 받는 것 없음")
             }
 
-            // The actions to listen for: the verified ones, plus the battery broadcast every Android
-            // sends — a receiver that hears nothing at all is then known to be broken, not quiet.
+            // The actions to listen for: the CAN commands the vendor names (every spelling), the
+            // verified ones, plus the battery broadcast every Android sends — a receiver that hears
+            // nothing at all is then known to be broken, not quiet.
             val actions = LinkedHashSet<String>()
             actions.add(Intent.ACTION_BATTERY_CHANGED)
+            val commands = LinkedHashSet<String>().apply {
+                addAll(CAN_COMMANDS)
+                addAll(canCommands)
+            }
+            for (command in commands) {
+                if (actions.size >= MAX_ACTIONS) break
+                actions.add(command)
+                for (prefix in ACTION_PREFIXES) {
+                    if (actions.size >= MAX_ACTIONS) break
+                    actions.add(prefix + command)
+                }
+            }
             for (list in verified.values) {
                 for (action in list) {
                     if (actions.size >= MAX_ACTIONS) break
@@ -176,6 +232,14 @@ object McuProbe {
                     emptyList()
                 }
 
+            // ④b the CAN-data file the vendor's DEX names, and what sits beside it.
+            val files = if (cancel) emptyList() else runCatching { canDataFiles() }
+                .getOrElse {
+                    notes.add("CanData.txt 확인 실패: ${it.javaClass.simpleName}")
+                    emptyList()
+                }
+            if (!cancel) runCatching { folderNote() }.getOrNull()?.let { notes.add(it) }
+
             val (log, logNote) = if (cancel) {
                 emptyList<String>() to "취소됨"
             } else {
@@ -184,7 +248,7 @@ object McuProbe {
             }
 
             val seconds = (SystemClock.elapsedRealtime() - began) / 1000.0
-            val report = McuReport(
+            val base = McuReport(
                 binder = binder,
                 binderNote = binderNote,
                 packages = packages,
@@ -193,14 +257,24 @@ object McuProbe {
                 dexNote = dexNote,
                 actions = actions.toList(),
                 received = received,
+                files = files,
                 log = log,
                 logNote = logNote,
                 seconds = seconds,
                 at = SimpleDateFormat("HH:mm", Locale.US).format(Date()),
                 notes = notes
             )
+            // The full report is written first, so the box can name where it went.
+            val (path, saveNote) = saveReport(app, McuProbeText.detail(base))
+            val report = base.copy(savedTo = path, saveNote = saveNote)
             lastSummary = McuProbeText.summary(report)
-            for (line in McuProbeText.detail(report)) ObdLog.add(line)
+            val detail = McuProbeText.detail(report)
+            for (line in detail.take(MAX_LOG_DETAIL)) ObdLog.add(line)
+            // v5.20: the summary is repeated at the end of the log as well, because the OBD probe's
+            // own lines arrive right after this press and would push a single block out of the
+            // visible tail. One block here is what the user scrolls to.
+            ObdLog.add("MCU 요약 (${report.at})")
+            for (line in lastSummary.split("\n").drop(1)) ObdLog.add(line)
         } catch (error: Throwable) {
             // A probe must never take the settings screen down; a failed press says so and stops.
             val line = "${McuProbeText.HEAD} 실패: ${error.javaClass.simpleName}: ${error.message ?: ""}"
@@ -295,14 +369,16 @@ object McuProbe {
             val pkg = info.packageName ?: continue
             if (pkg == context.packageName) continue
             if (!McuProbeText.matchesPackage(pkg)) continue
-            out.add(McuPackage(
-                pkg = pkg,
-                services = info.services.orEmpty().mapNotNull { it.name }.distinct(),
-                providers = info.providers.orEmpty().map { provider ->
-                    "${provider.name} (${provider.authority ?: "-"})"
-                }.distinct(),
-                receivers = info.receivers.orEmpty().mapNotNull { it.name }.distinct()
-            ))
+            out.add(
+                McuPackage(
+                    pkg = pkg,
+                    services = info.services.orEmpty().mapNotNull { it.name }.distinct(),
+                    providers = info.providers.orEmpty().map { provider ->
+                        McuProvider(provider.name ?: "-", provider.authority)
+                    }.distinct(),
+                    receivers = info.receivers.orEmpty().mapNotNull { it.name }.distinct()
+                )
+            )
         }
         out.sortWith(compareBy({ rankOf(it.pkg) }, { it.pkg }))
         val note = if (out.isEmpty()) "이름이 맞는 패키지 없음 (전체 ${all.size}개)" else null
@@ -329,72 +405,110 @@ object McuProbe {
     // ---------------------------------------------------------------- ③ DEX
 
     /**
-     * The vehicle-looking strings inside one package's `classes.dex` and `classes2.dex`, and the
-     * action names found beside them.
+     * The vehicle-looking strings inside one package's `classes.dex` … `classes3.dex`, ranked, and
+     * the action names found beside them.
      *
-     * Only the two entry names are opened (a vendor APK's `classes3.dex` onwards would double the
-     * read for little gain), the entry is skipped when its own size is implausible, and the whole
-     * read is capped — a 60 MB APK must not stall a settings button. Returns the hints, the action
-     * candidates and, when the APK could not be read at all, why.
+     * Every entry is walked **in full** (v5.19 stopped at the first 24 matches, so table order — and
+     * table order is alphabetical — decided what the box showed), the entry is skipped when its own
+     * size is implausible, and each read is capped — a 60 MB APK must not stall a settings button.
+     * The candidates from all entries are merged by score, so a class in `classes2.dex` beats a
+     * framework constant in `classes.dex`. Returns the hints, the full action names, the bare CAN
+     * command constants and, when the APK could not be read at all, why.
      */
-    private fun readDex(context: Context, pkg: String): Triple<List<String>, List<String>, String?> {
+    private fun readDex(
+        context: Context,
+        pkg: String
+    ): FourLists {
         val sourceDir = try {
             context.packageManager.getApplicationInfo(pkg, 0).sourceDir
         } catch (error: Throwable) {
-            return Triple(emptyList(), emptyList(), "APK 경로 없음 (${error.javaClass.simpleName})")
+            return FourLists(
+                emptyList(), emptyList(), emptyList(),
+                "APK 경로 없음 (${error.javaClass.simpleName})"
+            )
         }
-        if (sourceDir.isNullOrBlank()) return Triple(emptyList(), emptyList(), "APK 경로 없음")
-        val hints = LinkedHashSet<String>()
+        if (sourceDir.isNullOrBlank()) {
+            return FourLists(emptyList(), emptyList(), emptyList(), "APK 경로 없음")
+        }
+        val ranked = LinkedHashMap<String, Int>()
         val actions = LinkedHashSet<String>()
+        val commands = LinkedHashSet<String>()
         var opened = false
-        ZipFile(sourceDir).use { zip ->
-            for (name in listOf("classes.dex", "classes2.dex")) {
-                val entry = zip.getEntry(name) ?: continue
-                if (entry.size <= 0 || entry.size > MAX_DEX_BYTES) continue
-                val bytes = runCatching { zip.getInputStream(entry).use { it.readBytes() } }
-                    .getOrNull() ?: continue
-                opened = true
-                for (hint in DexStrings.candidates(bytes)) {
-                    if (hints.size < 24) hints.add(hint)
+        runCatching {
+            ZipFile(sourceDir).use { zip ->
+                for (name in DEX_ENTRIES) {
+                    val entry = zip.getEntry(name) ?: continue
+                    if (entry.size <= 0 || entry.size > MAX_DEX_BYTES) continue
+                    val bytes = runCatching { zip.getInputStream(entry).use { it.readBytes() } }
+                        .getOrNull() ?: continue
+                    opened = true
+                    val scan = DexStrings.scan(bytes, hintLimit = 60, actionLimit = 24)
+                    for (candidate in scan.ranked) {
+                        val known = ranked[candidate.text]
+                        if (known == null || candidate.score > known) {
+                            ranked[candidate.text] = candidate.score
+                        }
+                    }
+                    actions.addAll(scan.actionCandidates)
+                    commands.addAll(scan.shortActions)
                 }
-                for (action in DexStrings.actionCandidates(bytes, 20)) actions.add(action)
-                if (hints.size >= 24 && actions.size >= 20) break
             }
         }
+        val hints = ranked.entries
+            .sortedWith(compareByDescending { it.value })
+            .take(McuProbeText.MAX_HINTS)
+            .map { it.key }
         val note = when {
             hints.isNotEmpty() || actions.isNotEmpty() -> null
             opened -> "후보 문자열 없음"
             else -> "classes.dex 없음"
         }
-        return Triple(hints.toList(), actions.toList(), note)
+        return FourLists(hints, actions.toList(), commands.toList(), note)
     }
+
+    /** Four values out of [readDex]; Kotlin has no tuple of four. */
+    private data class FourLists(
+        val hints: List<String>,
+        val actions: List<String>,
+        val commands: List<String>,
+        val note: String?
+    )
 
     // ------------------------------------------------- ④ broadcast + logcat
 
     /**
-     * Registers the verified actions for [SNIFF_MS] and keeps what arrives.
+     * Registers the actions for [SNIFF_MS] and keeps what arrives, with the values each one carried
+     * and how often it came.
      *
      * `RECEIVER_EXPORTED` is required to hear another app's broadcast on Android 13+; the vendor's
      * APKs are another app, so `NOT_EXPORTED` would hear only this launcher and the battery line.
      * Nothing is sent by this call — a receiver that merely listens cannot change the unit.
      */
-    private fun sniff(context: Context, actions: List<String>): List<String> {
+    private fun sniff(context: Context, actions: List<String>): List<McuHeard> {
         if (actions.isEmpty()) return emptyList()
         val filter = IntentFilter()
         for (action in actions) {
             if (action.isNotBlank() && !filter.hasAction(action)) filter.addAction(action)
         }
-        val heard = ArrayList<String>()
+        val heard = LinkedHashMap<String, McuHeard>()
+        var events = 0
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(receiverContext: Context?, intent: Intent?) {
                 val action = intent?.action ?: return
-                if (heard.size >= 12) return
+                if (events >= 200) return
+                events++
                 val extras = runCatching {
-                    intent.extras?.keySet().orEmpty().take(2).joinToString(",") { key ->
-                        "$key=${intent.extras?.get(key)}"
+                    intent.extras?.let { bundle ->
+                        bundle.keySet().take(4).joinToString(",") { key -> "$key=${bundle.get(key)}" }
                     }
                 }.getOrNull().orEmpty()
-                heard.add(if (extras.isBlank()) action else "$action $extras")
+                val key = action + "|" + extras
+                val known = heard[key]
+                if (known != null) {
+                    heard[key] = known.copy(count = known.count + 1)
+                } else if (heard.size < 12) {
+                    heard[key] = McuHeard(action, extras.take(80))
+                }
             }
         }
         ContextCompat.registerReceiver(
@@ -408,7 +522,7 @@ object McuProbe {
         } finally {
             runCatching { context.unregisterReceiver(receiver) }
         }
-        return heard
+        return heard.values.toList()
     }
 
     /**
@@ -439,9 +553,9 @@ object McuProbe {
         val refusal = ArrayList<String>()
         try {
             process.inputStream.bufferedReader().forEachLine { line ->
-                if (matched.size >= 12) return@forEachLine
+                if (matched.size >= 40) return@forEachLine
                 if (McuProbeText.matchesLogLine(line)) {
-                    matched.add(McuProbeText.clip(line.trim()))
+                    matched.add(McuProbeText.clip(line.trim(), 200))
                 } else if (refusal.isEmpty() &&
                     (line.contains("Permission Denial") || line.contains("not allowed"))
                 ) {
@@ -454,11 +568,98 @@ object McuProbe {
             watchdog.interrupt()
             runCatching { process.destroy() }
         }
+        // The CAN path first: a line naming `zmyt`/`CanData` is worth more than a DisplayPolicy line
+        // that merely mentions `com.ts.MainUI` (v5.19's box quoted the latter).
+        val best = matched.sortedByDescending { McuProbeText.logLineScore(it) }.take(12)
         return when {
-            matched.isNotEmpty() -> matched to null
+            best.isNotEmpty() -> best to null
             refusal.isNotEmpty() -> emptyList<String>() to "logcat 권한 없음"
             else -> emptyList<String>() to "해당 줄 없음"
         }
+    }
+
+    // ------------------------------------------------------- ⑤ the CAN-data file
+
+    /**
+     * The CAN-data file the vendor's own DEX names, read-only.
+     *
+     * `File.length()` and a tail read of the last 4 KiB are enough to say whether the MCU is writing
+     * it and what a line looks like; the file is never created, truncated or opened for writing.
+     */
+    @android.annotation.SuppressLint("SdCardPath")
+    private fun canDataFiles(): List<McuFile> {
+        val out = ArrayList<McuFile>()
+        val seen = HashSet<String>()
+        for (path in CAN_DATA_PATHS) {
+            val file = File(path)
+            val real = runCatching { file.canonicalPath }.getOrDefault(path)
+            if (!seen.add(real)) continue
+            val exists = runCatching { file.isFile }.getOrDefault(false)
+            if (!exists) {
+                out.add(McuFile(path, false))
+                continue
+            }
+            val bytes = runCatching { file.length() }.getOrDefault(0L)
+            val tail = runCatching { readTail(file, 4, 4 * 1024) }
+                .getOrElse { listOf("읽기 실패: ${it.javaClass.simpleName}") }
+            out.add(McuFile(path, true, bytes, tail))
+        }
+        return out
+    }
+
+    /** The last [lines] non-blank lines of [file], from at most [window] bytes. */
+    private fun readTail(file: File, lines: Int, window: Int): List<String> {
+        val length = file.length()
+        val start = (length - window).coerceAtLeast(0L)
+        val bytes = ByteArray((length - start).toInt())
+        RandomAccessFile(file, "r").use { handle ->
+            handle.seek(start)
+            handle.readFully(bytes)
+        }
+        val text = String(bytes, Charsets.UTF_8)
+        val tail = text.split('\n', '\r').map { it.trim() }.filter { it.isNotEmpty() }
+        return tail.takeLast(lines).map { McuProbeText.clip(it, 100) }
+    }
+
+    /** `TsCarInfo 폴더: CanData.txt (12 KB), …` — a differently named dump is not missed. */
+    private fun folderNote(): String? {
+        val folder = File(CAN_DATA_FOLDER)
+        val files = runCatching { folder.listFiles() }.getOrNull() ?: return null
+        if (files.isEmpty()) return null
+        val names = files.take(8).joinToString(", ") { file ->
+            val size = runCatching { file.length() }.getOrDefault(0L)
+            "${file.name}(${size})"
+        }
+        return "TsCarInfo 폴더 ${files.size}개: $names"
+    }
+
+    /**
+     * Writes the full report once, to the shared Download folder the user can pull off the unit, and
+     * to the app's own files directory when scoped storage refuses that. A failed write is a note,
+     * not a failure of the press.
+     */
+    @android.annotation.SuppressLint("SdCardPath")
+    private fun saveReport(context: Context, detail: List<String>): Pair<String?, String?> {
+        val text = detail.joinToString("\n")
+        val targets = listOf(
+            File("/storage/emulated/0/Download/bmw_launcher_mcu_probe.txt"),
+            File("/sdcard/Download/bmw_launcher_mcu_probe.txt")
+        )
+        var reason: String? = null
+        for (target in targets) {
+            val ok = runCatching {
+                target.parentFile?.mkdirs()
+                target.writeText(text)
+                target.isFile
+            }.getOrDefault(false)
+            if (ok) return target.path to null
+            reason = "권한 없음 (${target.path})"
+        }
+        val fallback = File(context.filesDir, "bmw_launcher_mcu_probe.txt")
+        return runCatching {
+            fallback.writeText(text)
+            fallback.path to null
+        }.getOrElse { null to (reason ?: it.javaClass.simpleName) }
     }
 
     /** Whether this installation runs as the platform UID — the build that is exempt from the above. */

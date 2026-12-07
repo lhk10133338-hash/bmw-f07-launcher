@@ -1,14 +1,20 @@
 package com.hyteck.bmwf07launcher.mcu
 
 /**
- * v5.19 (2026-12-07) — the string table of one DEX, read only far enough to name vehicle classes.
+ * v5.20 (2026-12-07) — the string table of one DEX, read once and ranked.
  *
  * The `올인원 MCU 탐지` press asks `com.ts.MainUI` (and its siblings) what they would broadcast or
  * which class holds the CAN frame, and the cheapest honest answer is the one inside their own APK:
  * the class and action names sit in the DEX string table as plain text. This walks that table —
  * header → `string_ids` → `string_data_item` — with every offset bounds-checked, and keeps only the
- * strings [McuProbeText.dexHint] recognises. Nothing is loaded, nothing is executed, and a damaged
- * or unexpected DEX ends the walk instead of throwing.
+ * strings [McuProbeText.dexCandidate] recognises. Nothing is loaded, nothing is executed, and a
+ * damaged or unexpected DEX ends the walk instead of throwing.
+ *
+ * v5.19 stopped after the first 24 matches, which meant table order decided what the box showed,
+ * and table order is alphabetical: `ACTION_ARGUMENT_*` came before `ACTION_CAN_LAUNCHER_CMD`, and
+ * `com.ts.can.bmw.zmyt.CanBm…` was never reached. v5.20 walks the **whole** table and returns the
+ * best 30 by score, so the BMW CAN path and the CAN-data path are in the box whatever position they
+ * sit at. The walk's cost is one pass per DEX, which the probe does on its own thread.
  *
  * Kept free of Android so a synthetic DEX in `McuProbeTest` can be walked on the JVM.
  */
@@ -28,41 +34,81 @@ internal object DexStrings {
     private const val MAX_STRING_BYTES = 512
 
     /**
-     * The candidate hints in [bytes], in table order, at most [limit], without duplicates.
-     *
-     * An empty list means either a DEX with nothing worth naming or one that could not be walked;
-     * [readable] says which, so the caller can write `읽지 못함` instead of `0개`.
+     * How many candidates are held per score band while the table is walked. A vendor DEX has tens
+     * of thousands of strings and only a few hundred could ever be hints; the cap keeps a hostile
+     * or merely huge table from growing the probe's memory.
      */
-    fun candidates(bytes: ByteArray, limit: Int = 24): List<String> {
-        val hints = LinkedHashSet<String>()
-        forEachString(bytes) { raw ->
-            val hint = McuProbeText.dexHint(raw) ?: return@forEachString true
-            // A type descriptor is `Lcom/ts/can/CanData;` and a reader wants `com.ts.can.CanData`:
-            // the `L` and the `;` are the DEX's own delimiters, not part of the name.
-            val name = if (hint.startsWith("L") && hint.endsWith(";")) {
-                hint.substring(1, hint.length - 1)
-            } else {
-                hint
-            }
-            hints.add(name)
-            hints.size < limit
-        }
-        return hints.toList()
+    private const val BAND_CAP = 96
+
+    /** What one walk of a DEX yields: ranked hints and the action names worth asking about. */
+    data class Scan(
+        /** Class/action/path strings with their score, most useful first. */
+        val ranked: List<McuProbeText.DexCandidate> = emptyList(),
+        /** Bare CAN command constants (`ACTION_CAN_LAUNCHER_CMD`) the sniff can listen for. */
+        val shortActions: List<String> = emptyList(),
+        /** Full dotted action names (`com.ts.can.ACTION_CAN_DATA`) for the platform to confirm. */
+        val actionCandidates: List<String> = emptyList()
+    ) {
+        /** The hint texts only. */
+        val hints: List<String> get() = ranked.map { it.text }
     }
 
     /**
-     * The strings that could be an intent action, at most [limit], without duplicates. Each one is
-     * still a guess — the caller puts it to the platform (`queryBroadcastReceivers`) before it is
-     * used or written down.
+     * Walks [bytes] once and returns its best [hintLimit] hints, plus up to [actionLimit] of each
+     * action form.
+     *
+     * An empty hint list means either a DEX with nothing worth naming or one that could not be
+     * walked; [readable] says which, so the caller can write `읽지 못함` instead of `0개`.
      */
-    fun actionCandidates(bytes: ByteArray, limit: Int = 20): List<String> {
-        val out = LinkedHashSet<String>()
+    fun scan(bytes: ByteArray, hintLimit: Int = 30, actionLimit: Int = 40): Scan {
+        val high = LinkedHashMap<String, Int>()
+        val mid = LinkedHashMap<String, Int>()
+        val low = LinkedHashMap<String, Int>()
+        val shortActions = LinkedHashSet<String>()
+        val actionCandidates = LinkedHashSet<String>()
         forEachString(bytes) { raw ->
-            McuProbeText.actionCandidate(raw)?.let { out.add(it) }
-            out.size < limit
+            McuProbeText.dexCandidate(raw)?.let { candidate ->
+                val band = when {
+                    candidate.score >= 84 -> high
+                    candidate.score >= 60 -> mid
+                    else -> low
+                }
+                val known = band[candidate.text]
+                when {
+                    known == null -> if (band.size < BAND_CAP) band[candidate.text] = candidate.score
+                    candidate.score > known -> band[candidate.text] = candidate.score
+                }
+            }
+            McuProbeText.shortAction(raw)?.let {
+                if (shortActions.size < actionLimit) shortActions.add(it)
+            }
+            McuProbeText.actionCandidate(raw)?.let {
+                if (actionCandidates.size < actionLimit) actionCandidates.add(it)
+            }
+            true
         }
-        return out.toList()
+        val ranked = ArrayList<Map.Entry<String, Int>>(high.size + mid.size + low.size)
+        ranked.addAll(high.entries)
+        ranked.addAll(mid.entries)
+        ranked.addAll(low.entries)
+        ranked.sortWith(compareByDescending { it.value })
+        return Scan(
+            ranked = ranked.take(hintLimit).map { McuProbeText.DexCandidate(it.key, it.value) },
+            shortActions = shortActions.toList(),
+            actionCandidates = actionCandidates.toList()
+        )
     }
+
+    /** The ranked hints only — the shape the earlier tests and callers use. */
+    fun candidates(bytes: ByteArray, limit: Int = 30): List<String> = scan(bytes, limit).hints
+
+    /**
+     * The strings that could be a full intent action (`com.ts.can.ACTION_CAN_DATA`), at most
+     * [limit]. Each one is still a guess — the caller puts it to the platform
+     * (`queryBroadcastReceivers`) before it is used or written down.
+     */
+    fun actionCandidates(bytes: ByteArray, limit: Int = 20): List<String> =
+        scan(bytes, actionLimit = limit).actionCandidates
 
     /** True when [bytes] carries a DEX magic and a string table inside its own length. */
     fun readable(bytes: ByteArray): Boolean {
