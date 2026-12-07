@@ -685,6 +685,17 @@
                     style="@style/SettingsButton"
                     android:layout_marginStart="8dp"
                     android:text="@string/obd_precise" />
+
+                <!--
+                    v5.19: the unit's own MCU/CAN software. Separate from every OBD button because it
+                    does not touch the adapter at all — it reads the unit's binder services, packages,
+                    APK strings and three seconds of broadcasts.
+                -->
+                <TextView
+                    android:id="@+id/btnMcuProbe"
+                    style="@style/SettingsButton"
+                    android:layout_marginStart="8dp"
+                    android:text="@string/obd_mcu" />
             </LinearLayout>
 
             <TextView
@@ -700,6 +711,14 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:text="@string/obd_precise_hint"
+                android:textColor="@color/text_secondary"
+                android:textSize="10sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="@string/obd_mcu_hint"
                 android:textColor="@color/text_secondary"
                 android:textSize="10sp" />
 

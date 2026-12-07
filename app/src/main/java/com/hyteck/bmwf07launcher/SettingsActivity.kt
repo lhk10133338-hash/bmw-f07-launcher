@@ -26,6 +26,7 @@ import com.hyteck.bmwf07launcher.data.Preset
 import com.hyteck.bmwf07launcher.data.LauncherMode
 import com.hyteck.bmwf07launcher.data.Settings
 import com.hyteck.bmwf07launcher.engine.Privileges
+import com.hyteck.bmwf07launcher.mcu.McuProbe
 import com.hyteck.bmwf07launcher.obd.ObdLog
 import com.hyteck.bmwf07launcher.obd.ObdManager
 import com.hyteck.bmwf07launcher.obd.ObdStatus
@@ -176,7 +177,11 @@ class SettingsActivity : ScaledActivity() {
         // after tomorrow's drive (oil temperature, gear, the fuel's raw bytes), so it must not be
         // pushed below the scan's older block.
         val precise = manager.lastPreciseSummary
+        // v5.19: the unit's own MCU/CAN probe goes above everything — it is the newest press and the
+        // one he photographs to answer whether the MCU can hand over gear/fuel/doors/TPMS at all.
+        val mcu = McuProbe.lastSummary
         return buildString {
+            if (mcu.isNotBlank()) append(mcu).append("\n\n")
             if (precise.isNotBlank()) append(precise).append("\n\n")
             append(summary)
             if (dump.isNotBlank()) append("\n\n").append(dump)
@@ -229,6 +234,7 @@ class SettingsActivity : ScaledActivity() {
         setupPresets()
         setupDock()
         setupObd()
+        setupMcuProbe()
         setupPermissions()
 
         updateVideoName()
@@ -1118,6 +1124,25 @@ class SettingsActivity : ScaledActivity() {
         binding.obdLogScroll.setOnScrollChangeListener { view, _, _, _, _ ->
             val child = (view as? ScrollView)?.getChildAt(0) ?: return@setOnScrollChangeListener
             logPinned = view.scrollY + view.height >= child.bottom - LOG_BOTTOM_SLACK_PX
+        }
+    }
+
+    /**
+     * v5.19 — the unit's own MCU/CAN probe. It shares no code with the OBD buttons: no adapter is
+     * opened, no Bluetooth permission is asked for, and it runs on its own `MN-MCU` thread. The
+     * result is pinned at the very top of the fixed box, because it is the newest press and the one
+     * the user photographs right after.
+     */
+    private fun setupMcuProbe() {
+        binding.btnMcuProbe.setOnClickListener {
+            if (McuProbe.isRunning) {
+                McuProbe.cancel()
+                toast("올인원 MCU 탐지를 중지합니다")
+            } else {
+                McuProbe.start(this)
+                toast("올인원 MCU 탐지 시작 · 3~5초 뒤 고정 박스에 남깁니다")
+            }
+            binding.tvDidScanResult.text = didScanResultText()
         }
     }
 

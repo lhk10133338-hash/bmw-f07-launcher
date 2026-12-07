@@ -73,6 +73,16 @@
         tools:ignore="ScopedStorage" />
 
     <!--
+      v5.19: the 올인원 MCU 탐지 probe reads the vendor APKs' names, components and DEX strings to
+      answer whether the unit's own MCU can hand over gear/fuel/TPMS. On Android 11+ an app cannot
+      see other packages without this; the platform-signed build is exempt, the standard one is not,
+      and a refused listing is written into the probe's own report rather than crashing.
+    -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
+    <!--
       v4.0: the permissions CarCar Launcher holds through its platform signature. They are *
       declared here so the SystemUID build (sharedUserId="android.uid.system") is granted them,
       and so the standard build can report them as unavailable and fall back to Shizuku. A normal

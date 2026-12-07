@@ -473,6 +473,11 @@ class LauncherActivity : ScaledActivity() {
         if (!opened) {
             if (settings.introEnabled && savedInstanceState == null) {
                 playIntro()
+                // v5.18: with no boot video, picture or built-in animation chosen, playIntro()
+                // goes straight to the session and shows nothing — and finishIntro(), the only
+                // other place that asks for the music, never runs. That was the boot that stayed
+                // silent. An intro that is really showing starts the music when it finishes.
+                if (!introShowing) startStartupMusic()
             } else {
                 startSessionIfSplit()
                 // v5.4: the home and the cluster have no panes to cold-start, so the music app has
@@ -859,9 +864,15 @@ class LauncherActivity : ScaledActivity() {
     private fun startStartupMusic() {
         if (mode == LauncherMode.SPLIT) return
         if (!settings.autoPlayMusic) return
-        val pkg = settings.musicPackage ?: return
+        val pkg = settings.musicPackage
+        if (pkg == null) {
+            // v5.18: say so in the car's own log instead of staying silent about it.
+            wakeLog("음악 앱이 지정되지 않아 자동 재생을 건너뜁니다 (설정에서 음악 앱을 고르세요)")
+            return
+        }
         if (repo.installedOrNull(pkg) == null) {
             Log.i(TAG, "auto play: the designated music app $pkg is not installed")
+            wakeLog("$pkg 이(가) 설치되어 있지 않아 자동 재생을 건너뜁니다")
             return
         }
         handler.postDelayed({

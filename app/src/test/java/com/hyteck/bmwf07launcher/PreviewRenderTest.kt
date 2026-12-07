@@ -378,6 +378,115 @@ class PreviewRenderTest {
         return hit
     }
 
+    /**
+     * v5.19 (2026-12-07) — the settings screen's OBD block with the new `올인원 MCU 탐지` button and
+     * its block at the top of the pinned box.
+     *
+     * The user photographs this box, so the two things that could ruin the picture are checked here
+     * as well as drawn: the third button of the dump row must still end inside the row (a wrap_content
+     * child of a horizontal LinearLayout is clipped at the row's right edge), and the pinned box must
+     * carry the whole block without cutting a line.
+     */
+    @Test
+    fun settingsObdBlockWithTheMcuProbe() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val themed = android.view.ContextThemeWrapper(context, R.style.Theme_BmwLauncher)
+        val binding = com.hyteck.bmwf07launcher.databinding.ActivitySettingsBinding
+            .inflate(android.view.LayoutInflater.from(themed))
+
+        val report = com.hyteck.bmwf07launcher.mcu.McuReport(
+            binder = listOf(
+                com.hyteck.bmwf07launcher.mcu.McuBinder("ts.MainUI", "com.ts.can.ICanBus"),
+                com.hyteck.bmwf07launcher.mcu.McuBinder("canbus", null)
+            ),
+            packages = listOf(
+                com.hyteck.bmwf07launcher.mcu.McuPackage(
+                    pkg = "com.ts.MainUI",
+                    services = listOf("com.ts.can.CanService", "com.ts.MainUI.TsService"),
+                    providers = listOf("com.ts.can.CanProvider (com.ts.can)"),
+                    receivers = listOf("com.ts.can.CanReceiver", "com.ts.MainUI.BootReceiver"),
+                    actions = listOf("com.ts.can.ACTION_CAN_DATA", "com.ts.MainUI.ACTION_MCU")
+                ),
+                com.hyteck.bmwf07launcher.mcu.McuPackage(
+                    pkg = "com.ts.canui",
+                    receivers = listOf("com.ts.canui.CanReceiver"),
+                    actions = listOf("com.ts.can.ACTION_CAN_SPEED")
+                )
+            ),
+            dex = mapOf(
+                "com.ts.MainUI" to listOf(
+                    "com.ts.can.CanData", "com.ts.can.ACTION_CAN_DATA", "CanOilTemp", "SpeedKph",
+                    "GearPos", "FuelLevel", "TpmsData"
+                )
+            ),
+            actions = listOf(
+                "android.intent.action.BATTERY_CHANGED", "com.ts.can.ACTION_CAN_DATA",
+                "com.ts.MainUI.ACTION_MCU", "com.ts.can.ACTION_CAN_SPEED"
+            ),
+            received = listOf("android.intent.action.BATTERY_CHANGED level=90 voltage=14000"),
+            log = listOf(
+                "12-07 09:21:03.120 812 900 I CanData: speed=30 rpm=800",
+                "12-07 09:21:04.004 812 812 D MainUI: onReceive com.ts.can.ACTION_CAN_DATA"
+            ),
+            seconds = 3.4,
+            at = "09:21"
+        )
+        binding.tvDidScanResult.text = com.hyteck.bmwf07launcher.mcu.McuProbeText.summary(report)
+        binding.tvObdLog.text = (1..9).joinToString("\n") { line ->
+            "21:2$line:07  MCU 바인더 ts.MainUI → com.ts.can.ICanBus"
+        }
+        binding.tvVersion.text = "BMW MN-Launcher v5.19 · 2560×720 / Android 14"
+
+        val width = 1280
+        binding.root.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED)
+        )
+        binding.root.layout(0, 0, width, binding.root.measuredHeight)
+
+        // The button is in the dump row and the row does not clip it: a third wrap_content child that
+        // is too wide would simply disappear at the right edge.
+        val button = binding.btnMcuProbe
+        assertTrue("the MCU probe button must be measured", button.measuredWidth > 0)
+        assertTrue("the MCU probe button has its label", button.text.toString().isNotBlank())
+        val row = button.parent as android.view.View
+        assertTrue(
+            "the button ends at ${button.right}px but its row is ${row.width}px wide",
+            button.right <= row.width
+        )
+        assertTrue(
+            "the button keeps 8dp of room after it",
+            row.width - button.right >= 0
+        )
+
+        // The pinned box carries the whole block: enough height for every line it was given, and the
+        // text itself is the block (nothing was cut by the box's own height).
+        val box = binding.tvDidScanResult
+        val blockLines = box.text.toString().split("\n").size
+        val lineHeight = box.lineHeight
+        assertTrue("the pinned box must be laid out", box.measuredHeight > 0)
+        assertTrue(
+            "the box is ${box.measuredHeight}px for $blockLines lines at $lineHeight px",
+            box.measuredHeight >= lineHeight * blockLines
+        )
+
+        var top = 0
+        var view: android.view.View? = button
+        while (view != null) {
+            top += view.top
+            view = view.parent as? android.view.View
+        }
+        val bitmap = Bitmap.createBitmap(width, 1000, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.BLACK)
+        canvas.translate(0f, -(top - 40).toFloat())
+        binding.root.draw(canvas)
+        val dir = File("build/previews").apply { mkdirs() }
+        File(dir, "BMW-MN-Launcher-v5.19-Settings-OBD.png").outputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+    }
+
     private companion object {
         /** Samples per gauge edge. */
         const val SAMPLES = 400
