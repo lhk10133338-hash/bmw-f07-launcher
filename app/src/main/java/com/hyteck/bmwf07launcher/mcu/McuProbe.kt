@@ -88,6 +88,13 @@ object McuProbe {
     /** How many DEX entry names are opened per APK: `classes.dex` … `classes3.dex`. */
     private val DEX_ENTRIES = listOf("classes.dex", "classes2.dex", "classes3.dex")
 
+    /**
+     * The unit's own APK is read to `classes3.dex`; the packages after it are only read to their
+     * first, because every extra entry costs a full walk of the string table on the unit's own CPU
+     * and `com.ts.MainUI` is where the CAN path lives.
+     */
+    private const val DEX_ENTRIES_FOR_THE_UNIT = 3
+
     /** An APK entry larger than this is not a plausible `classes.dex` for this purpose. */
     private const val MAX_DEX_BYTES = 24 * 1024 * 1024
 
@@ -436,7 +443,12 @@ object McuProbe {
         var opened = false
         runCatching {
             ZipFile(sourceDir).use { zip ->
-                for (name in DEX_ENTRIES) {
+                val entries = if (rankOf(pkg) == 0) {
+                    DEX_ENTRIES.take(DEX_ENTRIES_FOR_THE_UNIT)
+                } else {
+                    DEX_ENTRIES.take(1)
+                }
+                for (name in entries) {
                     val entry = zip.getEntry(name) ?: continue
                     if (entry.size <= 0 || entry.size > MAX_DEX_BYTES) continue
                     val bytes = runCatching { zip.getInputStream(entry).use { it.readBytes() } }
