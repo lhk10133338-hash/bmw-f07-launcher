@@ -414,6 +414,13 @@ class PreviewRenderTest {
             "com.ts.main.navigationbar.NaviBarService", "com.ts.bt.BtIntentService",
             "com.ts.MainUI.MainService"
         )
+        // v5.23: the six interfaces the bound services report, by the names the unit's DEX carries.
+        val carIface = "com.ts.tsspeechlib.car.ITsSpeechCar"
+        val fnIface = "com.ts.tsspeechlib.function.ITsSpeechFunction"
+        val busIface = "com.ts.can.ICanBus"
+        val speechIface = "com.ts.tsspeechlib.ITsSpeech"
+        val musicIface = "com.ts.tsspeechlib.music.ITsMusic"
+        val radioIface = "com.ts.tsspeechlib.radio.ITsRadio"
         val report = com.hyteck.bmwf07launcher.mcu.McuReport(
             binder = listOf(
                 com.hyteck.bmwf07launcher.mcu.McuBinder("ts.MainUI", "com.ts.can.ICanBus"),
@@ -473,76 +480,129 @@ class PreviewRenderTest {
                 )
             ),
             binds = listOf(
-                com.hyteck.bmwf07launcher.mcu.McuBind(
-                    "com.ts.tsspeechlib.car.TsCarService", true,
-                    "com.ts.tsspeechlib.car.ITsCarService", null, 38
-                ),
-                com.hyteck.bmwf07launcher.mcu.McuBind(
-                    "com.ts.can.CanDataLogService", false,
-                    reason = "SecurityException: not exported from uid 1000", ms = 4
-                ),
-                com.hyteck.bmwf07launcher.mcu.McuBind(
-                    "com.ts.MainUI.MainService", false,
-                    reason = "SecurityException: not exported from uid 1000", ms = 3
-                )
+                bind("com.ts.tsspeechlib.car.TsCarService", carIface, 17),
+                bind("com.ts.tsspeechlib.function.TsFunctionService", fnIface, 21),
+                bind("com.ts.tsspeechlib.music.TsMusicService", musicIface, 14),
+                bind("com.ts.tsspeechlib.radio.TsRadioService", radioIface, 11),
+                refused("com.ts.can.CanDataLogService", "SecurityException: not exported from uid 1000"),
+                refused("com.ts.MainUI.MainService", "bindService=false (서비스 없음·비공개)"),
+                bind("com.ts.tsspeechlib.TsSpeechService", speechIface, 12),
+                refused("com.ts.car.client.CarClientService", "bindService=false (서비스 없음·비공개)")
             ),
             aidl = listOf(
+                // The car interface as the unit declares it: capitalised getters, three `int[]`
+                // returns, and the setters that are listed but never called.
                 com.hyteck.bmwf07launcher.mcu.McuAidlInterface(
-                    name = "com.ts.tsspeechlib.car.ITsSpeechCar",
+                    name = carIface,
                     pkg = "com.ts.MainUI",
                     methods = listOf(
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getCarSpeed", "int", transaction = 1),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getCarRpm", "int", transaction = 2),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getGearPos", "int", transaction = 3),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getGearName", "java.lang.String", transaction = 4),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getFuelLevel", "int", transaction = 5),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getOilTemp", "int", transaction = 6),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getCoolantTemp", "int", transaction = 7),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("isCarOn", "boolean", transaction = 8),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("isDoorOpen", "boolean", listOf("int"), 9),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("isTpmsWarning", "boolean", transaction = 10),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getVoltage", "int", transaction = 11),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getOutsideTemp", "int", transaction = 12),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("setCarInfo", "void", listOf("int"), 13),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("sendCmd", "void", listOf("java.lang.String"), 14)
+                        m(1, "GetSpeed", "int"), m(2, "GetOilLeftOver", "int"),
+                        m(3, "GetTotalKilometers", "int"), m(4, "GetCarDoorInfo", "int[]"),
+                        m(5, "GetLeftTurnSignal", "boolean"), m(6, "GetRightTurnSignal", "boolean"),
+                        m(7, "GetEmergency", "boolean"), m(8, "GetCarFrRadar", "int[]"),
+                        m(9, "GetCarLrRadar", "int[]"), m(10, "IsCameraMode", "boolean"),
+                        m(11, "GetMcuPowerState", "int"), m(12, "IsAvmAutoEnterSet", "boolean"),
+                        m(13, "getLineEps", "int"),
+                        m(14, "SetCarInfo", "void", "int"), m(15, "SetLanguage", "void", "java.lang.String"),
+                        m(16, "OpenCamera", "void"), m(17, "CloseCamera", "void"),
+                        m(18, "SendCmd", "void", "java.lang.String"), m(19, "StartRecord", "void"),
+                        m(20, "StopRecord", "void"), m(21, "WriteLog", "void", "java.lang.String"),
+                        m(22, "ResetTrip", "void"), m(23, "RequestTpms", "void"),
+                        m(24, "SetVolume", "void", "int"), m(25, "PlayVoice", "void", "java.lang.String"),
+                        m(26, "StopVoice", "void"), m(27, "ClearFault", "void"),
+                        m(28, "OpenAvm", "void"), m(29, "CloseAvm", "void")
+                    ),
+                    stub = true,
+                    proxy = true
+                ),
+                // The function service's interface: the car's values under another service, which
+                // is what the v5.23 bind is for.
+                com.hyteck.bmwf07launcher.mcu.McuAidlInterface(
+                    name = fnIface,
+                    pkg = "com.ts.MainUI",
+                    methods = listOf(
+                        m(1, "GetSpeed", "int"), m(2, "GetOilLeftOver", "int"),
+                        m(3, "GetCarDoorInfo", "int[]"), m(4, "GetCarFrRadar", "int[]"),
+                        m(5, "GetCarLrRadar", "int[]"), m(6, "GetTotalKilometers", "int"),
+                        m(7, "GetLeftTurnSignal", "boolean"), m(8, "GetRightTurnSignal", "boolean"),
+                        m(9, "GetEmergency", "boolean"), m(10, "IsCameraMode", "boolean"),
+                        m(11, "GetMcuPowerState", "int"), m(12, "IsAvmAutoEnterSet", "boolean"),
+                        m(13, "getLineEps", "int")
+                    ) + (14..57).map { m(it, "GetFunc$it", "int") },
+                    stub = true,
+                    proxy = true
+                ),
+                com.hyteck.bmwf07launcher.mcu.McuAidlInterface(
+                    name = busIface,
+                    pkg = "com.ts.car.client",
+                    methods = listOf(
+                        m(1, "GetRpm", "int"), m(2, "GetGear", "int"), m(3, "GetFuel", "int"),
+                        m(4, "GetSpeed", "int"), m(5, "GetDoorState", "int"),
+                        m(6, "GetWheelSpeed", "int"), m(7, "GetTpms", "int[]"),
+                        m(8, "GetCanStatus", "int")
+                    ) + (9..20).map { m(it, "GetBusValue$it", "int") },
+                    stub = true
+                ),
+                com.hyteck.bmwf07launcher.mcu.McuAidlInterface(
+                    name = speechIface,
+                    pkg = "com.ts.MainUI",
+                    methods = listOf(
+                        m(1, "isSpeaking", "boolean"), m(2, "getVolume", "int"),
+                        m(3, "setVolume", "void", "int"), m(4, "isMicMute", "boolean"),
+                        m(5, "getLanguage", "java.lang.String"), m(6, "playTts", "void", "java.lang.String")
                     ),
                     stub = true,
                     proxy = true
                 ),
                 com.hyteck.bmwf07launcher.mcu.McuAidlInterface(
-                    name = "com.ts.tsspeechlib.ITsSpeech",
+                    name = musicIface,
                     pkg = "com.ts.MainUI",
                     methods = listOf(
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("isSpeaking", "boolean", transaction = 1),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getVolume", "int", transaction = 2),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("setVolume", "void", listOf("int"), 3)
+                        m(1, "isPlaying", "boolean"), m(2, "GetVolume", "int"),
+                        m(3, "getTrack", "java.lang.String"), m(4, "setVolume", "void", "int")
                     ),
-                    stub = true,
-                    proxy = true
+                    stub = true
                 ),
                 com.hyteck.bmwf07launcher.mcu.McuAidlInterface(
-                    name = "com.ts.tsspeechlib.bt.ITsSpeechBt",
+                    name = radioIface,
                     pkg = "com.ts.MainUI",
                     methods = listOf(
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("isConnected", "boolean", transaction = 1),
-                        com.hyteck.bmwf07launcher.mcu.McuAidlMethod("getDeviceName", "java.lang.String", transaction = 2)
+                        m(1, "IsOn", "boolean"), m(2, "GetFrequency", "int"),
+                        m(3, "getBand", "java.lang.String"), m(4, "setFrequency", "void", "int")
                     ),
-                    stub = true,
-                    proxy = true
+                    stub = true
                 )
             ),
             calls = listOf(
-                com.hyteck.bmwf07launcher.mcu.McuCall("getCarSpeed():int", 1, "0", ok = true, ms = 4),
-                com.hyteck.bmwf07launcher.mcu.McuCall("getCarRpm():int", 2, "0", ok = true, ms = 3),
-                com.hyteck.bmwf07launcher.mcu.McuCall("getGearPos():int", 3, "3", ok = true, ms = 3),
-                com.hyteck.bmwf07launcher.mcu.McuCall("getGearName():String", 4, "\"D3\"", ok = true, ms = 3),
-                com.hyteck.bmwf07launcher.mcu.McuCall("getFuelLevel():int", 5, "62", ok = true, ms = 4),
-                com.hyteck.bmwf07launcher.mcu.McuCall("getOilTemp():int", 6, "98", ok = true, ms = 3),
-                com.hyteck.bmwf07launcher.mcu.McuCall("getCoolantTemp():int", 7, "92", ok = true, ms = 3),
-                com.hyteck.bmwf07launcher.mcu.McuCall("isCarOn():boolean", 8, "true", ok = true, ms = 3),
-                com.hyteck.bmwf07launcher.mcu.McuCall(
-                    "isTpmsWarning():boolean", 10, "", ok = false, ms = 500, note = "500ms 무응답"
-                )
+                // ①'s interface: twelve read-only getters answered, and the auto-enter setting is
+                // listed but not called (its name carries `Set`).
+                call("GetSpeed():int", 1, "48", carIface),
+                call("GetOilLeftOver():int", 2, "7300", carIface),
+                call("GetTotalKilometers():int", 3, "186432", carIface),
+                call("GetCarDoorInfo():int[]", 4, "[0, 0, 0, 0]", carIface),
+                call("GetLeftTurnSignal():boolean", 5, "false", carIface),
+                call("GetRightTurnSignal():boolean", 6, "false", carIface),
+                call("GetEmergency():boolean", 7, "false", carIface),
+                call("GetCarFrRadar():int[]", 8, "[255, 255, 255, 0]", carIface),
+                call("GetCarLrRadar():int[]", 9, "[255, 255, 255, 0]", carIface),
+                call("IsCameraMode():boolean", 10, "false", carIface),
+                call("GetMcuPowerState():int", 11, "1", carIface),
+                call("getLineEps():int", 13, "54", carIface),
+                // The function service, bound for the first time this build.
+                call("GetSpeed():int", 1, "48", fnIface),
+                call("GetOilLeftOver():int", 2, "7300", fnIface),
+                call("GetCarDoorInfo():int[]", 3, "[0, 0, 0, 0]", fnIface),
+                call("GetCarFrRadar():int[]", 4, "[255, 255, 255, 0]", fnIface),
+                call("GetCarLrRadar():int[]", 5, "[255, 255, 255, 0]", fnIface),
+                call("GetTotalKilometers():int", 6, "186432", fnIface),
+                call("GetLeftTurnSignal():boolean", 7, "false", fnIface),
+                call("GetRightTurnSignal():boolean", 8, "false", fnIface),
+                call("GetEmergency():boolean", 9, "false", fnIface),
+                call("isPlaying():boolean", 1, "true", musicIface),
+                call("GetVolume():int", 2, "14", musicIface),
+                call("IsOn():boolean", 1, "false", radioIface),
+                call("GetFrequency():int", 2, "0", radioIface),
+                call("isSpeaking():boolean", 1, "", speechIface, ok = false, note = "500ms 무응답")
             ),
             dex = mapOf(
                 "com.ts.MainUI" to listOf(
@@ -609,7 +669,7 @@ class PreviewRenderTest {
         binding.tvObdLog.text = (1..9).joinToString("\n") { line ->
             "21:2$line:07  MCU 바인더 ts.MainUI → com.ts.can.ICanBus"
         }
-        binding.tvVersion.text = "BMW MN-Launcher v5.22 · 2560×720 / Android 14"
+        binding.tvVersion.text = "BMW MN-Launcher v5.23 · 2560×720 / Android 14"
 
         // The unit's own width: the block's 140-character lines have to fit without wrapping.
         val width = 2560
@@ -642,6 +702,17 @@ class PreviewRenderTest {
                 line.length <= com.hyteck.bmwf07launcher.mcu.McuProbeText.MAX_LINE
             )
         }
+        // v5.23: the box is longer than it was, so these three say nothing was dropped on the way:
+        // the car's values (②) are there, the vehicle words of the other services (③) are there,
+        // all eight bind attempts are named, and the `저장:` line is still the block's own last line.
+        assertTrue("② the values: $block", block.contains("② 실값 25/26개"))
+        assertTrue("the interface each value came from: $block", block.contains("ITsSpeechFunction: GetSpeed():int=48"))
+        assertTrue("③ the vehicle words: $block", block.contains("③ 차량 메서드"))
+        assertTrue("③ names the function service: $block", block.contains("ITsSpeechFunction: GetSpeed:int"))
+        assertTrue("an int[] value is read whole: $block", block.contains("GetCarDoorInfo():int[]=[0, 0, 0, 0]"))
+        assertTrue("⑥ all eight binds: $block", block.contains("⑥ 바인딩 8: 성공 5 · 거부 3"))
+        assertTrue("nothing was dropped from the end: $block", block.contains("저장: "))
+
         // Nothing in it wraps or is cut: the view's own layout has exactly the block's lines.
         assertEquals(
             "the box laid the block out in ${box.layout?.lineCount} lines, not ${blockLines.size}",
@@ -670,10 +741,37 @@ class PreviewRenderTest {
         canvas.translate(0f, -boxTop.toFloat())
         binding.root.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher-v5.22-Settings-OBD.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher-v5.23-Settings-OBD.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }
+
+    // ------------------------------------------------ v5.23 MCU probe fixture
+
+    /** One method as the vendor's DEX declares it: number, name, return type, parameters. */
+    private fun m(code: Int, name: String, ret: String, vararg params: String) =
+        com.hyteck.bmwf07launcher.mcu.McuAidlMethod(name, ret, params.toList(), code)
+
+    /** One read-only value that answered, with the interface it came from (v5.23). */
+    private fun call(
+        method: String,
+        code: Int,
+        value: String,
+        iface: String,
+        ok: Boolean = true,
+        note: String? = null
+    ) = com.hyteck.bmwf07launcher.mcu.McuCall(
+        method = method, code = code, value = value, ok = ok, ms = if (ok) 3 else 500,
+        note = note, iface = iface
+    )
+
+    /** A service that connected and handed its binder. */
+    private fun bind(cls: String, descriptor: String, ms: Long) =
+        com.hyteck.bmwf07launcher.mcu.McuBind(cls, true, descriptor, null, ms)
+
+    /** A service the platform refused, with the reason as it gave it. */
+    private fun refused(cls: String, reason: String) =
+        com.hyteck.bmwf07launcher.mcu.McuBind(cls, false, reason = reason, ms = 3)
 
     private companion object {
         /** Samples per gauge edge. */

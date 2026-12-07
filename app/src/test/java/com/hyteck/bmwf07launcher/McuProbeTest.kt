@@ -468,8 +468,8 @@ class McuProbeTest {
         assertTrue(text.contains("getCarSpeed():int=118"))
         assertTrue(text.contains("getGearName():String=\"D5\""))
         assertTrue("a refused call keeps its reason", text.contains("getCarRpm():int(실패: 500ms 무응답)"))
-        // v5.22 ③ the other interfaces
-        assertTrue(text.contains("③ 다른 AIDL 1: ITsSpeech(3)"))
+        // v5.23 ③ the other interfaces and their vehicle words (none on this speech one)
+        assertTrue(text.contains("③ 차량 메서드 0개 · 다른 AIDL 1: ITsSpeech(3)"))
         // ④ com.ts.car.client, its components and its DEX core
         assertTrue(text.contains("④ com.ts.car.client · 서비스 2·제공자 0·리시버 1·액션 1·액티비티 2"))
         assertTrue(text.contains("액티비티: .car.client.CarMainActivity"))
@@ -485,7 +485,7 @@ class McuProbeTest {
         assertTrue(text.contains("MainService · 거부 bindService=false"))
         // The order is the brief's: the interface and its values first, then the rest.
         val roles = listOf(
-            "판정:", "① ITsSpeechCar", "② 실값", "③ 다른 AIDL", "④ com.ts.car.client",
+            "판정:", "① ITsSpeechCar", "② 실값", "③ 차량 메서드", "④ com.ts.car.client",
             "⑤ MainUI AIDL", "⑥ 바인딩", "바인더:"
         )
         for (index in 1 until roles.size) {
@@ -554,7 +554,7 @@ class McuProbeTest {
         )
         assertTrue(text.contains("① “ITsSpeechCar” 없음: APK를 읽지 못해 메서드를 알 수 없음"))
         assertTrue(text.contains("② 실값: 연결된 바인더 없음 → 실값 호출 생략"))
-        assertFalse("no empty ③ section is invented", text.contains("③ 다른 AIDL"))
+        assertTrue("③ says the other list is empty instead of going blank", text.contains("③ 차량 메서드 0개 · 다른 AIDL 없음"))
     }
 
     @Test
@@ -577,6 +577,112 @@ class McuProbeTest {
                     McuBind("com.ts.tsspeechlib.car.TsCarService", true, "com.ts.x.ITsCarService")
                 )
             ).verdict
+        )
+    }
+
+    /**
+     * v5.23 — the vehicle words of the interfaces beside `ITsSpeechCar`, and the whole list in the
+     * saved file.
+     *
+     * The brief asks for every method whose name carries rpm, speed, gear, fuel, oil, temp, coolant,
+     * door, tpms, volt, batt, engine, car, can, wheel, steer, radar or signal. The box names the
+     * interface each one belongs to (two services can each have a `GetSpeed`) and the file keeps the
+     * signature and number of every one, including a setter that is never called.
+     */
+    @Test
+    fun theVehicleWordsOfTheOtherInterfacesAreListedWithTheirInterface() {
+        val function = McuAidlInterface(
+            name = "com.ts.tsspeechlib.function.ITsSpeechFunction",
+            pkg = McuProbeText.MAIN_UI,
+            methods = listOf(
+                McuAidlMethod("GetSpeed", "int", transaction = 1),
+                McuAidlMethod("GetOilLeftOver", "int", transaction = 2),
+                McuAidlMethod("GetCarDoorInfo", "int[]", transaction = 3),
+                McuAidlMethod("IsCameraMode", "boolean", transaction = 9),
+                McuAidlMethod("SetCarInfo", "void", listOf("int"), 10)
+            ),
+            stub = true,
+            proxy = true
+        )
+        val canBus = McuAidlInterface(
+            name = "com.ts.can.ICanBus",
+            pkg = McuProbeText.CAR_CLIENT,
+            methods = listOf(
+                McuAidlMethod("GetRpm", "int", transaction = 1),
+                McuAidlMethod("GetGear", "int", transaction = 2),
+                McuAidlMethod("isSpeaking", "boolean", transaction = 3)
+            ),
+            stub = true
+        )
+        val report = McuReport(
+            aidl = listOf(
+                McuAidlInterface(
+                    name = McuAidl.PRIMARY,
+                    pkg = McuProbeText.MAIN_UI,
+                    methods = listOf(McuAidlMethod("getCarSpeed", "int", transaction = 1)),
+                    stub = true
+                ),
+                function,
+                canBus
+            ),
+            seconds = 9.0,
+            at = "17:31"
+        )
+        val text = McuProbeText.summary(report)
+        assertTrue(
+            text,
+            text.contains("③ 차량 메서드 6개 · 다른 AIDL 2: ITsSpeechFunction(5), ICanBus(3)")
+        )
+        assertTrue(
+            text,
+            text.contains("ITsSpeechFunction: GetSpeed:int, GetOilLeftOver:int, GetCarDoorInfo:int[], SetCarInfo:void")
+        )
+        assertTrue(text, text.contains("ICanBus: GetRpm:int, GetGear:int"))
+        assertTrue("a method with no vehicle word stays out", !text.contains("IsCameraMode:int"))
+        assertTrue("the primary's own methods are ①, not repeated", !text.contains("ITsSpeechCar: getCarSpeed"))
+
+        // The file gets every hit with its number and signature, callable or not.
+        val detail = McuProbeText.detail(report)
+        for (line in listOf(
+            "MCU 차량메서드 com.ts.tsspeechlib.function.ITsSpeechFunction code=1 GetSpeed():int 읽기전용",
+            "MCU 차량메서드 com.ts.tsspeechlib.function.ITsSpeechFunction code=3 GetCarDoorInfo():int[] 읽기전용",
+            "MCU 차량메서드 com.ts.tsspeechlib.function.ITsSpeechFunction code=10 SetCarInfo(int):void",
+            "MCU 차량메서드 com.ts.can.ICanBus code=1 GetRpm():int 읽기전용"
+        )) {
+            assertTrue("the file must carry \"$line\": $detail", detail.contains(line))
+        }
+    }
+
+    /** v5.23 — one press binds eight services; the sentence names two and counts the rest. */
+    @Test
+    fun theVerdictNamesTwoOfEightBindsAndCountsTheRest() {
+        val report = McuReport(
+            binds = listOf(
+                McuBind(
+                    "com.ts.tsspeechlib.car.TsCarService", true, McuAidl.PRIMARY, null, 17
+                ),
+                McuBind(
+                    "com.ts.tsspeechlib.function.TsFunctionService", true,
+                    "com.ts.tsspeechlib.function.ITsSpeechFunction", null, 21
+                ),
+                McuBind(
+                    "com.ts.tsspeechlib.music.TsMusicService", true,
+                    "com.ts.tsspeechlib.music.ITsMusic", null, 12
+                ),
+                McuBind(
+                    "com.ts.can.CanDataLogService", false,
+                    reason = "SecurityException: not exported from uid 1000", ms = 4
+                )
+            ),
+            calls = listOf(
+                McuCall("GetSpeed():int", 1, "48", ok = true, ms = 3, iface = "com.ts.tsspeechlib.function.ITsSpeechFunction"),
+                McuCall("IsCameraMode():boolean", 9, "false", ok = true, ms = 2, iface = "com.ts.tsspeechlib.function.ITsSpeechFunction")
+            )
+        )
+        assertEquals(
+            "가능 — TsCarService(com.ts.tsspeechlib.car.ITsSpeechCar), " +
+                "TsFunctionService(com.ts.tsspeechlib.function.ITsSpeechFunction) 외 1개 · 실값 2/2",
+            report.verdict
         )
     }
 

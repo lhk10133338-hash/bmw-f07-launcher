@@ -83,6 +83,20 @@ import java.util.zip.ZipFile
  * `CarClientService` are bound once as well, their descriptors read and unbound — the brief asks for
  * their `interfaceDescriptor` only, not a value.
  *
+ * ## v5.23 — the same press, with the names and arrays the unit really uses
+ *
+ * The car's v5.22 press bound `TsCarService` again (17 ms) and read a single value from twenty-nine
+ * methods: the vendor writes `GetSpeed`, `GetOilLeftOver`, `GetCarDoorInfo` and returns `int[]` from
+ * three of them. [McuAidl] now reads either case and `int[]`, so the same walk asks the thirteen
+ * read-only getters the interface declares, once each ([McuAidl.CALL_BUDGET] is 30).
+ *
+ * Two things are added around that walk: the three speech-library services beside the car one
+ * (`TsFunctionService`, `TsMusicService`, `TsRadioService`) are bound once like the others, and any
+ * service whose descriptor matches an interface in the DEX has that interface's read-only getters
+ * read in the same connection — so a bound `ITsSpeechFunction` is asked for its values, not only for
+ * its name. And every method of every interface that carries a vehicle word ([McuAidl.isVehicleMethod])
+ * is listed under ③ with its interface, whatever it returns and whether or not it may be called.
+ *
  * Nothing is written except the report itself, nothing is sent, installed or started. A broadcast
  * receiver only listens, and the actions are the ones the vendor's own receivers answer. Every step
  * is wrapped on its own, so a refused hidden API, a package the platform hides, an unreadable APK,
@@ -149,15 +163,24 @@ object McuProbe {
     private const val MIN_DEX_BYTES = 0x70
 
     /**
-     * v5.22: the services the brief asks to bind, each with the package that owns it. The first one
-     * is the interface whose getters are called; the rest are bound for their descriptor alone.
+     * The services the brief asks to bind, each with the package that owns it.
+     *
+     * v5.23 adds the three speech-library services the unit declares beside `TsCarService`
+     * (`TsFunctionService`, `TsMusicService`, `TsRadioService`): they are the same vendor library, so
+     * they may hold the same kind of channel — and the function service is the one whose interface
+     * (`ITsSpeechFunction`) names the car's own values. Every target now has its read-only getters
+     * read when its descriptor matches an interface the DEX carries; a service whose interface has
+     * nothing safe to call costs its bind and one line saying why ([readValues]).
      */
     private val BIND_TARGETS = listOf(
         BindTarget(McuProbeText.MAIN_UI, "com.ts.tsspeechlib.car.TsCarService", readValues = true),
-        BindTarget(McuProbeText.MAIN_UI, "com.ts.can.CanDataLogService", readValues = false),
-        BindTarget(McuProbeText.MAIN_UI, "com.ts.MainUI.MainService", readValues = false),
-        BindTarget(McuProbeText.MAIN_UI, "com.ts.tsspeechlib.TsSpeechService", readValues = false),
-        BindTarget(McuProbeText.CAR_CLIENT, "com.ts.car.client.CarClientService", readValues = false)
+        BindTarget(McuProbeText.MAIN_UI, "com.ts.tsspeechlib.function.TsFunctionService", readValues = true),
+        BindTarget(McuProbeText.MAIN_UI, "com.ts.tsspeechlib.music.TsMusicService", readValues = true),
+        BindTarget(McuProbeText.MAIN_UI, "com.ts.tsspeechlib.radio.TsRadioService", readValues = true),
+        BindTarget(McuProbeText.MAIN_UI, "com.ts.can.CanDataLogService", readValues = true),
+        BindTarget(McuProbeText.MAIN_UI, "com.ts.MainUI.MainService", readValues = true),
+        BindTarget(McuProbeText.MAIN_UI, "com.ts.tsspeechlib.TsSpeechService", readValues = true),
+        BindTarget(McuProbeText.CAR_CLIENT, "com.ts.car.client.CarClientService", readValues = true)
     )
 
     /** One `bindService` target: the package, the service class, and whether its getters are read. */
@@ -216,7 +239,8 @@ object McuProbe {
         }
         cancel = false
         isRunning = true
-        lastSummary = "${McuProbeText.HEAD} · 탐지 중… (ITsSpeechCar 메서드·실값·바인딩 5개·방송 3초)"
+        lastSummary = "${McuProbeText.HEAD} · 탐지 중… " +
+            "(ITsSpeechCar 메서드·실값·바인딩 ${BIND_TARGETS.size}개·차량 메서드·방송 3초)"
         val app = context.applicationContext
         Thread({ run(app) }, "MN-MCU").apply {
             isDaemon = true
@@ -688,14 +712,18 @@ object McuProbe {
     ): Triple<List<McuBind>, List<McuCall>, String?> {
         val binds = ArrayList<McuBind>()
         val calls = ArrayList<McuCall>()
-        var callNote: String? = null
+        var firstNote: String? = null
         for (target in BIND_TARGETS) {
             if (cancel) break
             val outcome = attemptBind(app, target, interfaces)
             binds.add(outcome.bind)
             calls.addAll(outcome.calls)
-            if (callNote == null) callNote = outcome.callNote
+            if (firstNote == null) firstNote = outcome.callNote
         }
+        // v5.23: a note is the answer only when no interface answered. Every bound service whose
+        // descriptor is not the car interface would otherwise add "디스크립터가 …" to the ② header,
+        // which reads as a problem although its values are in the list.
+        val callNote = if (calls.isEmpty()) firstNote else null
         return Triple(binds, calls, callNote)
     }
 
@@ -797,7 +825,10 @@ object McuProbe {
         if (iface.readOnly.isEmpty()) {
             return emptyList<McuCall>() to "${iface.simple}에 읽기전용 getter 없음"
         }
+        // v5.23: each value keeps the interface it came from — one press asks four services' getters,
+        // and `GetSpeed` can exist on more than one of them.
         val calls = McuAidl.callGetters(binder, descriptor, iface.readOnly)
+            .map { it.copy(iface = iface.name) }
         val note = if (iface.name == McuAidl.PRIMARY) null else "디스크립터가 $descriptor"
         return calls to note
     }

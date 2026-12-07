@@ -3,7 +3,7 @@ package com.hyteck.bmwf07launcher.mcu
 import java.util.Locale
 
 /**
- * v5.21 (2026-12-07) — what the `올인원 MCU 탐지` press read, and how it is written down.
+ * v5.21–v5.23 (2026-12-07) — what the `올인원 MCU 탐지` press read, and how it is written down.
  *
  * v5.22 answers the question v5.21 opened: the unit's `TsCarService` binds in 36 ms and reports
  * `com.ts.tsspeechlib.car.ITsSpeechCar`, so what is behind that binder? [McuAidl] reads the
@@ -12,6 +12,16 @@ import java.util.Locale
  * method list and the values it returned — ① and ② — before the v5.21 evidence (the other AIDL
  * surfaces, `com.ts.car.client`'s components, MainUI's own AIDL, the bind results) and the v5.20
  * report below it.
+ *
+ * ## v5.23 — the values the unit actually answers
+ *
+ * The car's own press returned one value out of twenty-nine methods: the vendor spells its getters
+ * `GetSpeed`, `GetOilLeftOver`, `GetCarDoorInfo` and returns `int[]` from three of them, which the
+ * v5.22 filter (lower-case `get`/`is`, primitive or `String`) could not match. [McuAidl] now reads
+ * either case and `int[]`, and this file writes what came back — ③ lists the vehicle words of every
+ * *other* interface the bound services expose, because the brief's next question is where rpm, gear,
+ * fuel, doors and TPMS live outside `ITsSpeechCar`. A call carries its interface ([McuCall.iface])
+ * now that one press asks the getters behind four services.
  *
  * The unit is a **Topway** one (`com.ts.MainUI`, `G6BMW.230707(W)`, `YX-BMW-GD-2(TS:176,0)`), and
  * the car's own CAN software inside it names its BMW path `com.ts.can.bmw.zmyt.CanBm…`. The v5.19
@@ -166,11 +176,25 @@ internal data class McuCall(
     val value: String = "",
     val ok: Boolean = false,
     val ms: Long = 0L,
-    val note: String? = null
+    val note: String? = null,
+    /**
+     * v5.23: the interface the value came from (`ITsSpeechFunction`). v5.22 called one interface, so
+     * the signature alone identified the call; one press now asks the getters behind four services,
+     * and two of them can have a `GetSpeed`.
+     */
+    val iface: String = ""
 ) {
-    /** `getCarSpeed():int=0` / `getCarSpeed():int(실패: 500ms 무응답)` — one item in the box. */
-    val display: String
+    /** `getCarSpeed():int=118` / `getCarSpeed():int(실패: 500ms 무응답)` — one item, no interface. */
+    val valueItem: String
         get() = if (ok) "$method=$value" else "$method(실패: ${note ?: "-"})"
+
+    /**
+     * `ITsSpeechCar.getCarSpeed():int=0` — one item in the box. The interface prefix appears only
+     * when the call carries one, so a value read from a single interface reads as it did before;
+     * in a grouped line the interface is named once and [valueItem] is what follows it.
+     */
+    val display: String
+        get() = (if (iface.isNotBlank()) iface.substringAfterLast('.') + "." else "") + valueItem
 }
 
 /**
@@ -291,9 +315,13 @@ internal data class McuReport(
             val ok = binds.filter { it.bound }
             if (ok.isNotEmpty()) {
                 val answered = calls.count { it.ok }
-                return "가능 — " + ok.joinToString(", ") {
+                // v5.23: one press binds eight services, so the sentence names the first two that
+                // connected and counts the rest instead of listing every descriptor (the ⑥ section
+                // has them all, one per line).
+                val named = ok.take(2).joinToString(", ") {
                     "${it.cls.substringAfterLast('.')}(${it.descriptor ?: "-"})"
-                } + if (calls.isEmpty()) "" else " · 실값 $answered/${calls.size}"
+                } + if (ok.size > 2) " 외 ${ok.size - 2}개" else ""
+                return "가능 — $named" + if (calls.isEmpty()) "" else " · 실값 $answered/${calls.size}"
             }
             val aidl = profiles[McuProbeText.CAR_CLIENT]?.aidl.orEmpty()
             return if (aidl.isNotEmpty()) {
@@ -330,9 +358,11 @@ internal object McuProbeText {
      *
      * v5.21 raised it from 28: the three judgement sections (car.client, MainUI AIDL, bind result)
      * sit above everything else and must not be clipped, so the block below them got longer rather
-     * than being cut. The answer itself is inside the first 16 lines, i.e. one photograph.
+     * than being cut. v5.23 raises it again for two sections that grew with the brief — the vehicle
+     * words of every other interface (③) and eight bind attempts instead of three (⑥) — so the
+     * `저장:` line and the notes are still the block's last lines rather than the first it drops.
      */
-    const val MAX_SUMMARY_LINES = 50
+    const val MAX_SUMMARY_LINES = 62
 
     /** How many DEX hints one package names in the box (the full list goes to the log/file). */
     const val MAX_HINTS = 30
@@ -344,8 +374,16 @@ internal object McuProbeText {
      */
     const val MAX_AIDL_METHOD_LINES = 6
 
-    /** v5.22: how many lines the values read from those methods may take. */
-    const val MAX_CALL_LINES = 3
+    /**
+     * How many lines the values read from one interface may take in the flat list.
+     *
+     * v5.23 raised it from 3. When one press reads the getters behind several bound services, the
+     * section does not use this cap: it names each of the first two interfaces once and gives it three
+     * lines ([callLines]), so the car interface's thirteen values and the function service's both fit.
+     * The counts in the section's first line say how many each interface answered, and the file has
+     * all of them.
+     */
+    const val MAX_CALL_LINES = 4
 
     /** How many AIDL names / vehicle API names / action strings one package keeps (v5.21). */
     const val MAX_AIDL = 40
@@ -824,8 +862,8 @@ internal object McuProbeText {
         box.add(head.toString())
         box.add(
             "수: 바인더 ${report.binder.size} · 패키지 ${report.packages.size} · " +
-                "AIDL ${report.aidl.size} · 등록 액션 ${report.actions.size} · " +
-                "방송 ${report.received.size}종 · 로그 ${report.log.size}"
+                "AIDL ${report.aidl.size} · 바인딩 ${report.binds.size} · " +
+                "등록 액션 ${report.actions.size} · 방송 ${report.received.size}종 · 로그 ${report.log.size}"
         )
 
         // v5.21 — the answer first. "이게 될까?" is answered by the bind attempts, and the verdict
@@ -840,8 +878,10 @@ internal object McuProbeText {
         // v5.22 ② — what those getters actually answered on the bound binder.
         box.addAll(callLines(report))
 
-        // v5.22 ③ — the other AIDL surfaces the two APKs carry beside it.
-        box.addAll(otherAidlLines(report))
+        // v5.23 ③ — the vehicle words of every other interface the services expose, and the count
+        // of the rest. This is where the next version looks for rpm, gear, fuel, doors and TPMS
+        // outside `ITsSpeechCar`, with the interface each method belongs to.
+        box.addAll(vehicleLines(report))
 
         // ④ com.ts.car.client: its components, then what its DEX names — AIDL, actions, the
         //    vehicle-data methods. This is the page the button was pressed for.
@@ -920,9 +960,22 @@ internal object McuProbeText {
             iface.note?.let { out.add("MCU AIDL 메모 ${iface.name}: $it") }
         }
         report.aidlNote?.let { out.add("MCU AIDL 없음: $it") }
+        // v5.23 ③ in full: every method of every interface that names a vehicle value, with its
+        // interface, its number and the type it answers. The box can only show the first two
+        // interfaces; this is the list the next version is built from.
+        for (iface in report.aidl) {
+            for (method in iface.methods) {
+                if (!McuAidl.isVehicleMethod(method.name)) continue
+                out.add(
+                    "MCU 차량메서드 ${iface.name} " + (method.transaction?.let { "code=$it" } ?: "code=?") +
+                        " " + method.signature + (if (method.readOnly) " 읽기전용" else "")
+                )
+            }
+        }
         for (call in report.calls) {
             out.add(
-                "MCU 실값 ${call.method} = " + (if (call.ok) call.value else "실패(" + (call.note ?: "") + ")") +
+                "MCU 실값 " + (if (call.iface.isNotBlank()) call.iface.substringAfterLast('.') + "." else "") +
+                    call.method + " = " + (if (call.ok) call.value else "실패(" + (call.note ?: "") + ")") +
                     " · code ${call.code} · ${call.ms}ms"
             )
         }
@@ -1032,23 +1085,84 @@ internal object McuProbeText {
             return listOf(clip("② 실값: " + (report.callNote ?: "호출 없음")))
         }
         val ok = report.calls.count { it.ok }
+        // v5.23: when more than one interface answered, the first line says how each one did, because
+        // the list below names only the first two interfaces' values and counts the rest.
+        val byIface = report.calls.filter { it.iface.isNotBlank() }
+            .groupBy { it.iface.substringAfterLast('.') }
+        val breakdown = if (byIface.size > 1) {
+            " (" + byIface.entries.joinToString(", ") { entry ->
+                "${entry.key} ${entry.value.count { it.ok }}/${entry.value.size}"
+            } + ")"
+        } else {
+            ""
+        }
         val out = ArrayList<String>()
         out.add(
             clip(
-                "② 실값 $ok/${report.calls.size}개" +
+                "② 실값 $ok/${report.calls.size}개$breakdown" +
                     (report.callNote?.let { " · $it" } ?: "")
             )
         )
-        out.addAll(wrap("  ", report.calls.map { it.display }, maxLines = MAX_CALL_LINES))
+        if (byIface.size <= 1) {
+            // One interface (v5.22's press): the flat list, every item whole.
+            out.addAll(wrap("  ", report.calls.map { it.display }, maxLines = MAX_CALL_LINES))
+            return out
+        }
+        // Several interfaces: the interface is named once per line group, so the items stay short
+        // enough that the car's values and the function service's both fit in the box.
+        for ((index, entry) in byIface.entries.withIndex()) {
+            if (index >= 2) break
+            // Three lines each: the car interface's thirteen values fit whole, and the function
+            // service's nine fit beside them without pushing the sections below out of the box.
+            out.addAll(
+                wrap("  ${entry.key}: ", entry.value.map { it.valueItem }, maxLines = 3)
+            )
+        }
+        if (byIface.size > 2) {
+            out.add(clip("  … 나머지 ${byIface.size - 2}개 인터페이스의 값은 로그·파일에"))
+        }
         return out
     }
 
-    /** v5.22 ③ — the other AIDL interfaces the same two APKs carry, by method count. */
-    private fun otherAidlLines(report: McuReport): List<String> {
+    /**
+     * v5.23 ③ — the vehicle words of the interfaces beside `ITsSpeechCar`, and the count of the
+     * others.
+     *
+     * The brief asks for every method whose name carries `rpm`, `speed`, `gear`, `fuel`, `oil`,
+     * `temp`, `coolant`, `door`, `tpms`, `volt`, `batt`, `engine`, `car`, `can`, `wheel`, `steer`,
+     * `radar` or `signal`, wherever it was found. The primary interface's own methods are already ①,
+     * so this section starts after it and names the interface a method belongs to — two of the
+     * services can each have a `GetSpeed`. Whatever does not fit under the two interfaces is counted
+     * here and written in full to the file ([detail]).
+     */
+    private fun vehicleLines(report: McuReport): List<String> {
         val rest = report.aidl.drop(1)
-        if (rest.isEmpty()) return emptyList()
-        val items = rest.map { iface -> "${iface.simple}(${iface.methods.size})" }
-        return wrap("③ 다른 AIDL ${rest.size}: ", items, maxLines = 1)
+        val hits = rest.map { iface ->
+            iface to iface.methods.filter { McuAidl.isVehicleMethod(it.name) }
+        }.filter { it.second.isNotEmpty() }
+        val head = StringBuilder("③ 차량 메서드 ").append(hits.sumOf { it.second.size }).append("개")
+        if (rest.isEmpty()) {
+            head.append(" · 다른 AIDL 없음")
+        } else {
+            head.append(" · 다른 AIDL ").append(rest.size).append(": ")
+                .append(rest.take(4).joinToString(", ") { "${it.simple}(${it.methods.size})" })
+            if (rest.size > 4) head.append(" …")
+        }
+        val out = ArrayList<String>()
+        out.add(clip(head.toString()))
+        for ((iface, methods) in hits.take(2)) {
+            out.addAll(
+                chunk(
+                    "  ${iface.simple}: " + methods.joinToString(", ") {
+                        it.name + ":" + McuAidl.short(it.ret)
+                    },
+                    maxLines = 2,
+                    indent = "    "
+                )
+            )
+        }
+        if (hits.size > 2) out.add(clip("  … 나머지 ${hits.size - 2}개 인터페이스는 로그·파일에"))
+        return out
     }
 
     private fun binderItems(report: McuReport): List<String> {

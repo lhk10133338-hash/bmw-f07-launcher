@@ -35,26 +35,56 @@ import java.util.concurrent.TimeoutException
  * Every call runs on its own worker thread with a timeout, so a vendor method that never answers
  * costs the press one line (`500ms 무응답`) instead of hanging the settings screen. The binder is
  * unbound by the caller right after, on the probe's thread.
+ *
+ * ## v5.23 — the names the unit actually writes, and the arrays it actually answers
+ *
+ * The v5.22 press on the car returned one value out of twenty-nine methods: the vendor's interface
+ * spells its getters `GetSpeed`, `GetOilLeftOver`, `GetCarDoorInfo` — the class came out of a Windows
+ * build, so the verbs are capitalised — and v5.22's filter was plain `get…`/`is…`. Three of those
+ * getters also return `int[]` (`[I`), which v5.22 never read even when it called one. So:
+ *
+ *  - [isReadOnly] accepts the verb in any case and keeps the word boundary after it, so `GetSpeed`,
+ *    `GETSPEED` and `getLineEps` are getters while `issue`, `island` and `getter` are not;
+ *  - `int[]` is read with `Parcel.createIntArray()` and written as `[1, 2, …]`;
+ *  - a method whose name carries a vehicle word ([isVehicleMethod]) is listed by name and number
+ *    even when it is not callable — a setter still says which value the MCU keeps.
+ *
+ * The safety rule is unchanged and is still the whole contract of this class: no parameters, a
+ * simple return, no mutating verb anywhere in the name, and a second check inside [callGetters].
  */
 internal object McuAidl {
 
     /** The one interface the brief names, and the one the bound binder reports. */
     const val PRIMARY = "com.ts.tsspeechlib.car.ITsSpeechCar"
 
-    /** How many read-only calls one press makes. */
-    const val CALL_BUDGET = 20
+    /**
+     * How many read-only calls one interface may cost one press.
+     *
+     * v5.23 raised it from 20 to 30: `ITsSpeechCar` carries thirteen read-only getters (the unit's
+     * own list, 2026-12-07) and the interfaces behind the neighbouring services add theirs, so the
+     * cap has to sit above the one the brief names — one press must ask every getter of the car
+     * interface in a single walk, and still stop before a vendor interface with a hundred.
+     */
+    const val CALL_BUDGET = 30
 
     /** How long one call may take before it is written down as unanswered. */
     const val CALL_TIMEOUT_MS = 500L
 
-    /** The return types whose reply can be read without a parcelable and a class loader. */
+    /**
+     * The return types whose reply can be read without a parcelable and a class loader.
+     *
+     * `int[]` (the `[I` of the brief) is here because the unit's own getters answer arrays: on
+     * `ITsSpeechCar`, `GetCarDoorInfo`, `GetCarFrRadar` and `GetCarLrRadar` return `int[]`, and a
+     * parcel writes an array as a length followed by its elements, which `createIntArray()` reads
+     * whole. A `String[]` or a parcelable would need a class loader this app does not have.
+     */
     private val SIMPLE_RETURNS = setOf(
         "int", "long", "short", "byte", "char", "boolean", "float", "double",
-        "java.lang.String"
+        "java.lang.String", "int[]"
     )
 
-    /** A getter's shape: `getSpeed`, `isCarOn` — a verb, a capital, then a name. */
-    private val GETTER = Regex("^(get|is)[A-Z][A-Za-z0-9_]{0,60}$")
+    /** The verbs a getter starts with, in the order the unit writes them. */
+    private val GETTER_VERBS = listOf("get", "is")
 
     /**
      * Verbs that change the unit or the car. A name that carries one is not called even when it
@@ -179,15 +209,90 @@ internal object McuAidl {
     }
 
     /**
-     * True only for a method this probe may call: no parameters, a primitive or `String` return,
-     * a `get`/`is` name, and no mutating verb anywhere in that name.
+     * v5.23 — true for a getter's name whatever case the vendor wrote the verb in.
+     *
+     * The unit's interface is `GetSpeed`, `GetOilLeftOver`, `IsCameraMode`, with `getLineEps` beside
+     * them, so a case-sensitive `get`/`is` found one method and left the rest unread. The verb is now
+     * matched in either case, and what keeps an ordinary word out is the boundary after it: the next
+     * character must start a new word — a capital (`GetSpeed`, `getLineEps`), a digit (`get2`), or an
+     * underscore (`get_door`) — so `issue`, `island` and `getter` are not getters.
+     */
+    fun isGetterName(name: String): Boolean {
+        if (name.isEmpty() || name.length > 64) return false
+        if (!name.all { it.isLetterOrDigit() || it == '_' }) return false
+        val verb = GETTER_VERBS.firstOrNull { name.startsWith(it, ignoreCase = true) } ?: return false
+        if (name.length <= verb.length) return false
+        val next = name[verb.length]
+        return next.isUpperCase() || next.isDigit() || next == '_'
+    }
+
+    /**
+     * True only for a method this probe may call: no parameters, a simple return (primitive,
+     * `String` or `int[]`), a `get`/`is` name in any case, and no mutating verb anywhere in it.
      */
     fun isReadOnly(name: String, ret: String, params: List<String>): Boolean {
         if (params.isNotEmpty()) return false
         if (ret !in SIMPLE_RETURNS) return false
-        if (!GETTER.matches(name)) return false
+        if (!isGetterName(name)) return false
         val lower = name.lowercase(Locale.US)
         return MUTATING.none { lower.contains(it) }
+    }
+
+    /**
+     * v5.23 — the vehicle words the brief names. A method that carries one is listed under ③ even
+     * when it cannot be called: a setter names a value the MCU keeps just as a getter does, and the
+     * question that section answers is where the car's data lives.
+     */
+    val VEHICLE_KEYS = listOf(
+        "rpm", "speed", "gear", "fuel", "oil", "temp", "coolant", "door", "tpms", "volt",
+        "batt", "engine", "car", "can", "wheel", "steer", "radar", "signal"
+    )
+
+    /**
+     * v5.23 — true when [name] carries a vehicle word: `GetCarDoorInfo`, `engine_speed`, `TpmsData`.
+     *
+     * A longer word is matched anywhere inside the name, because `Voltage`, `Coolant` and
+     * `Temperature` carry theirs inside a longer word and no English word carries `rpm`, `gear`,
+     * `fuel` or `tpms` by accident. The two three-letter words that do hide in ordinary words are
+     * matched as words of their own — `Car`/`CAN` at a capital beginning a camel word, or the whole
+     * segment (`can_bus`, `.can.`) — so `cancel`, `candidate`, `scan` and `care` name nothing.
+     */
+    fun isVehicleMethod(name: String): Boolean {
+        if (name.isEmpty() || name.length > 96) return false
+        val lower = name.lowercase(Locale.US)
+        if (VEHICLE_KEYS.any { it != "can" && it != "car" && lower.contains(it) }) return true
+        return hasWord(name, "car") || hasWord(name, "can")
+    }
+
+    /**
+     * True when [name] carries [token] as a word of its own: `GetCar`, `CarDoorInfo`, `car_bus`,
+     * `canbus`. A capital begins a camel word only when what follows it does not continue a lowercase
+     * word — `CarD…` yes, `Care…` no — and a segment must stand between non-letters.
+     */
+    fun hasWord(name: String, token: String): Boolean {
+        val lower = name.lowercase(Locale.US)
+        var from = 0
+        while (true) {
+            val index = lower.indexOf(token, from)
+            if (index < 0) return false
+            val before = name.getOrNull(index - 1)
+            val after = name.getOrNull(index + token.length)
+            if (name[index].isUpperCase() &&
+                (after == null || !after.isLetter() || after.isUpperCase() ||
+                    after.isDigit() || after == '_')
+            ) {
+                return true
+            }
+            val startOk = before == null || !before.isLetter() || before == '_'
+            val endOk = after == null || !after.isLetter()
+            if (startOk && endOk) return true
+            // `canbus` is one word of the unit's own even though `b` follows the token; `scanbus`
+            // is not, so the compound form also has to start a segment.
+            if ((before == null || !before.isLetter()) && lower.startsWith(token + "bus", index)) {
+                return true
+            }
+            from = index + 1
+        }
     }
 
     /** The short form of a type for the box: `java.lang.String` → `String`, `int` → `int`. */
@@ -303,6 +408,16 @@ internal object McuAidl {
         "float" -> "%.1f".format(Locale.US, reply.readFloat())
         "double" -> "%.1f".format(Locale.US, reply.readDouble())
         "java.lang.String" -> reply.readString()?.let { "\"" + it.take(40) + "\"" } ?: "null"
+        // v5.23: `int[]` is a parcel's own array — a length, then the elements — and the unit's
+        // door/radar getters answer with one. A long answer is shown short here; the whole of it
+        // is one value in the box, and the call's own line in the file keeps the same form.
+        "int[]" -> reply.createIntArray()?.let { values ->
+            if (values.size <= 16) {
+                values.joinToString(", ", prefix = "[", postfix = "]")
+            } else {
+                values.take(16).joinToString(", ", prefix = "[", postfix = ", …] (${values.size})")
+            }
+        } ?: "null"
         else -> "(미지원)"
     }
 }

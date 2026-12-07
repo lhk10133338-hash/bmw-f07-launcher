@@ -39,6 +39,8 @@ class McuAidlCallTest {
         const val REFUSED = 5
         const val SILENT = 6
         const val SETTER = 9
+        const val DOORS = 10
+        const val LONG_ARRAY = 11
     }
 
     /** A binder that answers the way the unit's own `ITsSpeechCar.Stub` would. */
@@ -79,6 +81,17 @@ class McuAidlCallTest {
                     Thread.sleep(3_000)
                     return true
                 }
+                DOORS -> {
+                    // `int[]` on the wire: a length, then the elements (what `writeIntArray` writes).
+                    reply.writeNoException()
+                    reply.writeIntArray(intArrayOf(0, 1, 0, 1))
+                    return true
+                }
+                LONG_ARRAY -> {
+                    reply.writeNoException()
+                    reply.writeIntArray(IntArray(20) { it })
+                    return true
+                }
                 INTERFACE_TRANSACTION -> {
                     reply.writeString(descriptor)
                     return true
@@ -112,6 +125,44 @@ class McuAidlCallTest {
         assertEquals("true", calls[2].value)
         assertEquals("81", calls[3].value)
         assertEquals(listOf(SPEED, GEAR_NAME, CAR_ON, ATF_TEMP), binder.codes)
+    }
+
+    /**
+     * v5.23 — the unit's `int[]` getters (`GetCarDoorInfo`, `GetCarFrRadar`, `GetCarLrRadar`).
+     *
+     * A parcel writes an array as its length followed by its elements; reading it with `readInt`
+     * would take the length for the value and leave the rest of the reply unread, so this drives the
+     * same `transact` the generated `Proxy` would make and compares the array as it comes back.
+     */
+    @Test
+    fun anIntArrayReplyIsReadWhole() {
+        val binder = FakeCarBinder()
+        val calls = McuAidl.callGetters(
+            binder,
+            descriptor,
+            listOf(
+                method("GetCarDoorInfo", "int[]", DOORS),
+                method("GetCarFrRadar", "int[]", LONG_ARRAY)
+            )
+        )
+        assertEquals(2, calls.size)
+        assertTrue(calls.all { it.ok })
+        assertEquals("[0, 1, 0, 1]", calls[0].value)
+        // A long array is shown short in the box and says how long it was.
+        assertTrue(calls[1].value, calls[1].value.startsWith("[0, 1, 2,") && calls[1].value.endsWith(", …] (20)"))
+        assertEquals(listOf(DOORS, LONG_ARRAY), binder.codes)
+    }
+
+    /** v5.23 — a value keeps the interface it came from, now that one press asks four services. */
+    @Test
+    fun aValueNamesItsInterface() {
+        val binder = FakeCarBinder()
+        val calls = McuAidl.callGetters(
+            binder,
+            descriptor,
+            listOf(method("GetSpeed", "int", SPEED))
+        ).map { it.copy(iface = "com.ts.tsspeechlib.function.ITsSpeechFunction") }
+        assertEquals("ITsSpeechFunction.GetSpeed():int=118", calls.single().display)
     }
 
     @Test
