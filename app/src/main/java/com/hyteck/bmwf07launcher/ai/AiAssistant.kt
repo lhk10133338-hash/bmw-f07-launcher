@@ -21,7 +21,12 @@ class AiAssistant(
     private val carState: () -> AiCarState,
     private val onPhase: (AiSession.Phase, String?) -> Unit,
     private val onLevel: (Float) -> Unit,
-    private val onOutcome: (AiSession.Outcome) -> Unit
+    private val onOutcome: (AiSession.Outcome) -> Unit,
+    /**
+     * v5.30 — the launcher's media card, the third opinion on whether music is playing before the
+     * orb asks its question (see [AiMediaGate]). Null when there is no launcher screen.
+     */
+    musicCard: () -> com.hyteck.bmwf07launcher.media.NowPlaying.Snapshot? = { null }
 ) {
 
     private val appContext = context.applicationContext
@@ -31,7 +36,7 @@ class AiAssistant(
 
     private val recorder = AiRecorder(appContext)
     private val speaker = AiSpeaker(appContext)
-    private val media = AiMediaGate(appContext)
+    private val media = AiMediaGate(appContext, musicCard)
 
     private val busy = AtomicBoolean(false)
 

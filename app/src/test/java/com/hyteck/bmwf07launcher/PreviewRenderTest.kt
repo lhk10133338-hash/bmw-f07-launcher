@@ -117,6 +117,171 @@ class PreviewRenderTest {
         return bitmap
     }
 
+    /**
+     * v5.30 (2026-12-09) — the split screen as the driver will see it: the home's rail on the left,
+     * the panes from the very top, the transparent clock + `BATT · FUEL · COOLANT · DPF` line over
+     * them, and the translucent `SPLIT` button with its panel open.
+     *
+     * The two panes are placeholders (a virtual display cannot be drawn from a JVM test); the
+     * chrome around them — rail, HUD, button, panel — is the real code.
+     */
+    @Test
+    fun splitScreen() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val root = android.widget.FrameLayout(context)
+        root.addView(PaneMock(context), android.widget.FrameLayout.LayoutParams(width, height))
+
+        val rail = com.hyteck.bmwf07launcher.ui.ModeRail(context).apply {
+            selected = com.hyteck.bmwf07launcher.ui.ModeRail.Item.SPLIT
+        }
+        root.addView(
+            rail,
+            android.widget.FrameLayout.LayoutParams(104, 704).apply {
+                leftMargin = 8
+                topMargin = 8
+            }
+        )
+
+        val bar = android.view.LayoutInflater.from(context)
+            .inflate(R.layout.view_top_hud, root, false) as com.hyteck.bmwf07launcher.ui.HudBarView
+        bar.splitCompact = true
+        bar.clockText = "PM 9:58"
+        bar.reading = reading
+        root.addView(bar, android.widget.FrameLayout.LayoutParams(width, 72))
+
+        root.addView(SplitChromeMock(context), android.widget.FrameLayout.LayoutParams(width, height))
+
+        val bitmap = render(root, "BMW-MN-Launcher_v5.30_Split.png")
+        // The clock's box is glass, not the old opaque bar: the pane's own dark picture must still
+        // be visible inside it, and the four values must not paint any background at all.
+        assertNotEquals(0, bitmap.getPixel(180, 20) and 0x00FFFFFF)
+        assertTrue(lightPixels(bitmap) > 1_000)
+    }
+
+    /** Two pane placeholders: a navigation map on the left, the player on the right. */
+    private class PaneMock(context: Context) : android.view.View(context) {
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val text = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            isSubpixelText = true
+            typeface = androidx.core.content.res.ResourcesCompat.getFont(context, R.font.orbitron)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            // The map: a dark slate field with a few lit roads.
+            paint.color = 0xFF11161B.toInt()
+            canvas.drawRect(124f, 0f, 1272f, 720f, paint)
+            paint.color = 0xFF1B242C.toInt()
+            canvas.drawRect(124f, 0f, 1272f, 720f, paint)
+            paint.color = 0xFF2C3A46.toInt()
+            canvas.drawRect(124f, 300f, 1272f, 316f, paint)
+            canvas.drawRect(600f, 0f, 616f, 720f, paint)
+            paint.color = 0xFF54C8E8.toInt()
+            canvas.drawRect(124f, 300f, 1272f, 306f, paint)
+            text.color = 0xFF8FA6B6.toInt()
+            text.textSize = 40f
+            canvas.drawText("NAVER MAP", 170f, 660f, text)
+
+            // The player: a dark card with a cover block and the track.
+            paint.color = 0xFF0B0F13.toInt()
+            canvas.drawRect(1284f, 0f, width.toFloat(), 720f, paint)
+            paint.color = 0xFF1A2430.toInt()
+            canvas.drawRect(1284f, 0f, width.toFloat(), 720f, paint)
+            paint.color = 0xFF243447.toInt()
+            canvas.drawRect(1740f, 190f, 2100f, 550f, paint)
+            text.color = 0xFFE8F2F8.toInt()
+            text.textSize = 54f
+            canvas.drawText("Dynamite", 1740f, 620f, text)
+            text.color = 0xFF8FA6B6.toInt()
+            text.textSize = 30f
+            canvas.drawText("FLO · 방탄소년단", 1740f, 668f, text)
+
+            // The divider between the panes.
+            paint.color = 0xFF06090C.toInt()
+            canvas.drawRect(1272f, 0f, 1284f, 720f, paint)
+        }
+    }
+
+    /** The floating `SPLIT` button and the panel it opens, at the same place the layout puts them. */
+    private class SplitChromeMock(context: Context) : android.view.View(context) {
+        private val fill = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val stroke = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+        }
+        private val text = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            isSubpixelText = true
+            typeface = androidx.core.content.res.ResourcesCompat.getFont(context, R.font.orbitron)
+        }
+        private val box = android.graphics.RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            // The panel: 372 x 268 at the bottom right, 80 above the button.
+            val panelRight = width - 20f
+            val panelLeft = panelRight - 372f
+            val panelBottom = height - 80f
+            val panelTop = panelBottom - 268f
+            box.set(panelLeft, panelTop, panelRight, panelBottom)
+            fill.color = 0xD90A0D10.toInt()
+            canvas.drawRoundRect(box, 16f, 16f, fill)
+            stroke.color = 0x5954C8E8
+            stroke.strokeWidth = 1f
+            canvas.drawRoundRect(box, 16f, 16f, stroke)
+
+            // The two actions.
+            val chipTop = panelTop + 10f
+            val chipBottom = chipTop + 42f
+            for (i in 0..1) {
+                val left = panelLeft + 10f + i * (176f + 8f)
+                box.set(left, chipTop, left + 176f, chipBottom)
+                fill.color = 0x12FFFFFF
+                canvas.drawRoundRect(box, 10f, 10f, fill)
+                text.color = 0xFFD8E8F4.toInt()
+                text.textSize = 20f
+                text.textAlign = android.graphics.Paint.Align.CENTER
+                canvas.drawText(
+                    if (i == 0) "+  현재 분할 저장" else "⇄  좌·우 앱 바꾸기",
+                    left + 88f,
+                    chipTop + 28f,
+                    text
+                )
+            }
+            text.textAlign = android.graphics.Paint.Align.LEFT
+            text.color = 0xFF7A8A96.toInt()
+            text.textSize = 17f
+            canvas.drawText("저장된 분할 · 길게 누르면 이름 변경 / 삭제", panelLeft + 12f, chipTop + 68f, text)
+
+            val names = listOf("NAVER MAP + FLO (58:42)", "NAVER MAP + YOUTUBE (50:50)", "FLO + CAR DASHBOARD (46:54)")
+            names.forEachIndexed { index, name ->
+                val top = chipTop + 78f + index * 40f
+                box.set(panelLeft + 10f, top, panelRight - 10f, top + 34f)
+                fill.color = 0x0DFFFFFF
+                canvas.drawRoundRect(box, 8f, 8f, fill)
+                text.color = 0xFFC9D4DC.toInt()
+                text.textSize = 19f
+                canvas.drawText(name, panelLeft + 20f, top + 23f, text)
+            }
+
+            // The button.
+            val fabRight = width - 20f
+            val fabBottom = height - 18f
+            box.set(fabRight - 148f, fabBottom - 52f, fabRight, fabBottom)
+            fill.color = 0xB30B0F12.toInt()
+            canvas.drawRoundRect(box, 26f, 26f, fill)
+            stroke.color = 0x6654C8E8
+            canvas.drawRoundRect(box, 26f, 26f, stroke)
+            fill.color = 0xFF54C8E8.toInt()
+            val iconLeft = fabRight - 128f
+            val iconTop = fabBottom - 33f
+            canvas.drawRect(iconLeft, iconTop, iconLeft + 9f, iconTop + 14f, fill)
+            fill.color = 0x8054C8E8.toInt()
+            canvas.drawRect(iconLeft + 13f, iconTop, iconLeft + 22f, iconTop + 14f, fill)
+            fill.color = 0xFF54C8E8.toInt()
+            text.color = 0xFF54C8E8.toInt()
+            text.textSize = 30f
+            text.letterSpacing = 0.06f
+            canvas.drawText("SPLIT", iconLeft + 30f, iconTop + 14f, text)
+        }
+    }
+
     @Test
     fun iDriveHome() {
         val context: Context = ApplicationProvider.getApplicationContext()

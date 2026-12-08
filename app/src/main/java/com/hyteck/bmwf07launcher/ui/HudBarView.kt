@@ -77,6 +77,21 @@ class HudBarView @JvmOverloads constructor(
             invalidate()
         }
 
+    /**
+     * v5.30 (2026-12-09) — the split screen's overlay form: no bar, no logo, no badge/gear/speed.
+     *
+     * The user's *"위에 로고라인은 삭제하고 … 시계 베터리 연료 냉각수 dpf 만 투명바탕에 글자색은 기존꺼
+     * 유지해서 위에 덮자"*: the same view, the same typefaces and the same value colours, drawn over
+     * the panes instead of in a bar of its own. The clock gets a dark glass box ([drawCompact]) so it
+     * reads at a glance; the four values stay on a transparent background.
+     */
+    var splitCompact: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
     private val orbitron: Typeface =
         ResourcesCompat.getFont(context, R.font.orbitron) ?: Typeface.SANS_SERIF
     private val orbitronBold: Typeface = Typeface.create(orbitron, Typeface.BOLD)
@@ -97,6 +112,9 @@ class HudBarView @JvmOverloads constructor(
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val path = Path()
     private val logoRect = RectF()
+
+    /** Scratch rectangle for the split overlay's clock box. */
+    private val box = RectF()
 
     /** Set once per height; the paint sizes only change when the bar is re-measured. */
     private var appliedHeight = -1f
@@ -133,6 +151,12 @@ class HudBarView @JvmOverloads constructor(
             applySizes(h)
         }
         val s = h / BASE_HEIGHT
+
+        // v5.30 — the split screen's form: everything the driver asked to keep, nothing else.
+        if (splitCompact) {
+            drawCompact(canvas, h, s)
+            return
+        }
 
         drawBackground(canvas, w, h, s)
 
@@ -171,30 +195,8 @@ class HudBarView @JvmOverloads constructor(
     // ------------------------------------------------------------------- cells
 
     private fun drawCells(canvas: Canvas, m: Metrics, h: Float, s: Float) {
-        val baselineLabel = h * LABEL_BASELINE
-        val baselineValue = h * VALUE_BASELINE
         for (index in 0 until CELL_COUNT) {
-            val center = (index + 0.5f) * m.cellWidth
-            val regen = index == CELL_DPF && reading.regen
-            val label = if (regen) "DPF REGEN" else CELL_LABELS[index]
-            text.typeface = orbitron
-            text.textSize = labelSize * (if (regen && m.cellWidth < labelLong) 0.82f else 1f)
-            text.letterSpacing = if (regen) 0.06f else LABEL_TRACKING
-            text.textAlign = Paint.Align.CENTER
-            text.color = if (regen) REGEN else LABEL
-            canvas.drawText(label, center, baselineLabel, text)
-
-            val runs = when (index) {
-                CELL_BATT -> runs(reading.battery?.let { "%.1f".format(it) }, "V", VALUE_BATT)
-                CELL_COOLANT -> runs(reading.coolant?.toString(), "°C", VALUE_COOLANT)
-                CELL_OIL -> runs(reading.oil?.toString(), "°C", VALUE_OIL)
-                CELL_ATF -> runs(reading.atf?.toString(), "°C", VALUE_ATF)
-                CELL_BOOST -> runs(reading.boostBar?.let { "%.1f".format(it) }, "bar", VALUE_BOOST)
-                CELL_DPF -> runs(reading.dpfGrams?.toString(), "g", if (regen) REGEN else VALUE_DPF)
-                CELL_ECON -> runs(reading.econKmL?.let { "%.1f".format(it) }, "km/L", VALUE_ECON)
-                else -> runs(reading.fuelPct?.toString(), "%", VALUE_FUEL)
-            }
-            drawRuns(canvas, runs, center, baselineValue)
+            drawCell(canvas, index, (index + 0.5f) * m.cellWidth, h, m.cellWidth)
         }
         // The separators come last so a long value never paints over one.
         fill.shader = null
@@ -202,6 +204,75 @@ class HudBarView @JvmOverloads constructor(
         for (index in 1..CELL_COUNT) {
             val x = index * m.cellWidth
             canvas.drawRect(x, h * SEP_TOP, x + max(1f, s), h * SEP_BOTTOM, fill)
+        }
+    }
+
+    /** One labelled value, centred on [center] — the bar's cells and the split overlay share it. */
+    private fun drawCell(canvas: Canvas, index: Int, center: Float, h: Float, width: Float) {
+        val baselineLabel = h * LABEL_BASELINE
+        val baselineValue = h * VALUE_BASELINE
+        val regen = index == CELL_DPF && reading.regen
+        val label = if (regen) "DPF REGEN" else CELL_LABELS[index]
+        text.typeface = orbitron
+        text.textSize = labelSize * (if (regen && width < labelLong) 0.82f else 1f)
+        text.letterSpacing = if (regen) 0.06f else LABEL_TRACKING
+        text.textAlign = Paint.Align.CENTER
+        text.color = if (regen) REGEN else LABEL
+        canvas.drawText(label, center, baselineLabel, text)
+
+        val runs = when (index) {
+            CELL_BATT -> runs(reading.battery?.let { "%.1f".format(it) }, "V", VALUE_BATT)
+            CELL_COOLANT -> runs(reading.coolant?.toString(), "°C", VALUE_COOLANT)
+            CELL_OIL -> runs(reading.oil?.toString(), "°C", VALUE_OIL)
+            CELL_ATF -> runs(reading.atf?.toString(), "°C", VALUE_ATF)
+            CELL_BOOST -> runs(reading.boostBar?.let { "%.1f".format(it) }, "bar", VALUE_BOOST)
+            CELL_DPF -> runs(reading.dpfGrams?.toString(), "g", if (regen) REGEN else VALUE_DPF)
+            CELL_ECON -> runs(reading.econKmL?.let { "%.1f".format(it) }, "km/L", VALUE_ECON)
+            else -> runs(reading.fuelPct?.toString(), "%", VALUE_FUEL)
+        }
+        drawRuns(canvas, runs, center, baselineValue)
+    }
+
+    /**
+     * v5.30 — the split screen's top line: the clock in its own glass box, then `BATT · FUEL ·
+     * COOLANT · DPF` on nothing at all.
+     *
+     * The row starts where the panes start (right of the 104 px rail and its 12 px gap) and is laid
+     * out in ratios of the bar height, so it is the F1 bar's own typography at the same size — only
+     * the bar, the logo, the badge and the instrument cells are gone.
+     */
+    private fun drawCompact(canvas: Canvas, h: Float, s: Float) {
+        val startX = h * COMPACT_START
+        val boxW = h * COMPACT_CLOCK_W
+        val boxH = h * COMPACT_CLOCK_H
+        val boxTop = (h - boxH) / 2f
+        box.set(startX, boxTop, startX + boxW, boxTop + boxH)
+        fill.shader = null
+        fill.color = COMPACT_CLOCK_FILL
+        canvas.drawRoundRect(box, h * COMPACT_CLOCK_R, h * COMPACT_CLOCK_R, fill)
+        stroke.color = COMPACT_CLOCK_EDGE
+        stroke.strokeWidth = max(1f, 1.3f * s)
+        canvas.drawRoundRect(box, h * COMPACT_CLOCK_R, h * COMPACT_CLOCK_R, stroke)
+
+        if (clockText.isNotEmpty()) {
+            text.typeface = orbitron
+            text.textSize = clockSize
+            text.letterSpacing = 0.01f
+            text.textAlign = Paint.Align.CENTER
+            text.color = CLOCK
+            canvas.drawText(
+                clockText,
+                startX + boxW / 2f,
+                h * 0.5f - (text.ascent() + text.descent()) / 2f,
+                text
+            )
+        }
+
+        val cellW = h * COMPACT_CELL_W
+        var center = startX + boxW + h * COMPACT_GAP + cellW / 2f
+        for (index in COMPACT_CELLS) {
+            drawCell(canvas, index, center, h, cellW)
+            center += cellW
         }
     }
 
@@ -672,6 +743,20 @@ class HudBarView @JvmOverloads constructor(
         private val GHOST = 0xFF33373D.toInt()
         private val DIM = 0xFF6E7681.toInt()
         private val SEGMENT_OFF = 0xFF33373D.toInt()
+
+        /** v5.30 — the split overlay: where it starts, its clock box and its four cells. */
+        private const val COMPACT_START = 1.72f      // 124 px of 2560 at the 72 px bar
+        private const val COMPACT_CLOCK_W = 2.55f
+        private const val COMPACT_CLOCK_H = 0.80f
+        private const val COMPACT_CLOCK_R = 0.17f
+        private const val COMPACT_GAP = 0.42f
+        private const val COMPACT_CELL_W = 2.95f
+
+        /** The four values the split screen keeps, in the user's own order. */
+        private val COMPACT_CELLS = intArrayOf(CELL_BATT, CELL_FUEL, CELL_COOLANT, CELL_DPF)
+
+        private val COMPACT_CLOCK_FILL = 0xB80A0E12.toInt()
+        private val COMPACT_CLOCK_EDGE = 0x8054C8E8.toInt()
 
         private val VALUE_BATT = 0xFFFFFFFF.toInt()
         private val VALUE_COOLANT = 0xFFFFFFFF.toInt()

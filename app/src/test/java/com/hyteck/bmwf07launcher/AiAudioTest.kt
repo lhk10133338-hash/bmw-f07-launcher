@@ -120,6 +120,90 @@ class AiAudioTest {
         assertTrue(step.speechHeard)
     }
 
+    // ------------------------------------------------- v5.30 real-time rules
+
+    /**
+     * v5.30 — the car's v5.29 bug, as a test: the HAL handed 1.2 s of frames over in a tenth of a
+     * second, the frame count said "무음 1.2초", and the recording ended before the driver spoke.
+     */
+    @Test
+    fun aBurstOfFramesInsideATenthOfASecondDoesNotEndTheRecording() {
+        val vad = AiVad()
+        var last = AiVad.Step(true, false)
+        // 90 frames of twenty milliseconds each, all delivered within 89 ms of real time — the
+        // first few are the microphone's own pop, the rest is the buffer the unit dumped.
+        for (i in 0 until 90) {
+            last = vad.feed(if (i < 3) 6_000.0 else 40.0, i.toLong())
+        }
+        assertTrue("0.1초 만에 끝나면 안 된다", last.listen)
+        assertFalse("시작 팝은 말소리가 아니다", vad.speechHeard)
+
+        // The rest of the recording is real time, with nothing said: it ends at the 5 s ceiling.
+        var at = 100L
+        while (at < 6_000L && last.listen) {
+            last = vad.feed(40.0, at)
+            if (!last.listen) break
+            at += 20L
+        }
+        assertFalse(last.listen)
+        assertTrue("최소 5초는 열려 있어야 한다 (${at}ms)", at >= 5_000L)
+        assertEquals("최대 5초", last.stopReason)
+    }
+
+    /** v5.30 — the first 250 ms is the mic's power-on pop: not judged, not learned from. */
+    @Test
+    fun theStartPopIsSettlingAndNotSpeech() {
+        val vad = AiVad()
+        var last = AiVad.Step(true, false)
+        for (at in 0L..240L step 20L) {
+            last = vad.feed(8_000.0, at)
+            assertTrue("pop window at ${at}ms", last.settling)
+        }
+        assertFalse(vad.speechHeard)
+        assertEquals("팝은 peak에도 안 들어간다", 0.0, vad.peak, 0.001)
+        assertEquals("팝은 floor도 안 올린다", 0.0, vad.floor, 0.001)
+    }
+
+    /**
+     * v5.30 — one short word is not cut off the moment it ends: the recording keeps at least
+     * [AiVad]'s minimum, and the silence rule is measured from the last loud frame.
+     */
+    @Test
+    fun aSingleShortWordIsFollowedByTheFullSilenceWindow() {
+        val vad = AiVad()
+        var last = AiVad.Step(true, false)
+        vad.feed(50.0, 260L)
+        for (at in 300L..340L step 20L) last = vad.feed(3_000.0, at)
+        assertTrue("두 프레임이면 들린 것으로 친다", last.speechHeard)
+
+        var stopAt = -1L
+        var at = 360L
+        while (at <= 4_000L) {
+            last = vad.feed(50.0, at)
+            if (!last.listen) {
+                stopAt = at
+                break
+            }
+            at += 20L
+        }
+        assertEquals("무음 1.2초", last.stopReason)
+        assertEquals("마지막으로 들린 340 ms + 1.2초", 1_540L, stopAt)
+        assertTrue("최소 녹음 시간 1.5초", stopAt >= 1_500L)
+    }
+
+    /** The floor and the peak the car's log line reports are the ones the cabin produced. */
+    @Test
+    fun theFloorAndPeakAreWhatTheCabinGave() {
+        val vad = AiVad()
+        var last = AiVad.Step(true, false)
+        for (at in 0L..280L step 20L) last = vad.feed(600.0, at)
+        assertEquals(600.0, vad.floor, 0.001)
+        last = vad.feed(2_500.0, 300L)
+        last = vad.feed(4_000.0, 320L)
+        assertEquals(4_000.0, vad.peak, 0.001)
+        assertTrue(last.speechHeard)
+    }
+
     // -------------------------------------------------------------- AiCarState
 
     @Test

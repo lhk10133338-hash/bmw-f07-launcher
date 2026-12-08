@@ -25,24 +25,29 @@
         android:layout_height="match_parent"
         android:orientation="vertical">
 
-        <FrameLayout
-            android:id="@+id/topHudHost"
-            android:layout_width="match_parent"
-            android:layout_height="72dp"
-            android:background="@color/black"
-            android:clickable="false"
-            android:focusable="false"
-            android:focusableInTouchMode="false" />
-
     <LinearLayout
         android:id="@+id/rootRow"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
+        android:layout_height="match_parent"
         android:orientation="horizontal">
 
         <!-- Slim left dock: saved split presets, save, app drawer, settings. v4.13: the clock and
              date that used to sit at the top of the dock moved to the top HUD (view_top_hud). -->
+        <!-- v5.30 (2026-12-09): the split screen wears the same mode rail as the iDrive home and
+             the M cluster (HOME / SPLIT / NAVI / CAR / APPS / SET) — the user's "스플릿 화면도 독을
+             똑같이 써야할것 같은데". Same 104 dp width and 8 dp inset as the rail the home screen
+             draws, so switching screens no longer changes the thing under the thumb. The preset
+             column stays beside it: the rail is how the screens are reached, the presets are how
+             a split combination is opened. -->
+        <com.hyteck.bmwf07launcher.ui.ModeRail
+            android:id="@+id/splitRail"
+            android:layout_width="104dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="8dp"
+            android:layout_marginTop="8dp"
+            android:layout_marginEnd="12dp"
+            android:layout_marginBottom="8dp" />
+
         <LinearLayout
             android:id="@+id/dock"
             android:layout_width="56dp"
@@ -369,6 +374,146 @@
     </LinearLayout>
 
     </LinearLayout>
+
+        <!-- v5.30 (2026-12-09) — the top HUD of the split screen is an **overlay**, not a row:
+             the user's "위에 로고라인은 삭제하고 … 투명바탕에 글자색은 기존꺼유지해서 위에 덮자". The
+             panes therefore start at the very top of the window and the bar floats over them.
+             It takes no touch (`HudBarView` draws only, this host is not clickable), so the app
+             under the clock still receives every tap. `TopHud` fills this slot and keeps the id. -->
+        <FrameLayout
+            android:id="@+id/topHudHost"
+            android:layout_width="match_parent"
+            android:layout_height="72dp"
+            android:layout_gravity="top"
+            android:background="@android:color/transparent"
+            android:clickable="false"
+            android:focusable="false"
+            android:focusableInTouchMode="false" />
+
+        <!-- v5.30 — the one floating button of the split screen: translucent dark glass, `SPLIT`
+             in the HUD's own sky blue. It opens the save/swap/preset panel below it. -->
+        <FrameLayout
+            android:id="@+id/splitFab"
+            android:layout_width="148dp"
+            android:layout_height="52dp"
+            android:layout_gravity="bottom|end"
+            android:layout_marginEnd="20dp"
+            android:layout_marginBottom="18dp"
+            android:background="@drawable/bg_split_fab"
+            android:clickable="true"
+            android:contentDescription="@string/split_fab"
+            android:focusable="false"
+            android:focusableInTouchMode="false">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <!-- The split icon: one rectangle cut in two, drawn as two chips. -->
+                <LinearLayout
+                    android:layout_width="22dp"
+                    android:layout_height="14dp"
+                    android:orientation="horizontal">
+
+                    <View
+                        android:layout_width="9dp"
+                        android:layout_height="14dp"
+                        android:background="#FF54C8E8" />
+
+                    <View
+                        android:layout_width="4dp"
+                        android:layout_height="14dp" />
+
+                    <View
+                        android:layout_width="9dp"
+                        android:layout_height="14dp"
+                        android:background="#8054C8E8" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="9dp"
+                    android:fontFamily="@font/orbitron"
+                    android:letterSpacing="0.06"
+                    android:text="@string/split_fab"
+                    android:textColor="#FF54C8E8"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <!-- The panel the button opens: two actions on top, the saved combinations underneath. -->
+        <LinearLayout
+            android:id="@+id/splitMenu"
+            android:layout_width="372dp"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|end"
+            android:layout_marginEnd="20dp"
+            android:layout_marginBottom="80dp"
+            android:background="@drawable/bg_split_menu"
+            android:orientation="vertical"
+            android:padding="10dp"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/splitSaveNow"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_split_menu_item"
+                    android:clickable="true"
+                    android:focusable="false"
+                    android:gravity="center"
+                    android:text="@string/split_save_now"
+                    android:textColor="#FFD8E8F4"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/splitSwap"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_split_menu_item"
+                    android:clickable="true"
+                    android:focusable="false"
+                    android:gravity="center"
+                    android:text="@string/split_swap"
+                    android:textColor="#FFD8E8F4"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:layout_marginBottom="4dp"
+                android:letterSpacing="0.08"
+                android:text="@string/split_saved_title"
+                android:textColor="#FF7A8A96"
+                android:textSize="9sp" />
+
+            <ScrollView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:id="@+id/splitPresetList"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+            </ScrollView>
+        </LinearLayout>
 
     </FrameLayout>
 

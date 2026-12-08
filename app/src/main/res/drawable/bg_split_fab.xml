@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v5.30 — the split screen's one floating button. A rounded dark glass chip with a sky-blue
+     hairline, half transparent so the app under it stays readable through it. -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="#33FFFFFF">
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="26dp" />
+            <solid android:color="#B30B0F12" />
+            <stroke android:width="1dp" android:color="#6654C8E8" />
+        </shape>
+    </item>
+</ripple>

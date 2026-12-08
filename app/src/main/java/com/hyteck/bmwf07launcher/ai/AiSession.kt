@@ -60,9 +60,15 @@ class AiSession(
     data class Capture(
         val pcm: ByteArray = ByteArray(0),
         val heardSpeech: Boolean = false,
+        /** Real time the microphone was open (`SystemClock.elapsedRealtime`), v5.30. */
         val ms: Int = 0,
+        /** v5.30 — the PCM's own length: the audio Gemini will receive, in milliseconds. */
+        val audioMs: Int = 0,
         val reason: String = "",
-        val error: String? = null
+        val error: String? = null,
+        /** v5.30 — the VAD's learned cabin floor and the loudest frame, for the log line. */
+        val floorRms: Double = 0.0,
+        val peakRms: Double = 0.0
     )
 
     fun interface Recorder {
@@ -110,9 +116,10 @@ class AiSession(
                 ?: Capture(error = "마이크를 열지 못했어. 설정에서 마이크 권한을 확인해 줘.")
             if (capture.error != null) return finish(paused, null, capture, capture.error)
             log(
-                "녹음 끝 — ${capture.ms / 1000}.${(capture.ms % 1000) / 100}초, " +
+                "녹음 끝 — 실제 ${seconds(capture.ms)}초, 오디오 ${seconds(capture.audioMs)}초, " +
                     (if (capture.heardSpeech) "음성 감지" else "음성 없음") +
-                    if (capture.reason.isNotBlank()) " (${capture.reason})" else ""
+                    (if (capture.reason.isNotBlank()) " (${capture.reason})" else "") +
+                    " · floor ${capture.floorRms.toInt()} peak ${capture.peakRms.toInt()}"
             )
             if (!capture.heardSpeech || capture.pcm.isEmpty()) {
                 return finish(paused, null, capture, "잘 못 들었어. 다시 불러 줘.")
@@ -121,7 +128,7 @@ class AiSession(
             onPhase?.invoke(Phase.THINKING, null)
             val state = safe { carState() } ?: AiCarState()
             val system = AiPrompt.systemPrompt(state)
-            log("질문 전송 — ${Gemini.MODELS.first()}, 음성 ${capture.ms / 1000}초, 차량값 ${state.toJson()}")
+            log("질문 전송 — ${Gemini.MODELS.first()}, 오디오 ${seconds(capture.audioMs)}초, 차량값 ${state.toJson()}")
             val answer = safe { llm.ask(AiWav.wrap(capture.pcm), system) }
                 ?: Gemini.Answer.Failure(Gemini.Answer.Kind.NETWORK, "llm unavailable")
 
@@ -209,6 +216,9 @@ class AiSession(
     }
 
     companion object {
+        /** `1.8` — a duration for the log, in tenths, never the integer 0 of v5.29's bug. */
+        fun seconds(ms: Int): String = "${ms / 1000}.${(ms % 1000) / 100}"
+
         /** A turn that has not finished speaking by now is abandoned; the orb returns to IDLE. */
         private const val SPEAK_TIMEOUT_MS = 40_000L
 

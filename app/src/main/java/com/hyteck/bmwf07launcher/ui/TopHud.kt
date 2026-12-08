@@ -81,6 +81,14 @@ class TopHud private constructor(
         if (visible) renderClock()
     }
 
+    /**
+     * v5.30 (2026-12-09) — the split screen's form of the bar: transparent, clock + BATT/FUEL/
+     * COOLANT/DPF only (see [HudBarView.splitCompact]). The settings screen's own bar is untouched.
+     */
+    fun setCompact(compact: Boolean) {
+        bar.splitCompact = compact
+    }
+
     fun setClockVisible(visible: Boolean) {
         if (clockWanted == visible) return
         clockWanted = visible

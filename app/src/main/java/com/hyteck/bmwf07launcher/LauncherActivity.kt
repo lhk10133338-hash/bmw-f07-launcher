@@ -30,6 +30,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.PathInterpolator
+import android.widget.ImageView
 import android.widget.FrameLayout
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -509,7 +510,12 @@ class LauncherActivity : ScaledActivity() {
         // panes and their inline menus. It starts hidden and is shown at the end of onCreate (or
         // when the boot intro ends), so the intro is never covered. Attaching it can never take
         // the screen down: TopHud.attach returns null instead of throwing.
-        hud = TopHud.attach(this, showClock = false)?.also { it.setVisible(false) }
+        // v5.30 — this screen's bar is the split screen's: no bar, no logo, just the clock and the
+        // four values the driver asked to keep, floating over the panes.
+        hud = TopHud.attach(this, showClock = false)?.also {
+            it.setVisible(false)
+            it.setCompact(true)
+        }
 
         settings = Settings(this)
         applyTheme()
@@ -665,7 +671,10 @@ class LauncherActivity : ScaledActivity() {
                     if (!text.isNullOrBlank()) toast(text)
                 }
             },
-            onLevel = { level -> binding.homeLayer.setAiLevel(level) }
+            onLevel = { level -> binding.homeLayer.setAiLevel(level) },
+            // v5.30 — the media card is the third witness to "is the music playing" (the session
+            // list and `isMusicActive` can both be blind on this unit), so the gate is given it.
+            musicCard = { nowPlaying?.current() }
         )
         home.onAiTap = { startAiTurn() }
         // A finger on the orb itself is the same entry as a finger on the telemetry card.
@@ -673,6 +682,8 @@ class LauncherActivity : ScaledActivity() {
 
         val sport = binding.sportLayer
         sport.onRailPick = { item -> onRailPick(item) }
+        // v5.30 — the split screen's rail is the same rail: one handler for all three screens.
+        binding.splitRail.onPick = { item -> onRailPick(item) }
         // v5.3 (2026-12-04): the cluster's own three shortcuts and its media pill. Until now the
         // cluster's `onTouchEvent` accepted every touch and wired none of them, so `HOME`,
         // `SPLIT v4.21` and `NAVER MAP` were painted but dead ("이거 버튼 안되고").
@@ -864,11 +875,14 @@ class LauncherActivity : ScaledActivity() {
      * switch.
      */
     private fun applyModeVisibility(next: LauncherMode, animate: Boolean = true) {
+        // v5.30 — the panel belongs to the split screen; it never floats over another one.
+        if (next != LauncherMode.SPLIT) hideSplitMenu()
         binding.dockEdge.visibility =
             if (next == LauncherMode.SPLIT && dockHidden) View.VISIBLE else View.GONE
         binding.homeLayer.setRailSelected(
             if (next == LauncherMode.IDRIVE_HOME) ModeRail.Item.HOME else null
         )
+        binding.splitRail.selected = if (next == LauncherMode.SPLIT) ModeRail.Item.SPLIT else null
         binding.sportLayer.setRailSelected(
             if (next == LauncherMode.SPORT) ModeRail.Item.CAR else null
         )
@@ -1080,7 +1094,14 @@ class LauncherActivity : ScaledActivity() {
      * Nothing is started when the split screen is the first one (its panes do it themselves).
      */
     private fun startStartupMusic() {
-        if (mode == LauncherMode.SPLIT) return
+        // v5.30 (2026-12-09) — the split screen asks for the music too.
+        //
+        // v5.4 skipped it there on the assumption that the pane's own launch would start the
+        // player, and v5.25 kept the skip in the retry. The driver's report (*"이번에 런처바꾸고 나서
+        // 자동재생 안되던데"*) is that it does not: a split pane that comes back paused (or a player
+        // whose pane was restored empty) left the whole drive silent, and the split screen is the
+        // one he boots into. The wake leaves a player that is already playing alone
+        // ([MusicWake.mayWake]), so asking here cannot start a second song.
         if (!settings.autoPlayMusic) return
         val pkg = settings.musicPackage
         if (pkg == null) {
@@ -1110,7 +1131,10 @@ class LauncherActivity : ScaledActivity() {
                 reportPaintFailure("startup music", t)
             }
         }, STARTUP_AUTO_PLAY_DELAY_MS)
-        wakeLog("부팅 음악: ${STARTUP_AUTO_PLAY_DELAY_MS / 1000}초 뒤 요청, 재시도 ${STARTUP_MUSIC_RETRIES.size}회 예약 ($pkg)")
+        wakeLog(
+            "부팅 음악: ${STARTUP_AUTO_PLAY_DELAY_MS / 1000}초 뒤 요청, " +
+                "재시도 ${STARTUP_MUSIC_RETRIES.size}회 예약 ($pkg, 모드 ${mode.stored})"
+        )
     }
 
     /**
@@ -1132,7 +1156,8 @@ class LauncherActivity : ScaledActivity() {
             // down while the driver was on another screen entirely.
             try {
                 if (isFinishing || isDestroyed) return@postDelayed
-                if (mode == LauncherMode.SPLIT) return@postDelayed
+                // v5.30 — no mode test: a silent split screen is exactly the boot this retry is
+                // for (see [startStartupMusic]).
                 if (!settings.autoPlayMusic || settings.musicPackage != pkg) return@postDelayed
                 probePlayer(pkg) { probe ->
                     if (isFinishing || isDestroyed) return@probePlayer
@@ -1675,6 +1700,98 @@ class LauncherActivity : ScaledActivity() {
         // v5.0: one touch out of the split screen into either new screen.
         binding.dockModeHome.setOnClickListener { setMode(LauncherMode.IDRIVE_HOME) }
         binding.dockModeSport.setOnClickListener { setMode(LauncherMode.SPORT) }
+
+        // v5.30 — the split screen's floating `SPLIT` button and the panel it opens: save the
+        // current combination, swap the two panes, or open a saved one (long press: rename/delete).
+        binding.splitFab.setOnClickListener { toggleSplitMenu() }
+        binding.splitSaveNow.setOnClickListener { saveCurrentPreset() }
+        binding.splitSwap.setOnClickListener { swapPanes() }
+    }
+
+    // ------------------------------------------------------- split floating menu
+
+    /** Opens the panel above the `SPLIT` button, or closes it when it is already open. */
+    private fun toggleSplitMenu() {
+        if (binding.splitMenu.visibility == View.VISIBLE) {
+            hideSplitMenu()
+            return
+        }
+        updateSplitMenu()
+        binding.splitMenu.visibility = View.VISIBLE
+        binding.splitMenu.alpha = 0f
+        binding.splitMenu.animate().alpha(1f).setDuration(140L).start()
+    }
+
+    private fun hideSplitMenu() {
+        if (binding.splitMenu.visibility != View.VISIBLE) return
+        binding.splitMenu.animate().cancel()
+        binding.splitMenu.visibility = View.GONE
+    }
+
+    /**
+     * v5.30 — the panel's saved combinations, up to [Settings.MAX_PRESETS].
+     *
+     * A tap applies the combination (the same call a dock tile makes); a long press opens the same
+     * rename/delete menu the dock tile does, so the button opens nothing new the driver has to learn.
+     */
+    private fun updateSplitMenu() {
+        binding.splitPresetList.removeAllViews()
+        val presets = settings.presets()
+        if (presets.isEmpty()) {
+            binding.splitPresetList.addView(
+                TextView(this).apply {
+                    text = getString(R.string.split_menu_empty)
+                    textSize = 9f
+                    setTextColor(0xFF6E7681.toInt())
+                    gravity = android.view.Gravity.CENTER
+                    setPadding(dp(4), dp(10), dp(4), dp(10))
+                }
+            )
+            return
+        }
+        presets.forEachIndexed { index, preset ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.bg_split_menu_row)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                isClickable = true
+                isFocusable = false
+            }
+            val left = repo.iconOf(preset.left)
+            val right = repo.iconOf(preset.right)
+            for ((icon, empty) in listOf(left to (preset.left == null), right to (preset.right == null))) {
+                row.addView(ImageView(this).apply {
+                    setImageDrawable(icon ?: ContextCompat.getDrawable(this@LauncherActivity, R.drawable.ic_plus))
+                    alpha = if (empty) 0.35f else 1f
+                }, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(3) })
+            }
+            row.addView(TextView(this).apply {
+                text = "${preset.name}  ${preset.ratio}:${100 - preset.ratio}"
+                textSize = 9f
+                setTextColor(0xFFC9D4DC.toInt())
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(6)
+            })
+            row.setOnClickListener {
+                applyPreset(index)
+                hideSplitMenu()
+            }
+            row.setOnLongClickListener {
+                hideSplitMenu()
+                showPresetMenu(index)
+                true
+            }
+            binding.splitPresetList.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4) }
+            )
+        }
     }
 
     /**
@@ -1775,6 +1892,9 @@ class LauncherActivity : ScaledActivity() {
         // apps every time the dock slid away, including on the 6 s auto-hide. `INVISIBLE` keeps the
         // column reserved, so hiding the dock costs a black strip on the left and nothing else.
         binding.dock.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        // v5.30 — the split screen's rail goes with it: `INVISIBLE`, not `GONE`, for the same
+        // reason (a pane whose rectangle changes has to be given a new display).
+        binding.splitRail.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
         binding.dockEdge.visibility = if (hidden) View.VISIBLE else View.GONE
         handler.removeCallbacks(dockHideRunnable)
         if (!hidden) scheduleDockHide()
