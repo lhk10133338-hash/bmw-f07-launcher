@@ -102,8 +102,15 @@ class IdriveHomeView @JvmOverloads constructor(
          * shows faintly through it. The GEAR / SPEED / RPM card it used to share is gone.
          */
         private const val CLOCK_T = 24f
-        /** v5.27 revision — the clock hugs the screen's right edge, 24 px of margin. */
-        private const val CLOCK_R = DESIGN_W - 24f
+        /**
+         * v5.28 revision (2026-12-08) — the clock steps 198 px left of the screen's edge.
+         *
+         * The user's photo with Naver Map running — *"시계도 조금 겹, 내비게이션이랑 겹치니까 살짝
+         * 왼쪽으로 옮겨 줘"* — shows the map's own speed-limit badge (`0` / `50`, the rightmost
+         * ~190 px) under this pane while it sat 24 px from the edge. 222 px of margin keeps the
+         * pane's 328 px width and its centred clock, and leaves the badge alone.
+         */
+        private const val CLOCK_R = DESIGN_W - 222f
         private const val CLOCK_L = CLOCK_R - 328f
         private const val CLOCK_B = 104f
         private const val CLOCK_PAD = 26f
@@ -121,10 +128,14 @@ class IdriveHomeView @JvmOverloads constructor(
         const val MAP_W = DESIGN_W - MAP_L
         const val MAP_H = DESIGN_H
 
-        /** The AI orb: a 168 px box centred on (2452, 618), the map's bottom-right corner. */
+        /**
+         * The AI orb: a 168 px box centred on (2452, 530) — the map's bottom-right corner, lifted
+         * 88 px by the user's 2026-12-08 photo (*"이거 살짝 겹치니까 위로 올려줘"*) so its rim
+         * (`y 446 … 614`) clears Naver Map's own bottom bar (`≡`) instead of touching it.
+         */
         private const val ORB_SIZE = 168f
         private const val ORB_CX = 2452f
-        private const val ORB_CY = 618f
+        private const val ORB_CY = 530f
 
 
         /** How many cards the entrance staggers (the turn card is not part of it). */
@@ -153,6 +164,12 @@ class IdriveHomeView @JvmOverloads constructor(
     var onMediaNext: (() -> Unit)? = null
     var onMediaPrevious: (() -> Unit)? = null
     var onOpenPlayer: (() -> Unit)? = null
+
+    /**
+     * v5.28 — the AI was called (the orb itself, or the telemetry card). The caller can log it; the
+     * microphone and the answer are the next step of `BMW-MN-Launcher_AI_설계안.md`.
+     */
+    var onAiInvoke: ((AiOrbView.State) -> Unit)? = null
 
     // ------------------------------------------------------------------ state
 
@@ -236,6 +253,18 @@ class IdriveHomeView @JvmOverloads constructor(
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
+            // v5.28 — a touch runs the caller's own code (`onOpenPlayer`, `onDriveMode`, …) which
+            // starts activities and players; v5.27 gave that path the map's fall-through as well.
+            // Whatever it does, a finger must not be able to end the process from here.
+            try {
+                return routeTouch(event)
+            } catch (t: Throwable) {
+                reportTouchFailure(t)
+                return true
+            }
+        }
+
+        private fun routeTouch(event: MotionEvent): Boolean {
             val x = (event.x - offX) / scale
             val y = (event.y - offY) / scale
             // v5.27 — the map is its own pane now, so a touch that does not start on one of the
@@ -246,6 +275,17 @@ class IdriveHomeView @JvmOverloads constructor(
             if (event.actionMasked == MotionEvent.ACTION_DOWN) return onCard(x, y)
             return contentTouch(event)
         }
+    }
+
+    /** One line per failure kind, so a repeating touch fault does not flood the log. */
+    private val touchFailures = HashSet<String>()
+
+    private fun reportTouchFailure(error: Throwable) {
+        if (!touchFailures.add(error.javaClass.simpleName)) return
+        android.util.Log.w("MNHome", "home touch failed", error)
+        com.hyteck.bmwf07launcher.obd.ObdLog.add(
+            "홈 화면 터치 처리 실패 (${error.javaClass.simpleName}: ${error.message ?: ""})".take(200)
+        )
     }
 
     fun setReading(next: HudReading) {
@@ -960,6 +1000,20 @@ class IdriveHomeView @JvmOverloads constructor(
         val color: Int
     )
 
+    // ------------------------------------------------------------------ ai call
+
+    /**
+     * v5.28 (2026-12-08) — one way to call the AI, for both the orb and the telemetry card.
+     *
+     * The orb's own tap already lands in [AiOrbView]'s click listener; this one walks its state a
+     * step and tells the caller, so the card and the orb behave alike and LauncherActivity has one
+     * place to attach the microphone to (v5.29 in the AI design). Nothing here starts a recording.
+     */
+    fun invokeAi() {
+        aiOrb.cycle()
+        onAiInvoke?.invoke(aiOrb.state)
+    }
+
     // ------------------------------------------------------------------- touch
 
     /** Is (x, y) on one of the three cards of the information column? */
@@ -972,6 +1026,14 @@ class IdriveHomeView @JvmOverloads constructor(
         if (event.actionMasked != MotionEvent.ACTION_UP) return true
         val x = (event.x - offX) / scale
         val y = (event.y - offY) / scale
+
+        // v5.28 — the user's *"AI 부를 때 … 오른쪽 정보바 … 그쪽 아무 데나 터치하면 그 호출할 수 있게"*:
+        // the telemetry card is the AI's own button now, all of it, beside the orb in the map's
+        // corner. Both go through [invokeAi], so the next step (the microphone) has one entry.
+        if (x in COL_L..COL_R && y in CARD_A_T..CARD_A_B) {
+            invokeAi()
+            return true
+        }
 
         if (x in 622f..COL_R && y in CARD_C_T..CARD_C_B) {
             onDriveMode?.invoke()

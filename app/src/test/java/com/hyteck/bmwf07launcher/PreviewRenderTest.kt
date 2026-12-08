@@ -126,7 +126,7 @@ class PreviewRenderTest {
         view.setNowPlaying(media)
         view.setNaviState(navi)
         view.setMapNote("NAVER MAP")
-        val bitmap = render(view, "BMW-MN-Launcher_v5.27_Home.png")
+        val bitmap = render(view, "BMW-MN-Launcher_v5.28_Home.png")
 
         // v5.26: the 올인원's line v5.24 put under the `///M` mark is gone — the user's *"저 엠
         // 마크 아래 볼륨은 언제부터 들어간거야.. 원래대로 마크만 보이게해"*. The row under the mark is
@@ -151,8 +151,16 @@ class PreviewRenderTest {
             0xFF0A0E16.toInt(),
             bitmap.getPixel(880, 360)
         )
-        assertNotNull("the clock must be drawn at the top right", accentBox(bitmap, 2210, 20, 2540, 108)
-            ?: inkBox(bitmap, 2210, 20, 2540, 108))
+        // v5.28 revision — the clock pane moved 198 px left (x 2010 … 2338) so Naver Map's own
+        // speed badge at the right edge has the corner to itself; the last 222 px of the screen
+        // stay the map's.
+        assertNotNull("the clock must be drawn at the top right, clear of the map's speed badge",
+            accentBox(bitmap, 2012, 20, 2340, 108)
+                ?: inkBox(bitmap, 2012, 20, 2340, 108))
+        assertNull(
+            "the map's speed-badge corner must be left to the navigation app",
+            inkBox(bitmap, 2350, 24, 2530, 104)
+        )
         assertNull(
             "the GEAR / SPEED / RPM card must be gone from the map's top centre",
             cardBox(bitmap, 1400, 10, 1900, 100)
@@ -184,8 +192,8 @@ class PreviewRenderTest {
             bitmap.getPixel(200, 715)
         )
         assertNotNull(
-            "the AI orb must be lit in the map's bottom-right corner",
-            blueBox(bitmap, 2370, 540, 2535, 700)
+            "the AI orb must be lit in the map's bottom-right corner, above the map's own bottom bar",
+            blueBox(bitmap, 2370, 460, 2535, 630)
         )
     }
 
@@ -365,7 +373,7 @@ class PreviewRenderTest {
         canvas.drawColor(magenta)
         view.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher_v5.27_Live.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher_v5.28_Live.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
 
@@ -394,7 +402,7 @@ class PreviewRenderTest {
         view.setReading(reading)
         view.setClock("PM 9:58")
         view.setNowPlaying(media)
-        val bitmap = render(view, "BMW-MN-Launcher_v5.27_Sport.png")
+        val bitmap = render(view, "BMW-MN-Launcher_v5.28_Sport.png")
 
         // v5.24: `VOL 28/30` sits in the empty bar between the shift lights (which end near
         // 1,769 px) and the clock (which starts near 2,374 px) — right-aligned against the clock.
@@ -1008,7 +1016,7 @@ class PreviewRenderTest {
         canvas.translate(0f, -boxTop.toFloat())
         binding.root.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher_v5.27_Settings-OBD.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher_v5.28_Settings-OBD.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }

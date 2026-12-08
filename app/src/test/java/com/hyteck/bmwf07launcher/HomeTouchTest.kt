@@ -96,6 +96,45 @@ class HomeTouchTest {
     }
 
     @Test
+    fun theOrbSitsAboveTheMapsOwnBottomBar() {
+        // v5.28 — the user's photo of 2026-12-08 (*"이거 살짝 겹치니까 위로 올려줘"*): the orb's
+        // rim used to reach y 702 and touch Naver Map's bottom bar; it now ends at 614.
+        val view = laidOutHome()
+        assertEquals("the orb's left edge", 2368, view.aiOrb.left)
+        assertEquals("the orb's top edge", 446, view.aiOrb.top)
+        assertEquals("the orb's right edge", 2536, view.aiOrb.right)
+        assertEquals("the orb's bottom edge", 614, view.aiOrb.bottom)
+        assertTrue("the orb must clear the map's bottom bar", view.aiOrb.bottom <= 620)
+    }
+
+    @Test
+    fun aTapAnywhereOnTheTelemetryCardCallsTheAi() {
+        // v5.28 — the user's *"오른쪽 정보바 … 그쪽 아무 데나 터치하면 그 호출할 수 있게"*: every
+        // corner of the car-information card is the AI's button, not only its centre.
+        for (point in listOf(150 to 30, 400 to 150, 860 to 250)) {
+            val view = laidOutHome()
+            var calls = 0
+            view.onAiInvoke = { calls++ }
+            val x = point.first.toFloat()
+            val y = point.second.toFloat()
+            val down = event(MotionEvent.ACTION_DOWN, x, y)
+            assertTrue(
+                "the telemetry card takes its own touch at ${point.first},${point.second}",
+                view.dispatchTouchEvent(down)
+            )
+            val up = event(MotionEvent.ACTION_UP, x, y, down.eventTime)
+            view.dispatchTouchEvent(up)
+            down.recycle()
+            up.recycle()
+            assertEquals("one AI call for ${point.first},${point.second}", 1, calls)
+            assertEquals(
+                com.hyteck.bmwf07launcher.ui.AiOrbView.State.THINKING,
+                view.aiOrb.state
+            )
+        }
+    }
+
+    @Test
     fun theGapBetweenTheColumnAndTheMapBelongsToNoCard() {
         val view = laidOutHome()
         // x 872 … 892 is the 20 px the user asked for; a touch there is map-side ground, so it

@@ -117,21 +117,22 @@ class TpmsDecodeTest {
     }
 
     /**
-     * v5.25 — the three-byte answer the car really sent on 2026-12-08 while the cluster stood at 69 %.
+     * v5.28 — the three-byte answer the car really sent, against the gauge the user read beside it.
      *
-     * `4F 5F 37`: byte 0 alone is 79 %, which is what the user kept seeing; byte 1 is 95 half-litres,
-     * 47.5 L of this car's 70 L tank, which is 68 %. The tank's own volume is the number the gauge is
-     * drawn from, so that is the one the card shows.
+     * `4F 5F 37`: byte 0 alone is 79 %, which is what v5.24 printed and the user rejected; byte 1 is
+     * 95 units of **half a percent** — 47.5 %, which the card rounds to 48 % against the cluster's
+     * 49 %, with 33.3 L of this car's 70 L tank beside it. v5.25's half-litre reading (68 %) and the
+     * 59 % it was briefly corrected to are both gone.
      */
     @Test
-    fun theThreeByteFuelAnswerIsTheTanksContentsNotItsHighByte() {
-        assertEquals(47.5f, fuelLiters4034(intArrayOf(0x4F, 0x5F, 0x37)) ?: 0f, 0.001f)
-        assertEquals(68, decodeFuelLevel4034(intArrayOf(0x4F, 0x5F, 0x37)))
-        // A full tank (140 half-litres) is 100 %, a nearly empty one still reads low, not zero.
-        assertEquals(100, decodeFuelLevel4034(intArrayOf(0xE6, 0x8C, 0x00)))
-        assertEquals(3, decodeFuelLevel4034(intArrayOf(0x08, 0x04, 0x00)))
-        // A byte that cannot be a volume of this tank leaves the older readings in charge.
-        assertNull(fuelLiters4034(intArrayOf(0x4F, 0x00, 0x37)))
+    fun theThreeByteFuelAnswerIsByteOneInHalfPercentSteps() {
+        assertEquals(33.25f, fuelLiters4034(intArrayOf(0x4F, 0x5F, 0x37)) ?: 0f, 0.05f)
+        assertEquals(48, decodeFuelLevel4034(intArrayOf(0x4F, 0x5F, 0x37)))
+        // A full sender (200 half-percent units) is 100 %, a nearly empty one still reads low.
+        assertEquals(100, decodeFuelLevel4034(intArrayOf(0xE6, 0xC8, 0x00)))
+        assertEquals(3, decodeFuelLevel4034(intArrayOf(0x08, 0x06, 0x00)))
+        // A byte that cannot be a level of this tank leaves the older readings in charge.
+        assertNull(fuelLiters4034(intArrayOf(0x4F, 0xD4, 0x37)))
         assertEquals(79, decodeFuelLevel4034(intArrayOf(0x4F, 0x00, 0x37)))
     }
 

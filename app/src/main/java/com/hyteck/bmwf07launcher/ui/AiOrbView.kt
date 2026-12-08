@@ -98,17 +98,29 @@ class AiOrbView @JvmOverloads constructor(
         isClickable = true
         isFocusable = false
         contentDescription = "비엠아 AI"
-        setOnClickListener { cycle() }
+        // v5.28 (2026-12-08) — the listener only advances the state. It must never call
+        // `performClick()` back: a finger already arrives *through* `performClick()`, whose base
+        // implementation runs this listener, so `onClick → cycle → performClick → onClick` recursed
+        // until the stack ran out. That `StackOverflowError` is the "런처 중지됨" of v5.27
+        // (*"Ai 불러도 대답없고 런처 중지됨"*, `bmw_launcher_crash.txt` 2026-12-08 19:2x).
+        setOnClickListener { advance() }
     }
 
     /** A tap on the orb: IDLE → THINKING → SPEAKING → IDLE (v5.27's hand test). */
     fun cycle() {
+        performClick()
+    }
+
+    /**
+     * One step of the tap cycle. Called from the click listener (a finger) and from [cycle] (a
+     * programmatic tap, through the same `performClick()`), never back into either.
+     */
+    private fun advance() {
         state = when (state) {
             State.IDLE -> State.THINKING
             State.THINKING -> State.SPEAKING
             State.SPEAKING -> State.IDLE
         }
-        performClick()
         onStateChanged?.invoke(state)
     }
 
@@ -151,6 +163,17 @@ class AiOrbView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         if (width < 8 || height < 8) return
+        try {
+            drawFrame(canvas)
+        } catch (t: Throwable) {
+            // v5.28 — this view repaints up to 60 times a second on the one thread that ends the
+            // process if it throws, and v5.27's first crash shows how easily a tap path can reach
+            // it. A frame that fails is dropped, the ticker stops, and one line says why.
+            failDraw(t)
+        }
+    }
+
+    private fun drawFrame(canvas: Canvas) {
         canvas.save()
         canvas.scale(width / SIZE, height / SIZE)
 
@@ -179,6 +202,19 @@ class AiOrbView @JvmOverloads constructor(
         }
 
         canvas.restore()
+    }
+
+    /** One line per failure kind, so a repeating fault does not flood the log. */
+    private var drawFailure: String? = null
+
+    private fun failDraw(error: Throwable) {
+        stop()
+        if (drawFailure != null) return
+        drawFailure = error.javaClass.simpleName
+        android.util.Log.w("MNAiOrb", "orb draw failed", error)
+        com.hyteck.bmwf07launcher.obd.ObdLog.add(
+            "AI 오브 그리기 실패 (${error.javaClass.simpleName}: ${error.message ?: ""})".take(180)
+        )
     }
 
     private fun scanlines(canvas: Canvas) {

@@ -157,30 +157,61 @@ internal object TireFrame {
  * about 69 %. The other two bytes were thrown away, and one of them is the answer:
  *
  *  - byte 1, `0x5F` = 95, is the tank's contents in **half litres**: 95 × 0.5 = 47.5 L, and 47.5 L of
- *    this car's 70 L tank is **68 %** — the gauge's own figure. Byte 0's `79 %` is the raw sender
- *    value, which the cluster corrects and this launcher should not print as the level;
+ *    this car's 70 L tank is **68 %** — which v5.25 took to be the gauge's figure (the v5.28 section
+ *    below is where the gauge was actually read, and the reading does not hold). Byte 0's `79 %` is
+ *    the raw sender value, which the cluster corrects and this launcher should not print as the
+ *    level;
  *  - byte 2, `0x37` = 55, is not a tank of this car either way (55 L would be 79 %, which is byte 0
  *    again), so the half-litre byte is the one read.
  *
- * So a **three-byte** answer is decoded from byte 1 as a volume and turned into a percentage of
- * [FUEL_TANK_LITERS]; the one- and two-byte answers keep the rules above. `4F 5F 37` therefore reads
- * **68 %**, and a tank that is really being burned moves it in 0.7 % steps instead of sitting still.
- * The raw bytes stay in the settings block (`연료 4034 raw: 4F 5F 37 (68 % · 47.5 L)`) so the next
- * report can settle this arithmetic against the gauge in one glance.
+ * So a **three-byte** answer is decoded from byte 1; the one- and two-byte answers keep the rules
+ * above. The raw bytes stay in the settings block (`연료 4034 raw: 4F 5F 37 (48 % · 33.3 L)`) so the
+ * next report can settle this arithmetic against the gauge in one glance.
+ *
+ * ## v5.28 (2026-12-08) — byte 1 is **half a percent** per unit: 95 → 47.5 %, the 49 % on the cluster
+ *
+ * v5.25 read byte 1 as half litres of the car's 70 L tank and printed **68 %**; the user then read
+ * the car's own gauge beside the card — **49 %** (2026-12-08, corrected from an earlier 59 %) — with
+ * the same answer `4F 5F 37` on screen. Neither 68 % nor 59 % is what the cluster shows, so byte 1
+ * is not a volume at all: it is the level in **0.5 % steps**.
+ *
+ *  - byte 1, `0x5F` = 95 → 95 × 0.5 = **47.5 %**, which the card rounds to **48 %** against the
+ *    cluster's 49 % — one point, the width of the gauge's own needle;
+ *  - the litres beside it are that percentage of this car's tank: 47.5 % of 70 L = **33.3 L**;
+ *  - byte 0's `0x4F` = 79 stays what it always was (the sender's raw value, not the level), and
+ *    byte 2 (`0x37` = 55) stays unexplained.
+ *
+ * A full tank is 200 units (`0xC8`), which is why the byte has room to 255 without a real fuel
+ * level ever overflow: the guard accepts up to 210 units and leaves anything above it to the older
+ * readings. `4F 5F 37` therefore reads **48 % · 33.3 L**, and the raw line keeps both so the next
+ * fill-up can check the scale again.
  */
+
+/** The car's own tank: 70 L, the F07 530d's figure. */
 internal const val FUEL_TANK_LITERS = 70f
 
-/** The tank contents the three-byte `4034` answer carries, in litres, when byte 1 can be one. */
-internal fun fuelLiters4034(data: IntArray): Float? {
+/**
+ * v5.28 — what one unit of byte 1 of `4034` means: half a percent. The user's gauge check of
+ * 2026-12-08 (95 → 49 %) is what rules out the half-litre reading of v5.25.
+ */
+internal const val FUEL_SENDER_PERCENT_PER_UNIT = 0.5f
+
+/** The level the three-byte `4034` answer carries, in percent, when byte 1 can be one. */
+internal fun fuelPercent4034(data: IntArray): Float? {
     if (data.size < 3) return null
-    val halfLitres = data[1] and 0xFF
-    return (halfLitres * 0.5f).takeIf { it in 2f..FUEL_TANK_LITERS + 8f }
+    val units = data[1] and 0xFF
+    if (units < 3) return null
+    return (units * FUEL_SENDER_PERCENT_PER_UNIT).takeIf { it <= 105f }
 }
+
+/** The tank contents the three-byte `4034` answer carries, in litres of this car's tank. */
+internal fun fuelLiters4034(data: IntArray): Float? =
+    fuelPercent4034(data)?.let { it / 100f * FUEL_TANK_LITERS }
 
 internal fun decodeFuelLevel4034(data: IntArray): Int? {
     if (data.isEmpty()) return null
-    fuelLiters4034(data)?.let { litres ->
-        val percent = Math.round(litres / FUEL_TANK_LITERS * 100f)
+    fuelPercent4034(data)?.let { level ->
+        val percent = Math.round(level)
         if (percent in 1..100) return percent
     }
     if (data.size >= 2) {

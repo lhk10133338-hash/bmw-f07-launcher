@@ -599,6 +599,14 @@ class LauncherActivity : ScaledActivity() {
         home.onMediaNext = { nowPlaying?.next() }
         home.onMediaPrevious = { nowPlaying?.previous() }
         home.onOpenPlayer = { openPlayer() }
+        // v5.28 — calling the AI (the orb or the telemetry card) leaves one line in the app's own
+        // log until the microphone arrives, so the touch can be proved in the car from the settings
+        // screen without a new screen: `AI 호출 — IDLE → THINKING`.
+        var lastAiState = home.aiOrb.state
+        home.onAiInvoke = { state ->
+            ObdLog.add("AI 호출 — $lastAiState → $state")
+            lastAiState = state
+        }
 
         val sport = binding.sportLayer
         sport.onRailPick = { item -> onRailPick(item) }
