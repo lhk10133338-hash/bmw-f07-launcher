@@ -13,6 +13,7 @@ import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
 import android.provider.Settings as AndroidSettings
+import android.util.Log
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -45,6 +46,7 @@ import com.hyteck.bmwf07launcher.ui.toHudReading
 import com.hyteck.bmwf07launcher.ui.withMcu
 import com.hyteck.bmwf07launcher.util.BootFileBrowser
 import com.hyteck.bmwf07launcher.util.BootMediaPicker
+import com.hyteck.bmwf07launcher.util.CrashLog
 import com.hyteck.bmwf07launcher.util.applyImmersive
 import com.hyteck.bmwf07launcher.util.dp
 import com.hyteck.bmwf07launcher.util.toast
@@ -149,15 +151,24 @@ class SettingsActivity : ScaledActivity() {
     private val obdLogTick = object : Runnable {
         override fun run() {
             if (!::binding.isInitialized) return
-            val text = ObdLog.snapshot().takeLast(LOG_LINES).joinToString("\n")
-            if (text != lastLogText) {
-                lastLogText = text
-                binding.tvObdLog.text = text
-                if (logPinned) {
-                    binding.obdLogScroll.post { binding.obdLogScroll.fullScroll(View.FOCUS_DOWN) }
+            // v5.26 — the once-a-second rebuild of the log and the pinned box is guarded. It reads
+            // the probe block, the dumps and the app log, all of which are written by other threads;
+            // an exception here was a main-thread crash one second after a value the box prints
+            // arrived, whatever screen the driver was on.
+            try {
+                val text = ObdLog.snapshot().takeLast(LOG_LINES).joinToString("\n")
+                if (text != lastLogText) {
+                    lastLogText = text
+                    binding.tvObdLog.text = text
+                    if (logPinned) {
+                        binding.obdLogScroll.post { binding.obdLogScroll.fullScroll(View.FOCUS_DOWN) }
+                    }
                 }
+                binding.tvDidScanResult.text = didScanResultText()
+            } catch (t: Throwable) {
+                ObdLog.add("설정 로그 갱신 실패 (${t.javaClass.simpleName})")
+                Log.w(TAG, "settings log tick failed", t)
             }
-            binding.tvDidScanResult.text = didScanResultText()
             mainHandler.postDelayed(this, LOG_TICK_MS)
         }
     }
@@ -192,6 +203,10 @@ class SettingsActivity : ScaledActivity() {
         // one he photographs to answer whether the MCU can hand over gear/fuel/doors/TPMS at all.
         val mcu = McuProbe.lastSummary
         return buildString {
+            // v5.26 — the previous run's crash, at the top of the box: the driver photographs this
+            // box anyway, and it is where the version that has to be fixed is named.
+            val crash = CrashLog.summary()
+            if (crash.isNotBlank()) append(crash).append("\n\n")
             if (mcu.isNotBlank()) append(mcu).append("\n\n")
             if (precise.isNotBlank()) append(precise).append("\n\n")
             append(summary)
@@ -1254,6 +1269,9 @@ class SettingsActivity : ScaledActivity() {
     }
 
     private companion object {
+        /** v5.26: this screen's own logcat tag. */
+        const val TAG = "MNSettings"
+
         /** Request code of Shizuku's permission dialog. */
         const val REQUEST_SHIZUKU = 4201
 

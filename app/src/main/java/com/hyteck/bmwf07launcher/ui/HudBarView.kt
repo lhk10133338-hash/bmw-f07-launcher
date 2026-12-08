@@ -15,6 +15,7 @@ import android.util.Log
 import android.view.View
 import androidx.core.content.res.ResourcesCompat
 import com.hyteck.bmwf07launcher.R
+import com.hyteck.bmwf07launcher.obd.ObdLog
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -116,6 +117,17 @@ class HudBarView @JvmOverloads constructor(
         val w = width.toFloat()
         val h = height.toFloat()
         if (w < 4f || h < 4f) return
+        // v5.26 — the bar stands over every screen (the launcher and the settings screen both attach
+        // it), so a throw in here was a crash wherever the driver was. It is reported once and the
+        // frame is skipped.
+        try {
+            drawBar(canvas, w, h)
+        } catch (t: Throwable) {
+            reportDrawFailure(t)
+        }
+    }
+
+    private fun drawBar(canvas: Canvas, w: Float, h: Float) {
         if (h != appliedHeight) {
             appliedHeight = h
             applySizes(h)
@@ -131,6 +143,17 @@ class HudBarView @JvmOverloads constructor(
         drawGear(canvas, m, s)
         drawSpeed(canvas, m, h, s)
         drawRpm(canvas, m, h, s)
+    }
+
+    /** One line per exception kind, so a repeating draw fault does not flood the log. */
+    private val drawFailures = HashSet<String>()
+
+    private fun reportDrawFailure(error: Throwable) {
+        if (!drawFailures.add(error.javaClass.simpleName)) return
+        Log.w(TAG, "hud draw failed", error)
+        ObdLog.add(
+            "상단 HUD 그리기 실패 (${error.javaClass.simpleName}: ${error.message ?: ""})".take(200)
+        )
     }
 
     private fun drawBackground(canvas: Canvas, w: Float, h: Float, s: Float) {

@@ -1,5 +1,7 @@
 package com.hyteck.bmwf07launcher.obd
 
+import java.util.Locale
+
 /**
  * v5.11 (2026-12-05) — what this session's DID probe took, and the answer it took it from.
  *
@@ -48,6 +50,28 @@ internal object ProbeSummary {
 
     /** The line that names the fuel DID's own bytes. */
     fun fuelLine(raw: String): String = "연료 4034 raw: $raw"
+
+    /**
+     * v5.26 (2026-12-08) — the fuel answer as one piece of text: the bytes, and the two readings the
+     * launcher takes from them.
+     *
+     * v5.25 built this with `"$hex ($pct% · %.1fL)".format(litres)`, and that string is a **format
+     * string**: the `%` of `69%` reaches `String.format` as a conversion whose character is the `·`
+     * after it, so the call threw `UnknownFormatConversionException` instead of returning text. It
+     * runs on the settings screen's one-second tick (`didScanResultText`), which is a main-thread
+     * crash — the launcher went down a second after the fuel DID first answered, on whatever screen
+     * it was showing. The percentage is written by plain interpolation here and only the litre figure
+     * goes through a formatter, with `Locale.US` so the decimal point is never a comma.
+     *
+     * `4F 5F 37` with 68 % and 47.5 L reads `4F 5F 37 (68% · 47.5L)`; a one- or two-byte answer
+     * reads `45 (69%)`; bytes with no readable percentage read `45`.
+     */
+    fun fuelText(hex: String, pct: Int?, litres: Float?): String {
+        val parts = ArrayList<String>(2)
+        if (pct != null) parts.add("$pct%")
+        if (litres != null) parts.add(String.format(Locale.US, "%.1fL", litres))
+        return if (parts.isEmpty()) hex else "$hex (${parts.joinToString(" · ")})"
+    }
 
     /**
      * The whole block: one line per value the probe reached, adopted ones first, then the answers it

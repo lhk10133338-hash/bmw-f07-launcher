@@ -148,31 +148,55 @@ internal object McuLiveClient {
             var planNote = ""
             var plansTried = false
             while (running.get()) {
-                if (!unitInstalled()) {
-                    // Not the unit: nothing to bind, and saying so once is enough. A phone or an
-                    // emulator runs with the OBD adapter alone, exactly as before v5.24.
-                    publish(McuLiveState(note = "올인원($MCU_UNIT_PACKAGE) 없음"))
-                    if (!sleep(UNIT_RECHECK_MS)) return
-                    continue
+                // v5.26 — one turn of the engine can never end the thread. Everything below used to
+                // be reached only through paths that catch their own failures; a throw from a path
+                // that did not (a vendor APK that is unreadable in a new way, a publish into a
+                // listener, an OutOfMemory on the DEX walk) would have been an uncaught exception on
+                // `MN-MCU-LIVE`, which the platform treats as a crash of the whole launcher.
+                val keepGoing = try {
+                    if (!unitInstalled()) {
+                        // Not the unit: nothing to bind, and saying so once is enough. A phone or an
+                        // emulator runs with the OBD adapter alone, exactly as before v5.24.
+                        publish(McuLiveState(note = "올인원($MCU_UNIT_PACKAGE) 없음"))
+                        sleep(UNIT_RECHECK_MS)
+                    } else {
+                        if (plans == null && !plansTried) {
+                            plansTried = true
+                            // Read once per process: which methods exist and by which number they are called.
+                            val loaded = loadPlans()
+                            plans = loaded.first
+                            planNote = loaded.second
+                        }
+                        val ready = plans.orEmpty()
+                        if (ready.isEmpty()) {
+                            publish(McuLiveState(note = planNote.ifBlank { "인터페이스를 읽지 못함" }))
+                            sleep(PLAN_RETRY_MS)
+                        } else {
+                            val polled = session(ready)
+                            if (!running.get()) return
+                            if (polled) backoff = FIRST_BACKOFF_MS
+                            if (sleep(backoff)) {
+                                backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                } catch (error: Throwable) {
+                    val note = "채널 예외: " + (
+                        error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+                        ).take(80)
+                    ObdLog.add("MCU 실시간 · $note")
+                    runCatching { publish(McuLiveState(note = note)) }
+                    if (sleep(backoff)) {
+                        backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
+                        true
+                    } else {
+                        false
+                    }
                 }
-                if (plans == null && !plansTried) {
-                    plansTried = true
-                    // Read once per process: which methods exist and by which number they are called.
-                    val loaded = loadPlans()
-                    plans = loaded.first
-                    planNote = loaded.second
-                }
-                val ready = plans.orEmpty()
-                if (ready.isEmpty()) {
-                    publish(McuLiveState(note = planNote.ifBlank { "인터페이스를 읽지 못함" }))
-                    if (!sleep(PLAN_RETRY_MS)) return
-                    continue
-                }
-                val polled = session(ready)
-                if (!running.get()) return
-                if (polled) backoff = FIRST_BACKOFF_MS
-                if (!sleep(backoff)) return
-                backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
+                if (!keepGoing) return
             }
         }
 

@@ -252,7 +252,14 @@ class IdriveHomeView @JvmOverloads constructor(
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            drawContent(canvas)
+            // v5.26 — the home layer stays attached (and keeps painting) even while the settings
+            // screen is in front of it, so a throw in here went down on whatever screen the driver
+            // was using. A skipped frame and one log line are the cost of never crashing here.
+            try {
+                drawContent(canvas)
+            } catch (t: Throwable) {
+                reportDrawFailure(t)
+            }
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean = contentTouch(event)
@@ -268,6 +275,17 @@ class IdriveHomeView @JvmOverloads constructor(
         if (clockMain == main) return
         clockMain = main
         content.invalidate()
+    }
+
+    /** One line per exception kind, so a repeating draw fault does not flood the log. */
+    private val drawFailures = HashSet<String>()
+
+    private fun reportDrawFailure(error: Throwable) {
+        if (!drawFailures.add(error.javaClass.simpleName)) return
+        android.util.Log.w("MNHome", "home draw failed", error)
+        com.hyteck.bmwf07launcher.obd.ObdLog.add(
+            "홈 화면 그리기 실패 (${error.javaClass.simpleName}: ${error.message ?: ""})".take(200)
+        )
     }
 
     fun setNowPlaying(snapshot: NowPlaying.Snapshot?) {
@@ -543,7 +561,10 @@ class IdriveHomeView @JvmOverloads constructor(
             "LIVE OBD TELEMETRY  /  VLINKER BM+ 대기 중"
         }
         canvas.drawText(subtitle, COL_L + 22f, CARD_A_T + 68f, text)
-        drawMcuStatus(canvas, COL_L + 22f + text.measureText(subtitle))
+        // v5.26 — the `VOL 28/30` line v5.24 put under the mark is gone: the user asked for the mark
+        // alone again (2026-12-08, *"저 엠마크 아래 볼륨은 언제부터 들어간거야.. 원래대로 마크만
+        // 보이게 해"*). The unit's values are still read and still on the settings screen's live line
+        // and in the cluster's own places; the card's top-right corner belongs to the `///M` again.
         drawMLogo(canvas, COL_R - 18f, CARD_A_T + 18f)
 
         val cells = listOf(
@@ -568,50 +589,14 @@ class IdriveHomeView @JvmOverloads constructor(
     }
 
     /**
-     * v5.24 — the 올인원's own line, on the telemetry card's title row.
+     * v5.24 drew the 올인원's `VOL 28/30 · TURN L · DOOR` line right here; **v5.26 removed it**.
      *
-     * `VOL 28/30 · TURN L · DOOR` sits right-aligned on the card's subtitle baseline, in the space
-     * that line leaves before the card's edge — nothing else on the card moves, and when the unit
-     * has said nothing the method returns without drawing a pixel, so the card is the v5.23 one.
-     *
-     * The room is measured first and the block is clipped to it, so the OBD line can never be
-     * overprinted however many words the unit brings (the user's 2026-12-04 rule: an approved
-     * element keeps its place and its size, and only a value changes).
+     * The user's report of 2026-12-08 — *"저 엠마크 아래 볼륨은 언제부터 들어간거야.. 원래대로 마크만
+     * 보이게 해"* — is about exactly this corner: the line sat on the telemetry card's subtitle row,
+     * directly under the `///M` mark, and the mark no longer read as the mark. The card is the v5.23
+     * one again: the subtitle, the six cells and the `///M` alone. Nothing else on any screen moves
+     * — the volume is still on the settings screen's live line, the OBD log and the cluster.
      */
-    private fun drawMcuStatus(canvas: Canvas, subtitleRight: Float) {
-        if (!reading.mcuLive) return
-        val items = ArrayList<String>(4)
-        reading.volumeText?.let { items.add(it) }
-        when {
-            reading.hazard -> items.add("HAZARD")
-            else -> {
-                if (reading.turnLeft) items.add("TURN L")
-                if (reading.turnRight) items.add("TURN R")
-            }
-        }
-        if (reading.doorOpen) items.add("DOOR")
-        if (items.isEmpty()) return
-
-        val right = COL_R - 18f
-        val limit = subtitleRight + 24f
-        val room = right - limit
-        if (room < 60f) return
-        var line = items.joinToString("  ·  ")
-        text.typeface = orbitronBold
-        // The volume is the value the driver changes most, so the line is a little larger than the
-        // OBD badge beside it; it steps down to the badge's own size only when the room runs out.
-        text.textSize = 14.5f
-        text.letterSpacing = 0.06f
-        text.textAlign = Paint.Align.LEFT
-        text.color = ACCENT
-        if (text.measureText(line) > room) {
-            text.textSize = 12.5f
-            text.letterSpacing = 0.04f
-            if (text.measureText(line) > room) line = ellipsize(line, room, text)
-        }
-        canvas.drawText(line, right - text.measureText(line), CARD_A_T + 68f, text)
-    }
-
     private fun drawCell(canvas: Canvas, l: Float, t: Float, r: Float, b: Float, cell: Cell) {
         box.set(l, t, r, b)
         fill.shader = null

@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.SystemClock
 import com.hyteck.bmwf07launcher.data.Settings
 import kotlin.math.roundToInt
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -291,16 +292,18 @@ class ObdManager private constructor(context: Context) {
      * paint a heading with nothing under it.
      */
     fun probeSummaryText(): String {
-        val fuel = fuelRawHex?.let { hex ->
-            val pct = fuelRawPct
-            val litres = fuelRawLitres
-            when {
-                pct != null && litres != null -> "$hex ($pct% · %.1fL)".format(litres)
-                pct != null -> "$hex ($pct%)"
-                else -> hex
+        // v5.26 — the block is built inside a guard: it is read by the settings screen's one-second
+        // tick, and a formatting slip in it used to be a main-thread crash (see
+        // [ProbeSummary.fuelText]). Whatever happens here, the screen keeps its last block.
+        return try {
+            val fuel = fuelRawHex?.let { hex ->
+                ProbeSummary.fuelText(hex, fuelRawPct, fuelRawLitres)
             }
+            ProbeSummary.text(probeFindings, fuel, fuel4034Stuck)
+        } catch (t: Throwable) {
+            ObdLog.add("프로빙 박스 표시 실패 (${t.javaClass.simpleName})")
+            ""
         }
-        return ProbeSummary.text(probeFindings, fuel, fuel4034Stuck)
     }
 
     /** A probe candidate whose answer has already been written to the log, so each is logged once. */
@@ -439,76 +442,86 @@ class ObdManager private constructor(context: Context) {
                 null
             }
             if (cmd != null) {
-                when (cmd) {
-                    Cmd.DISCONNECT -> {
-                        closeLink("연결 해제")
-                        nextAuto = 0L
-                        backoff = 5_000L
-                    }
-
-                    Cmd.BLE -> {
-                        closeLink(null)
-                        if (attempt(forceBle = true)) backoff = 5_000L
-                        nextAuto = SystemClock.elapsedRealtime() + backoff
-                    }
-
-                    Cmd.CLASSIC -> {
-                        closeLink(null)
-                        if (attempt(forceBle = false)) backoff = 5_000L
-                        nextAuto = SystemClock.elapsedRealtime() + backoff
-                    }
-
-                    Cmd.AUTO -> {
-                        closeLink(null)
-                        if (attempt(forceBle = null)) backoff = 5_000L
-                        nextAuto = SystemClock.elapsedRealtime() + backoff
-                    }
-
-                    Cmd.SCAN -> {
-                        // v5.4: the scan owns the worker for as long as it runs, so the poll is
-                        // paused by construction and resumes on the next turn of this loop.
-                        val session = elm
-                        if (session == null || link?.isOpen() != true) {
-                            ObdLog.add("DID 스캔 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)")
-                            // v5.8: the pinned box says why there is no result, instead of leaving
-                            // the previous scan's numbers up as if they were this one's.
-                            lastDidScanSummary =
-                                "DID 스캔 안 함 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)"
-                        } else {
-                            runDidScan(session)
+                // v5.26 — a command (a scan, a dump, a connect from the settings buttons) runs a
+                // long stretch of adapter work on this thread. Its own throw used to end the thread
+                // and with it the whole launcher; here it is a failed command and a closed link.
+                try {
+                    when (cmd) {
+                        Cmd.DISCONNECT -> {
+                            closeLink("연결 해제")
+                            nextAuto = 0L
+                            backoff = 5_000L
                         }
-                        // The fast loop lost a while to the scan; the probe does not get to start
-                        // the moment it comes back.
-                        warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
-                    }
 
-                    Cmd.DUMP -> {
-                        // v5.13: a few seconds of reads on the same thread, exactly like the scan —
-                        // the poll pauses for them and takes the next round after.
-                        val session = elm
-                        if (session == null || link?.isOpen() != true) {
-                            ObdLog.add("DID 값 읽기 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)")
-                            lastDidDumpSummary =
-                                "응답 DID 값 · 읽지 못했습니다 (OBD가 연결되어 있지 않습니다)"
-                        } else {
-                            runDidDump(session)
+                        Cmd.BLE -> {
+                            closeLink(null)
+                            if (attempt(forceBle = true)) backoff = 5_000L
+                            nextAuto = SystemClock.elapsedRealtime() + backoff
                         }
-                        warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
-                    }
 
-                    Cmd.PRECISE -> {
-                        // v5.16: the same treatment for the values the dump does not reach — a
-                        // bounded set of reads (its own deadline keeps the whole thing under 15 s).
-                        val session = elm
-                        if (session == null || link?.isOpen() != true) {
-                            ObdLog.add("정밀 덤프 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)")
-                            lastPreciseSummary =
-                                "${PreciseDump.HEAD} · 읽지 못했습니다 (OBD가 연결되어 있지 않습니다)"
-                        } else {
-                            runPreciseDump(session)
+                        Cmd.CLASSIC -> {
+                            closeLink(null)
+                            if (attempt(forceBle = false)) backoff = 5_000L
+                            nextAuto = SystemClock.elapsedRealtime() + backoff
                         }
-                        warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
+
+                        Cmd.AUTO -> {
+                            closeLink(null)
+                            if (attempt(forceBle = null)) backoff = 5_000L
+                            nextAuto = SystemClock.elapsedRealtime() + backoff
+                        }
+
+                        Cmd.SCAN -> {
+                            // v5.4: the scan owns the worker for as long as it runs, so the poll is
+                            // paused by construction and resumes on the next turn of this loop.
+                            val session = elm
+                            if (session == null || link?.isOpen() != true) {
+                                ObdLog.add("DID 스캔 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)")
+                                // v5.8: the pinned box says why there is no result, instead of leaving
+                                // the previous scan's numbers up as if they were this one's.
+                                lastDidScanSummary =
+                                    "DID 스캔 안 함 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)"
+                            } else {
+                                runDidScan(session)
+                            }
+                            // The fast loop lost a while to the scan; the probe does not get to start
+                            // the moment it comes back.
+                            warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
+                        }
+
+                        Cmd.DUMP -> {
+                            // v5.13: a few seconds of reads on the same thread, exactly like the scan —
+                            // the poll pauses for them and takes the next round after.
+                            val session = elm
+                            if (session == null || link?.isOpen() != true) {
+                                ObdLog.add("DID 값 읽기 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)")
+                                lastDidDumpSummary =
+                                    "응답 DID 값 · 읽지 못했습니다 (OBD가 연결되어 있지 않습니다)"
+                            } else {
+                                runDidDump(session)
+                            }
+                            warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
+                        }
+
+                        Cmd.PRECISE -> {
+                            // v5.16: the same treatment for the values the dump does not reach — a
+                            // bounded set of reads (its own deadline keeps the whole thing under 15 s).
+                            val session = elm
+                            if (session == null || link?.isOpen() != true) {
+                                ObdLog.add("정밀 덤프 · OBD가 연결되어 있지 않습니다 (먼저 연결해 주세요)")
+                                lastPreciseSummary =
+                                    "${PreciseDump.HEAD} · 읽지 못했습니다 (OBD가 연결되어 있지 않습니다)"
+                            } else {
+                                runPreciseDump(session)
+                            }
+                            warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
+                        }
                     }
+                } catch (t: Throwable) {
+                    ObdLog.add("명령 예외 (${t.javaClass.simpleName}) — 링크를 닫습니다")
+                    runCatching { closeLink("명령 처리 중 예외") }
+                    nextAuto = SystemClock.elapsedRealtime() + backoff
+                    backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
                 }
                 continue
             }
@@ -547,7 +560,18 @@ class ObdManager private constructor(context: Context) {
             }
 
             if (SystemClock.elapsedRealtime() >= nextAuto) {
-                if (!attempt(forceBle = null)) {
+                // v5.26 — the attempt's own first poll (openSession) is not inside the round guard
+                // above, and a throw from it used to end the `MN-OBD` thread — an uncaught
+                // exception on a worker thread is a crash of the whole launcher, not just a lost
+                // connection. It is a failed attempt here.
+                val connected = try {
+                    attempt(forceBle = null)
+                } catch (t: Throwable) {
+                    ObdLog.add("연결 시도 예외 (${t.javaClass.simpleName}) — 링크를 닫습니다")
+                    runCatching { closeLink("연결 시도 중 예외") }
+                    false
+                }
+                if (!connected) {
                     nextAuto = SystemClock.elapsedRealtime() + backoff
                     backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
                     ObdLog.add("다음 연결 시도까지 ${backoff / 1000}초")
@@ -722,7 +746,14 @@ class ObdManager private constructor(context: Context) {
         warmupDeadlineRound = round + WARMUP_DEADLINE_ROUNDS
         logSupportedPids(session)
         armProbe()
-        pollOnce()
+        // v5.26 — the very first round of a new link: it runs on the attempt, not in the guarded
+        // round of the loop, so its own exception would have taken the OBD thread down with it.
+        try {
+            pollOnce()
+        } catch (t: Throwable) {
+            ObdLog.add("첫 폴링 예외 (${t.javaClass.simpleName}) — 링크를 닫습니다")
+            return false
+        }
         return true
     }
 
@@ -1514,10 +1545,10 @@ class ObdManager private constructor(context: Context) {
         fuelWatchAt = now
         if (!fuelWatch.observe(hexOf(data), lastSpeed, seconds)) return
         fuel4034Stuck = true
-        ObdLog.add(
-            "연료 4034 고정 — %.1fkm 동안 " + hexOf(data) + " 그대로 · 012F·5824로 넘어갑니다"
-                .format(fuelWatch.km)
-        )
+        // v5.26 — the distance is interpolated instead of being handed to `.format`, which applied
+        // only to the last part of the concatenation (the `%.1f` was printed as typed).
+        val km = "%.1f".format(Locale.US, fuelWatch.km)
+        ObdLog.add("연료 4034 고정 — ${km}km 동안 " + hexOf(data) + " 그대로 · 012F·5824로 넘어갑니다")
         stdFuel.reset()
         probeQueue.addFirst(Probe("FUEL LEVEL", kombiCandidates(intArrayOf(0x5824)), tolerance = 3))
     }

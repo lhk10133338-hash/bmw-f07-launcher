@@ -392,7 +392,11 @@ class LauncherActivity : ScaledActivity() {
 
     private val modeClockTick = object : Runnable {
         override fun run() {
-            updateModeClocks()
+            try {
+                updateModeClocks()
+            } catch (t: Throwable) {
+                reportPaintFailure("clock", t)
+            }
             handler.postDelayed(this, MODE_CLOCK_MS)
         }
     }
@@ -415,22 +419,42 @@ class LauncherActivity : ScaledActivity() {
      */
     private fun renderReading(force: Boolean = false) {
         if (!::settings.isInitialized) return
-        val base = if (settings.obdHud) lastObdStatus.toHudReading() else HudReading()
-        val reading = base.withMcu(McuLiveClient.state)
-        // v5.25: nothing changed since the last paint — the same numbers are already on the glass.
-        if (!force && reading == lastReading) return
-        lastReading = reading
-        hud?.setReading(reading)
-        if (::binding.isInitialized) {
-            // v5.0: one reading, three screens — but only the one in front of the driver is drawn
-            // (v5.25). The screens that are not showing are painted once when they come back
-            // ([setMode] forces that), so their cards are never older than the switch.
-            when (mode) {
-                LauncherMode.SPLIT -> Unit
-                LauncherMode.IDRIVE_HOME -> binding.homeLayer.setReading(reading)
-                LauncherMode.SPORT -> binding.sportLayer.setReading(reading)
+        // v5.26 — a paint can never take the launcher down. This runs on the main thread from two
+        // hot sources (the vLinker's snapshots and the 올인원's eight-a-second state), on every
+        // screen and behind the settings screen too; an unexpected value in one of the three views
+        // used to be a process crash with nothing on screen to say where. It is written to the app
+        // log instead (and to the crash record if the same frame keeps failing), and the screen
+        // keeps the last picture it drew.
+        try {
+            val base = if (settings.obdHud) lastObdStatus.toHudReading() else HudReading()
+            val reading = base.withMcu(McuLiveClient.state)
+            // v5.25: nothing changed since the last paint — the same numbers are already on the glass.
+            if (!force && reading == lastReading) return
+            lastReading = reading
+            hud?.setReading(reading)
+            if (::binding.isInitialized) {
+                // v5.0: one reading, three screens — but only the one in front of the driver is drawn
+                // (v5.25). The screens that are not showing are painted once when they come back
+                // ([setMode] forces that), so their cards are never older than the switch.
+                when (mode) {
+                    LauncherMode.SPLIT -> Unit
+                    LauncherMode.IDRIVE_HOME -> binding.homeLayer.setReading(reading)
+                    LauncherMode.SPORT -> binding.sportLayer.setReading(reading)
+                }
             }
+        } catch (t: Throwable) {
+            reportPaintFailure("reading", t)
         }
+    }
+
+    /** One line per failing screen and exception kind, so a repeating fault does not flood the log. */
+    private val paintFailuresReported = HashSet<String>()
+
+    private fun reportPaintFailure(where: String, error: Throwable) {
+        val key = where + ":" + error.javaClass.simpleName
+        if (!paintFailuresReported.add(key)) return
+        ObdLog.add("화면 갱신 실패 · $where (${error.javaClass.simpleName}: ${error.message ?: ""})".take(200))
+        Log.w(TAG, "paint failed: $where", error)
     }
 
     private val dockHideRunnable = Runnable { setDockHidden(true, persist = false) }
@@ -477,7 +501,14 @@ class LauncherActivity : ScaledActivity() {
         // `BIND_AUTO_CREATE`s of the unit's services had no business running in that window.
         McuLiveClient.addListener(mcuListener)
         handler.postDelayed({
-            if (!isFinishing && !isDestroyed) McuLiveClient.start(this, this)
+            // v5.26 — the channel opens on the main thread's own timer; a throw here (a failed
+            // thread start, a vendor APK the walker chokes on) used to be a crash a few seconds
+            // after boot, on whatever screen the driver had by then.
+            try {
+                if (!isFinishing && !isDestroyed) McuLiveClient.start(this, this)
+            } catch (t: Throwable) {
+                reportPaintFailure("mcu start", t)
+            }
         }, MCU_START_DELAY_MS)
         if (settings.obdEnabled) obd.start() else onObdStatus(obd.statusNow())
 
@@ -868,14 +899,22 @@ class LauncherActivity : ScaledActivity() {
         val home = binding.homeLayer
         home.post {
             if (mode != LauncherMode.IDRIVE_HOME || isFinishing || isDestroyed) return@post
-            val display = mapDisplay ?: HomeMapDisplay(
-                this,
-                home.mapTexture,
-                { displayId, event -> touchRouter.handle(displayId, event) },
-                { state, note -> home.setMapNote(note) },
-                { home.setMapLive(true) }
-            ).also { mapDisplay = it }
-            display.start()
+            // v5.26 — making the map's display can fail on this firmware (a refused trusted
+            // display, a SurfaceTexture that went away between the post and the run). That is a
+            // note on the map rectangle, never a crash of the launcher.
+            try {
+                val display = mapDisplay ?: HomeMapDisplay(
+                    this,
+                    home.mapTexture,
+                    { displayId, event -> touchRouter.handle(displayId, event) },
+                    { state, note -> home.setMapNote(note) },
+                    { home.setMapLive(true) }
+                ).also { mapDisplay = it }
+                display.start()
+            } catch (t: Throwable) {
+                home.setMapNote("지도 화면을 만들 수 없습니다 (${t.javaClass.simpleName})")
+                reportPaintFailure("map", t)
+            }
         }
     }
 
@@ -941,15 +980,21 @@ class LauncherActivity : ScaledActivity() {
             return
         }
         handler.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-            // v5.12: the background wake goes first — it is the only path that can start a player
-            // that is not running yet — and the v4.19 chain runs beside it, so a session that is
-            // already up is driven exactly as before.
-            wakeMusicInBackground(pkg)
-            scheduleAutoPlay(pkg, AutoPlayReason.OPEN)
-            // v5.25: and it is looked at again a few seconds later while the player still says it
-            // is not playing (see [scheduleStartupMusicRetry]).
-            scheduleStartupMusicRetry(pkg, 0)
+            // v5.26 — the whole boot-music block is guarded: it runs 1.5 s after the screen is up,
+            // before any of the values it talks about exist.
+            try {
+                if (isFinishing || isDestroyed) return@postDelayed
+                // v5.12: the background wake goes first — it is the only path that can start a player
+                // that is not running yet — and the v4.19 chain runs beside it, so a session that is
+                // already up is driven exactly as before.
+                wakeMusicInBackground(pkg)
+                scheduleAutoPlay(pkg, AutoPlayReason.OPEN)
+                // v5.25: and it is looked at again a few seconds later while the player still says it
+                // is not playing (see [scheduleStartupMusicRetry]).
+                scheduleStartupMusicRetry(pkg, 0)
+            } catch (t: Throwable) {
+                reportPaintFailure("startup music", t)
+            }
         }, STARTUP_AUTO_PLAY_DELAY_MS)
         wakeLog("부팅 음악: ${STARTUP_AUTO_PLAY_DELAY_MS / 1000}초 뒤 요청, 재시도 ${STARTUP_MUSIC_RETRIES.size}회 예약 ($pkg)")
     }
@@ -968,21 +1013,28 @@ class LauncherActivity : ScaledActivity() {
     private fun scheduleStartupMusicRetry(pkg: String, attempt: Int) {
         val delay = STARTUP_MUSIC_RETRIES.getOrNull(attempt) ?: return
         handler.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-            if (mode == LauncherMode.SPLIT) return@postDelayed
-            if (!settings.autoPlayMusic || settings.musicPackage != pkg) return@postDelayed
-            probePlayer(pkg) { probe ->
-                if (isFinishing || isDestroyed) return@probePlayer
-                if (!MusicWake.mayWake(probe.appPlaying)) {
-                    wakeLog("음악 재시도 ${attempt + 1} 생략 — 이미 재생 중")
-                    return@probePlayer
+            // v5.26 — the whole retry is inside a guard: it runs on the main thread long after the
+            // boot (a player that is still silent), and an exception here used to take the process
+            // down while the driver was on another screen entirely.
+            try {
+                if (isFinishing || isDestroyed) return@postDelayed
+                if (mode == LauncherMode.SPLIT) return@postDelayed
+                if (!settings.autoPlayMusic || settings.musicPackage != pkg) return@postDelayed
+                probePlayer(pkg) { probe ->
+                    if (isFinishing || isDestroyed) return@probePlayer
+                    if (!MusicWake.mayWake(probe.appPlaying)) {
+                        wakeLog("음악 재시도 ${attempt + 1} 생략 — 이미 재생 중")
+                        return@probePlayer
+                    }
+                    wakeLog(
+                        "음악 재시도 ${attempt + 1}/${STARTUP_MUSIC_RETRIES.size} — " +
+                            "${delay / 1000}초가 지나도 멈춰 있어 한 번 더 요청"
+                    )
+                    wakeMusicInBackground(pkg)
+                    scheduleStartupMusicRetry(pkg, attempt + 1)
                 }
-                wakeLog(
-                    "음악 재시도 ${attempt + 1}/${STARTUP_MUSIC_RETRIES.size} — " +
-                        "${delay / 1000}초가 지나도 멈춰 있어 한 번 더 요청"
-                )
-                wakeMusicInBackground(pkg)
-                scheduleStartupMusicRetry(pkg, attempt + 1)
+            } catch (t: Throwable) {
+                reportPaintFailure("music retry", t)
             }
         }, delay)
     }
@@ -2306,7 +2358,13 @@ class LauncherActivity : ScaledActivity() {
         val runnable = object : Runnable {
             override fun run() {
                 autoPlaySteps.remove(this)
-                step()
+                // v5.26 — every step of the auto-play chain lands here on the main thread, long
+                // after the screen that scheduled it; a throw used to be a crash of the launcher.
+                try {
+                    step()
+                } catch (t: Throwable) {
+                    reportPaintFailure("auto play", t)
+                }
             }
         }
         autoPlaySteps.add(runnable)

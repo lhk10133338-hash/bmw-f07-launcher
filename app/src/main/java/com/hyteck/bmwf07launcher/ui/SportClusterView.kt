@@ -1068,6 +1068,17 @@ class SportClusterView @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width < 8 || height < 8) return
+        // v5.26 — a throw inside a draw is a main-thread crash, and this screen is the one that is
+        // on the glass while the car moves. The frame is skipped and reported once instead.
+        try {
+            drawCluster(canvas)
+        } catch (t: Throwable) {
+            reportDrawFailure(t)
+        }
+    }
+
+    /** The cluster's picture; the frame clock keeps calling it either way. */
+    private fun drawCluster(canvas: Canvas) {
         canvas.save()
         canvas.translate(offX, offY)
         canvas.scale(scale, scale)
@@ -1098,6 +1109,17 @@ class SportClusterView @JvmOverloads constructor(
         staggered(canvas, 6) { drawMediaBar(canvas) }
 
         canvas.restore()
+    }
+
+    /** One line per exception kind, so a repeating draw fault does not flood the log. */
+    private val drawFailures = HashSet<String>()
+
+    private fun reportDrawFailure(error: Throwable) {
+        if (!drawFailures.add(error.javaClass.simpleName)) return
+        android.util.Log.w("MNCluster", "cluster draw failed", error)
+        com.hyteck.bmwf07launcher.obd.ObdLog.add(
+            "계기판 그리기 실패 (${error.javaClass.simpleName}: ${error.message ?: ""})".take(200)
+        )
     }
 
     // ---------------------------------------------------------------- top bar

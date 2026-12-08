@@ -146,4 +146,30 @@ class ProbeSummaryTest {
         assertNull(decodeGear(intArrayOf(9)))
         assertNull(decodeGear(intArrayOf()))
     }
+
+    /**
+     * v5.26 (2026-12-08) — the fuel answer as one line, and the formatter crash that made v5.25
+     * stop one second after the fuel DID first answered.
+     *
+     * v5.25 wrote `"$hex ($pct% · %.1fL)".format(litres)`. That whole string is a **format string**,
+     * so the `%` of `68%` was parsed as a conversion whose character is the `·` after it, and the
+     * call threw `UnknownFormatConversionException` — on the settings screen's one-second tick, which
+     * is a main-thread crash. [ProbeSummary.fuelText] builds the same text without ever handing the
+     * percentage to a formatter.
+     */
+    @Test
+    fun theFuelAnswerIsBuiltWithoutAFormatString() {
+        assertEquals("4F 5F 37 (68% · 47.5L)", ProbeSummary.fuelText("4F 5F 37", 68, 47.5f))
+        assertEquals("45 (69%)", ProbeSummary.fuelText("45", 69, null))
+        assertEquals("4F 5F 37 (47.5L)", ProbeSummary.fuelText("4F 5F 37", null, 47.5f))
+        assertEquals("45", ProbeSummary.fuelText("45", null, null))
+        // The v5.25 form: a three-byte answer with both readings, in the block the settings screen
+        // repaints every second.
+        val text = ProbeSummary.text(
+            listOf(ProbeFinding("FUEL LEVEL", "DDE 7DF", 0x4034, "4F 5F 37", 68, true, "2회 확인")),
+            fuelRaw = ProbeSummary.fuelText("4F 5F 37", 68, 47.5f),
+            fuelStuck = true
+        )
+        assertTrue(text, text.contains("연료 4034 raw: 4F 5F 37 (68% · 47.5L) · 주행 중 무변화, 고정 의심"))
+    }
 }

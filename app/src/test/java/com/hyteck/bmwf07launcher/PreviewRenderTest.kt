@@ -17,6 +17,7 @@ import com.hyteck.bmwf07launcher.ui.SportClusterView
 import android.graphics.PointF
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -124,20 +125,47 @@ class PreviewRenderTest {
         view.setNowPlaying(media)
         view.setNaviState(navi)
         view.setMapNote("NAVER MAP")
-        val bitmap = render(view, "BMW-MN-Launcher-v5.25-Home.png")
+        val bitmap = render(view, "BMW-MN-Launcher-v5.26-Home.png")
 
-        // v5.24: the 올인원's line is on the telemetry card's subtitle row, right-aligned in the
-        // space that line leaves. The picture is the proof by eye below; these two are the proof
-        // by number — the accent-coloured words exist in the row, and not one pixel of them is
-        // left of where the OBD subtitle ends (the card never moves to make room).
-        val accent = accentBox(bitmap, 480, 55, 860, 90)
-        assertNotNull("the 올인원's line must be drawn on the telemetry card", accent)
-        assertTrue("the line left the card: $accent", accent!!.right <= 856)
-        assertTrue(
-            "the line starts at ${accent.left}px, over the OBD subtitle (which ends near 560px)",
-            accent.left > 560
+        // v5.26: the 올인원's line v5.24 put under the `///M` mark is gone — the user's *"저 엠
+        // 마크 아래 볼륨은 언제부터 들어간거야.. 원래대로 마크만 보이게해"*. The row under the mark is
+        // the card's own subtitle and nothing else, so no accent-coloured pixel is left in it (the
+        // picture below is the proof by eye).
+        val accent = accentBox(bitmap, 480, 66, 860, 92)
+        assertNull(
+            "the 올인원 line must be gone from under the ///M mark: $accent",
+            accent
         )
-        assertTrue("the line sits on the subtitle row", accent.top in 55..90)
+        // The mark itself is still there, on the card's top-right corner.
+        assertNotNull("the ///M mark must still be drawn", markBox(bitmap, 700, 20, 872, 66))
+    }
+
+    /** The bounding box of the mark's own blue inside [l, t, r, b], or null when it is not drawn. */
+    private fun markBox(
+        bitmap: Bitmap,
+        l: Int,
+        t: Int,
+        r: Int,
+        b: Int
+    ): android.graphics.Rect? {
+        var out: android.graphics.Rect? = null
+        for (y in t until b) {
+            for (x in l until r) {
+                val color = bitmap.getPixel(x, y)
+                val red = color shr 16 and 0xFF
+                val green = color shr 8 and 0xFF
+                val blue = color and 0xFF
+                // The mark's light-blue stripe (#0078C6 and its neighbours), not the card's grey.
+                if (red < 40 && green in 70..200 && blue >= 140) {
+                    val box = out ?: android.graphics.Rect(x, y, x + 1, y + 1).also { out = it }
+                    box.left = minOf(box.left, x)
+                    box.top = minOf(box.top, y)
+                    box.right = maxOf(box.right, x + 1)
+                    box.bottom = maxOf(box.bottom, y + 1)
+                }
+            }
+        }
+        return out
     }
 
     /** The bounding box of the accent-coloured pixels inside [l, t, r, b], or null for none. */
@@ -223,7 +251,7 @@ class PreviewRenderTest {
         view.setReading(reading)
         view.setClock("PM 9:58")
         view.setNowPlaying(media)
-        val bitmap = render(view, "BMW-MN-Launcher-v5.25-Sport.png")
+        val bitmap = render(view, "BMW-MN-Launcher-v5.26-Sport.png")
 
         // v5.24: `VOL 28/30` sits in the empty bar between the shift lights (which end near
         // 1,769 px) and the clock (which starts near 2,374 px) — right-aligned against the clock.
@@ -755,7 +783,7 @@ class PreviewRenderTest {
         binding.tvObdLog.text = (1..9).joinToString("\n") { line ->
             "21:2$line:07  MCU 바인더 ts.MainUI → com.ts.can.ICanBus"
         }
-        binding.tvVersion.text = "BMW MN-Launcher v5.25 · 2560×720 / Android 14"
+        binding.tvVersion.text = "BMW MN-Launcher v5.26 · 2560×720 / Android 14"
 
         // The unit's own width: the block's 140-character lines have to fit without wrapping.
         val width = 2560
@@ -837,7 +865,7 @@ class PreviewRenderTest {
         canvas.translate(0f, -boxTop.toFloat())
         binding.root.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher-v5.25-Settings-OBD.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher-v5.26-Settings-OBD.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }
