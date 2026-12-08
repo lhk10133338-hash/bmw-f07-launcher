@@ -876,7 +876,7 @@ class LauncherActivity : ScaledActivity() {
         mapDisplay?.stop()
         binding.homeLayer.setMapLive(false)
         binding.homeLayer.setMapNote(getString(R.string.map_loading))
-        val intent = repo.launchIntent(HomeMapDisplay.PACKAGE)
+        val intent = repo.launchIntent(settings.naviPackage ?: HomeMapDisplay.DEFAULT_PACKAGE)
         if (intent == null) {
             toast(getString(R.string.mode_navi_missing))
             return
@@ -910,6 +910,10 @@ class LauncherActivity : ScaledActivity() {
                     { state, note -> home.setMapNote(note) },
                     { home.setMapLive(true) }
                 ).also { mapDisplay = it }
+                // v5.27 — the app the user chose in settings (Naver Map unless they picked
+                // another one). Setting it on a running display releases the old app's display
+                // and starts the new one, so the pane switches as soon as they come back.
+                display.packageName = settings.naviPackage ?: HomeMapDisplay.DEFAULT_PACKAGE
                 display.start()
             } catch (t: Throwable) {
                 home.setMapNote("지도 화면을 만들 수 없습니다 (${t.javaClass.simpleName})")

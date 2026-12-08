@@ -84,6 +84,17 @@ class Settings(context: Context) {
         get() = prefs.getString(KEY_MUSIC_PACKAGE, null)
         set(value) = putString(KEY_MUSIC_PACKAGE, value)
 
+    /**
+     * v5.27 (2026-12-08) — the navigation app the home screen's map rectangle runs.
+     *
+     * The user's *"참 네비게이션 앱은 선택할수있도록 해야해"*: the map pane is no longer tied to Naver
+     * Map. `null` means the default, [com.hyteck.bmwf07launcher.engine.HomeMapDisplay.DEFAULT_PACKAGE]
+     * (Naver Map), so an installation that never opens this setting behaves exactly as before.
+     */
+    var naviPackage: String?
+        get() = prefs.getString(KEY_NAVI_PACKAGE, null)
+        set(value) = putString(KEY_NAVI_PACKAGE, value)
+
     var autoPlayMusic: Boolean
         get() = prefs.getBoolean(KEY_AUTO_PLAY, true)
         set(value) = write { it.putBoolean(KEY_AUTO_PLAY, value) }
@@ -373,6 +384,7 @@ class Settings(context: Context) {
         private const val KEY_RIGHT_DPI = "right_dpi"
         private const val KEY_UI_SCALE = "ui_scale"
         private const val KEY_MUSIC_PACKAGE = "music_package"
+        private const val KEY_NAVI_PACKAGE = "navi_package"
         private const val KEY_AUTO_PLAY = "music_auto_play"
         private const val KEY_AUTO_PLAY_WAIT_NETWORK = "music_auto_play_wait_network"
         private const val KEY_DOCK_LEFT = "dock_left"

@@ -26,6 +26,7 @@ import com.hyteck.bmwf07launcher.data.AppRepository
 import com.hyteck.bmwf07launcher.data.Preset
 import com.hyteck.bmwf07launcher.data.LauncherMode
 import com.hyteck.bmwf07launcher.data.Settings
+import com.hyteck.bmwf07launcher.engine.HomeMapDisplay
 import com.hyteck.bmwf07launcher.engine.Privileges
 import com.hyteck.bmwf07launcher.mcu.McuLiveClient
 import com.hyteck.bmwf07launcher.mcu.McuLiveState
@@ -257,6 +258,7 @@ class SettingsActivity : ScaledActivity() {
         setupDpi()
         setupLauncherScale()
         setupMusic()
+        setupNavi()
         setupPresets()
         setupDock()
         setupObd()
@@ -870,6 +872,46 @@ class SettingsActivity : ScaledActivity() {
         }
     }
 
+    // ------------------------------------------------------------------ navi app
+
+    /**
+     * v5.27 (2026-12-08) — which app the home screen's map rectangle runs.
+     *
+     * The user's *"참 네비게이션 앱은 선택할수있도록 해야해"*. The list is the installed navigation
+     * apps (Naver Map, T map, Kakao Navi and the like) when it finds any, and every launchable app
+     * otherwise, so a unit whose navi app is not on the list can still pick it. Clearing the choice
+     * goes back to Naver Map, the app every earlier version ran there.
+     */
+    private fun setupNavi() {
+        updateNaviLabel()
+        binding.btnPickNavi.setOnClickListener {
+            val navi = repo.apps.filter { isNaviApp(it.packageName, it.label) }
+            AppPickerDialog.show(
+                this,
+                getString(R.string.navi_pick),
+                if (navi.isEmpty()) repo.apps else navi
+            ) { pkg ->
+                settings.naviPackage = pkg
+                updateNaviLabel()
+            }
+        }
+        binding.btnClearNavi.setOnClickListener {
+            settings.naviPackage = null
+            updateNaviLabel()
+        }
+    }
+
+    private fun updateNaviLabel() {
+        val pkg = settings.naviPackage ?: HomeMapDisplay.DEFAULT_PACKAGE
+        binding.tvNaviApp.text = getString(R.string.navi_selected, repo.labelOf(pkg))
+    }
+
+    /** A navigation app by package or name; the list falls back to every app when none matches. */
+    private fun isNaviApp(packageName: String, label: String): Boolean {
+        val key = (packageName + " " + label).lowercase()
+        return NAVI_WORDS.any { key.contains(it) }
+    }
+
     private fun updateMusicLabel() {
         val pkg = settings.musicPackage
         binding.tvMusicApp.text = if (pkg == null) {
@@ -1284,5 +1326,11 @@ class SettingsActivity : ScaledActivity() {
 
         /** The code printed on the vLinker BM+ start guide. */
         const val PAIRING_PIN = ObdManager.PAIRING_PIN
+
+        /** v5.27: the words a navigation app carries in its package or name (see [isNaviApp]). */
+        val NAVI_WORDS = listOf(
+            "nmap", "tmap", "kakaonavi", "kakaomap", "navi", "navigation",
+            "내비", "티맵", "카카오내비", "맵피", "아틀란", "map"
+        )
     }
 }

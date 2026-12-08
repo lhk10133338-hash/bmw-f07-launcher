@@ -50,6 +50,30 @@ class HomeMapDisplay(
     private val onFirstFrame: () -> Unit
 ) {
 
+    /**
+     * v5.27 (2026-12-08) — the app this pane runs. The user picks it in the settings screen
+     * ([com.hyteck.bmwf07launcher.SettingsActivity] → 홈 화면 내비게이션), so Naver Map, T map,
+     * Kakao Navi or anything else installed can sit in the map rectangle. Changing it while the
+     * home screen is up releases the old display and starts the new app on a fresh one.
+     */
+    var packageName: String = DEFAULT_PACKAGE
+        set(value) {
+            val next = value.ifBlank { DEFAULT_PACKAGE }
+            if (field == next) return
+            field = next
+            // A live display belongs to the app that was started on it: drop it, so the next
+            // start makes a new one for the new app.
+            if (wanted) {
+                releaseDisplay()
+                val w = texture.width
+                val h = texture.height
+                if (w > 0 && h > 0) texture.post { if (wanted) attach(w, h) }
+            }
+        }
+
+    /** The package the running display was started with, or null when there is none. */
+    private var launchedPackage: String? = null
+
     enum class State { OFF, WAITING, LIVE, NO_APP, NO_DISPLAY }
 
     private val displayManager =
@@ -124,7 +148,7 @@ class HomeMapDisplay(
      */
     fun ensureRunning() {
         if (!wanted || displayId < 0) return
-        if (TaskMover.holdsTask(displayId, PACKAGE)) return
+        if (TaskMover.holdsTask(displayId, packageName)) return
         if (relaunches >= MAX_RELAUNCH) return
         relaunches++
         launchApp(displayId)
@@ -138,8 +162,8 @@ class HomeMapDisplay(
 
     private fun attach(width: Int, height: Int) {
         if (!wanted || width <= 0 || height <= 0) return
-        if (context.packageManager.getLaunchIntentForPackage(PACKAGE) == null) {
-            report(State.NO_APP, "네이버 지도가 설치되어 있지 않습니다")
+        if (context.packageManager.getLaunchIntentForPackage(packageName) == null) {
+            report(State.NO_APP, "지도 앱이 설치되어 있지 않습니다")
             return
         }
         val made = hostOrNull() ?: run {
@@ -147,6 +171,7 @@ class HomeMapDisplay(
             return
         }
         val surface = Surface(texture.surfaceTexture)
+        launchedPackage = packageName
         val dpi = MAP_DPI
         val id = made.create("MN-MAP", width, height, dpi, surface)
         if (id < 0) {
@@ -178,6 +203,7 @@ class HomeMapDisplay(
         val made = host
         displayId = -1
         host = null
+        launchedPackage = null
         if (id >= 0 && made != null) {
             // v4.18's order: the surface is detached before the display goes, so the app is not
             // left drawing into a queue that is being torn down.
@@ -202,9 +228,9 @@ class HomeMapDisplay(
 
     private fun launchApp(id: Int) {
         if (id < 0) return
-        val intent = context.packageManager.getLaunchIntentForPackage(PACKAGE)
+        val intent = context.packageManager.getLaunchIntentForPackage(packageName)
         if (intent == null) {
-            report(State.NO_APP, "네이버 지도가 설치되어 있지 않습니다")
+            report(State.NO_APP, "지도 앱이 설치되어 있지 않습니다")
             return
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -251,8 +277,15 @@ class HomeMapDisplay(
     companion object {
         private const val TAG = "MNMap"
 
-        /** The app the home screen's map is made of. */
-        const val PACKAGE = "com.nhn.android.nmap"
+        /**
+         * v5.27 — the app the home screen's map runs when the user has not picked another one.
+         * Kept as a constant so the NAVER MAP chip and the settings default name the same app.
+         */
+        const val DEFAULT_PACKAGE = "com.nhn.android.nmap"
+
+        /** The olall-in-one's own navigation key still means Naver Map in older calls. */
+        @Deprecated("use DEFAULT_PACKAGE", ReplaceWith("DEFAULT_PACKAGE"))
+        const val PACKAGE = DEFAULT_PACKAGE
 
         /** Naver Map at 200 dpi reads like a navigation screen on the 1684×624 rectangle. */
         private const val MAP_DPI = 200

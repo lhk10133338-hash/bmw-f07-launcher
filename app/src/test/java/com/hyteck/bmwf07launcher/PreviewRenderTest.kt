@@ -16,6 +16,7 @@ import com.hyteck.bmwf07launcher.ui.IdriveHomeView
 import com.hyteck.bmwf07launcher.ui.SportClusterView
 import android.graphics.PointF
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -125,7 +126,7 @@ class PreviewRenderTest {
         view.setNowPlaying(media)
         view.setNaviState(navi)
         view.setMapNote("NAVER MAP")
-        val bitmap = render(view, "BMW-MN-Launcher-v5.26-Home.png")
+        val bitmap = render(view, "BMW-MN-Launcher_v5.27_Home.png")
 
         // v5.26: the 올인원's line v5.24 put under the `///M` mark is gone — the user's *"저 엠
         // 마크 아래 볼륨은 언제부터 들어간거야.. 원래대로 마크만 보이게해"*. The row under the mark is
@@ -138,6 +139,141 @@ class PreviewRenderTest {
         )
         // The mark itself is still there, on the card's top-right corner.
         assertNotNull("the ///M mark must still be drawn", markBox(bitmap, 700, 20, 872, 66))
+
+        // v5.27 — the layout the user settled on 2026-12-08:
+        //  * the map is its own pane, 20 px right of the information column, full height;
+        //  * the clock is a translucent pane on the map's top-right corner, 24 px from the edge;
+        //  * the NOW PLAYING card is the enlarged one;
+        //  * the turn-by-turn card and the GEAR / SPEED / RPM strip are gone;
+        //  * the AI orb sits in the map's bottom-right corner.
+        assertEquals(
+            "the 20 px gap between the column and the map must be the dark ground",
+            0xFF0A0E16.toInt(),
+            bitmap.getPixel(880, 360)
+        )
+        assertNotNull("the clock must be drawn at the top right", accentBox(bitmap, 2210, 20, 2540, 108)
+            ?: inkBox(bitmap, 2210, 20, 2540, 108))
+        assertNull(
+            "the GEAR / SPEED / RPM card must be gone from the map's top centre",
+            cardBox(bitmap, 1400, 10, 1900, 100)
+        )
+        assertNull(
+            "the turn-by-turn card must be gone",
+            cardBox(bitmap, 900, 10, 1365, 94)
+        )
+        // the enlarged card's transport buttons sit 250 px below the card's top (y 524, the
+        // v5.26 card put them at y 430)
+        assertNotNull("the enlarged card's buttons must be drawn", inkBox(bitmap, 400, 500, 620, 548))
+        // the card reaches y 594 now (it ended at 460), so its body is still there at y 580
+        assertNotEquals(
+            "the NOW PLAYING card must reach y 580",
+            0xFF0A0E16.toInt(),
+            bitmap.getPixel(600, 580)
+        )
+        // and the trip card is the column's last card, 606 … 710
+        assertNotEquals(
+            "the trip card must sit at the column's bottom",
+            0xFF0A0E16.toInt(),
+            bitmap.getPixel(600, 660)
+        )
+        // v5.27 revision — the five quick-bar chips are gone; the trip card is the column's last
+        // card, so the 10 px under it is the launcher's own ground again.
+        assertEquals(
+            "the quick bar must be gone from the column's bottom",
+            0xFF0A0E16.toInt(),
+            bitmap.getPixel(200, 715)
+        )
+        assertNotNull(
+            "the AI orb must be lit in the map's bottom-right corner",
+            blueBox(bitmap, 2370, 540, 2535, 700)
+        )
+    }
+
+    /** The bounding box of the orb's blue light inside [l, t, r, b], or null for none. */
+    private fun blueBox(
+        bitmap: Bitmap,
+        l: Int,
+        t: Int,
+        r: Int,
+        b: Int
+    ): android.graphics.Rect? {
+        var out: android.graphics.Rect? = null
+        for (y in t until b) {
+            for (x in l until r) {
+                val color = bitmap.getPixel(x, y)
+                val red = color shr 16 and 0xFF
+                val green = color shr 8 and 0xFF
+                val blue = color and 0xFF
+                if (blue >= 90 && blue > red + 25 && green >= blue / 2) {
+                    val box = out ?: android.graphics.Rect(x, y, x + 1, y + 1).also { out = it }
+                    box.left = minOf(box.left, x)
+                    box.top = minOf(box.top, y)
+                    box.right = maxOf(box.right, x + 1)
+                    box.bottom = maxOf(box.bottom, y + 1)
+                }
+            }
+        }
+        return out
+    }
+
+    /** The bounding box of near-white ink inside [l, t, r, b], or null for none. */
+    private fun inkBox(
+        bitmap: Bitmap,
+        l: Int,
+        t: Int,
+        r: Int,
+        b: Int
+    ): android.graphics.Rect? {
+        var out: android.graphics.Rect? = null
+        for (y in t until b) {
+            for (x in l until r) {
+                val color = bitmap.getPixel(x, y)
+                val red = color shr 16 and 0xFF
+                val green = color shr 8 and 0xFF
+                val blue = color and 0xFF
+                if (red >= 200 && green >= 210 && blue >= 220) {
+                    val box = out ?: android.graphics.Rect(x, y, x + 1, y + 1).also { out = it }
+                    box.left = minOf(box.left, x)
+                    box.top = minOf(box.top, y)
+                    box.right = maxOf(box.right, x + 1)
+                    box.bottom = maxOf(box.bottom, y + 1)
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * The bounding box of glass-card pixels inside [l, t, r, b], or null when no card is there.
+     *
+     * A card is a flat `#111720`-ish panel with a white rim; the map's fallback gradient at the
+     * same place is darker (`#0B1219` at its lightest), so the test for a card is a clearly
+     * lighter pixel than the ground.
+     */
+    private fun cardBox(
+        bitmap: Bitmap,
+        l: Int,
+        t: Int,
+        r: Int,
+        b: Int
+    ): android.graphics.Rect? {
+        var out: android.graphics.Rect? = null
+        for (y in t until b) {
+            for (x in l until r) {
+                val color = bitmap.getPixel(x, y)
+                val red = color shr 16 and 0xFF
+                val green = color shr 8 and 0xFF
+                val blue = color and 0xFF
+                if (red >= 25 && green >= 30 && blue >= 40) {
+                    val box = out ?: android.graphics.Rect(x, y, x + 1, y + 1).also { out = it }
+                    box.left = minOf(box.left, x)
+                    box.top = minOf(box.top, y)
+                    box.right = maxOf(box.right, x + 1)
+                    box.bottom = maxOf(box.bottom, y + 1)
+                }
+            }
+        }
+        return out
     }
 
     /** The bounding box of the mark's own blue inside [l, t, r, b], or null when it is not drawn. */
@@ -229,7 +365,7 @@ class PreviewRenderTest {
         canvas.drawColor(magenta)
         view.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher-v5.5-iDriveHome-live.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher_v5.27_Live.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
 
@@ -242,6 +378,13 @@ class PreviewRenderTest {
         }
         // The cards' column is still covered by the opaque scrim.
         org.junit.Assert.assertNotEquals(magenta, bitmap.getPixel(200, 650))
+        // v5.27 — the 20 px gap between the column and the map pane is the launcher's own ground,
+        // never the map showing through.
+        org.junit.Assert.assertEquals(
+            "x=880 y=360 must be the dark ground, not the map",
+            0xFF0A0E16.toInt(),
+            bitmap.getPixel(880, 360)
+        )
     }
 
     @Test
@@ -251,7 +394,7 @@ class PreviewRenderTest {
         view.setReading(reading)
         view.setClock("PM 9:58")
         view.setNowPlaying(media)
-        val bitmap = render(view, "BMW-MN-Launcher-v5.26-Sport.png")
+        val bitmap = render(view, "BMW-MN-Launcher_v5.27_Sport.png")
 
         // v5.24: `VOL 28/30` sits in the empty bar between the shift lights (which end near
         // 1,769 px) and the clock (which starts near 2,374 px) — right-aligned against the clock.
@@ -865,7 +1008,7 @@ class PreviewRenderTest {
         canvas.translate(0f, -boxTop.toFloat())
         binding.root.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher-v5.26-Settings-OBD.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher_v5.27_Settings-OBD.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }

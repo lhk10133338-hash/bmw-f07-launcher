@@ -138,7 +138,7 @@ class TouchRoutingTest {
         assertEquals(1, toggles)
     }
 
-    /** The home screen: five quick chips, three transport buttons and the card body. */
+    /** The home screen: the enlarged card's three transport buttons and its card body. */
     @Test
     fun homeScreenAnswers() {
         val context: Context = ApplicationProvider.getApplicationContext()
@@ -156,31 +156,22 @@ class TouchRoutingTest {
         view.onOpenPlayer = { player++ }
         settle(view)
 
-        tap(view, 246f, 623f)   // NAVER MAP
-        tap(view, 498f, 623f)   // FLO
-        tap(view, 750f, 623f)   // YOUTUBE
-        tap(view, 309f, 680f)   // BIMMERLINK
-        tap(view, 687f, 680f)   // CAR DASHBOARD
-        assertEquals(
-            listOf(
-                IdriveHomeView.Quick.NAVER,
-                IdriveHomeView.Quick.FLO,
-                IdriveHomeView.Quick.YOUTUBE,
-                IdriveHomeView.Quick.BIMMERLINK,
-                IdriveHomeView.Quick.DASHBOARD
-            ),
-            quick
-        )
+        // v5.27 (2026-12-08): the five quick chips are gone from the column, so a tap in their old
+        // place (%d, %d) must launch nothing at all.
+        tap(view, 246f, 623f)
+        tap(view, 309f, 680f)
+        assertTrue("the quick bar is gone: nothing may launch", quick.isEmpty())
 
-        tap(view, 330f, 430f)   // <<
-        tap(view, 398f, 430f)   // play / pause
-        tap(view, 466f, 430f)   // >>
+        // The enlarged card's transport buttons: centres 444 / 534 / 624 at y 524.
+        tap(view, 444f, 524f)   // <<
+        tap(view, 534f, 524f)   // play / pause
+        tap(view, 624f, 524f)   // >>
         assertEquals(1, previous)
         assertEquals(1, toggles)
         assertEquals(1, next)
 
         tap(view, 650f, 350f)   // the card body, clear of the buttons
         assertEquals(1, player)
-        assertTrue("the card body must not launch a quick app", quick.size == 5)
+        assertTrue("the card body must not launch a quick app", quick.isEmpty())
     }
 }

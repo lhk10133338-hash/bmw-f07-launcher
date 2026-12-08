@@ -95,6 +95,11 @@
     <string name="section_dpi">창별 앱 화면 배율 · 120~360 dpi (가상 디스플레이)</string>
     <string name="section_launcher_scale">런처 화면 크기</string>
     <string name="launcher_scale_hint">설정·앱 선택기·앱 서랍의 글자와 아이콘 크기를 한 번에 조절합니다. 화면이 답답하면 작게.</string>
+    <string name="section_home_navi">홈 화면 내비게이션</string>
+    <string name="navi_pick">내비 앱 선택</string>
+    <string name="navi_default">네이버 지도로</string>
+    <string name="navi_selected">홈 화면 지도 앱: %1$s</string>
+    <string name="navi_hint">홈 화면 오른쪽 지도 칸에 띄울 내비게이션 앱입니다. 네이버 지도·티맵·카카오내비 등 설치된 앱 중에서 고르면 홈 화면으로 돌아오는 즉시 그 앱으로 바뀝니다. 길안내 알림과 음성 안내는 고른 앱의 것입니다.</string>
     <string name="section_music">음악 앱 자동 재생</string>
     <string name="music_pick">음악 앱 지정</string>
     <string name="music_none">지정 안 함</string>

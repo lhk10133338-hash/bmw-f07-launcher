@@ -20,9 +20,7 @@ import android.widget.FrameLayout
 import androidx.core.content.res.ResourcesCompat
 import com.hyteck.bmwf07launcher.R
 import com.hyteck.bmwf07launcher.media.NowPlaying
-import com.hyteck.bmwf07launcher.navi.Light
 import com.hyteck.bmwf07launcher.navi.NaviTurnState
-import com.hyteck.bmwf07launcher.navi.Turn
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -88,70 +86,46 @@ class IdriveHomeView @JvmOverloads constructor(
 
         private const val CARD_A_T = 10f
         private const val CARD_A_B = 262f
+
+        /**
+         * v5.27 (2026-12-08) — the NOW PLAYING card takes the room the turn-by-turn card and the
+         * GEAR / SPEED / RPM strip freed: 232 px tall instead of 186, a 180 px album cover, a
+         * 44 px title and bigger transport buttons (the user's *"음악 정보 카드 확대"*).
+         */
         private const val CARD_B_T = 274f
-        private const val CARD_B_B = 460f
-        private const val CARD_C_T = 472f
-        private const val CARD_C_B = 586f
+        private const val CARD_B_B = 594f
+        private const val CARD_C_T = 606f
+        private const val CARD_C_B = 710f
 
         /**
-         * The top-centre turn-by-turn card, at the place the user's concept puts it. Its top and
-         * bottom are the telemetry card's and the clock/GEAR/SPEED/RPM card's too (the user's
-         * 2026-12-04 request), so the three cards sit on one line.
+         * v5.27 — the clock alone, as a translucent pane on the map's top-right corner, so the map
+         * shows faintly through it. The GEAR / SPEED / RPM card it used to share is gone.
          */
-        private const val TURN_L = 900f
-        private const val TURN_T = 10f
-        private const val TURN_R = 1365f
-        private const val TURN_B = 94f
-
-        /** The clock / GEAR / SPEED / RPM card at the top right. */
-        private const val HUD_L = 1480f
-        private const val HUD_T = 10f
-        private const val HUD_R = 2548f
-        private const val HUD_B = 94f
-
-        /**
-         * The four columns of that card, fixed so a value never moves its neighbour:
-         * clock (`1480 … 1728`), gear box (`1742 … 1848`), SPEED (`1894 … 2044`), RPM
-         * (`2226 … 2380`). The gap from the speed unit to its gauge and from the rpm digits to
-         * their gauge is left empty on purpose (the user's 2026-12-04 report that `km/h` ran into
-         * the speed bar).
-         */
-        private const val CLOCK_RIGHT = 1712f
-        private const val CLOCK_ROOM = 210f
-        private const val SPEED_X = 1894f
-
-        /** The clear space between the speed digits and their `km/h` unit (v5.1). */
-        private const val KMH_GAP = 15f
-
-        private const val SPEED_GAUGE_L = 2058f
-        private const val SPEED_GAUGE_W = 126f
-        private const val RPM_X = 2226f
-        private const val RPM_GAUGE_L = 2386f
-        private const val RPM_GAUGE_W = 134f
+        private const val CLOCK_T = 24f
+        /** v5.27 revision — the clock hugs the screen's right edge, 24 px of margin. */
+        private const val CLOCK_R = DESIGN_W - 24f
+        private const val CLOCK_L = CLOCK_R - 328f
+        private const val CLOCK_B = 104f
+        private const val CLOCK_PAD = 26f
 
         /** The `///M` mark on the telemetry card's top-right corner. */
         private const val M_LOGO_W = 112f
 
-        /** The quick bar: three chips above, two wider ones below. */
-        private const val QUICK_W1 = 244f
-        private const val QUICK_W2 = 370f
-        private const val QUICK_GAP = 8f
-        private const val QUICK_T1 = 598f
-        private const val QUICK_B1 = 648f
-        private const val QUICK_T2 = 654f
-        private const val QUICK_B2 = 706f
-
-        /** The map display: the user's final rectangle (2026-12-04). */
-        const val MAP_L = 480f
+        /**
+         * v5.27 (2026-12-08) — the map is its own full-height rectangle, not a backdrop behind
+         * the cards: it starts 20 px right of the information column (`x 892 … 2560`), the gap the
+         * user asked for (*"왼쪽 정보창 오른쪽 끝에서 2~3mm 띄운"*).
+         */
+        const val MAP_L = 892f
         const val MAP_T = 0f
         const val MAP_W = DESIGN_W - MAP_L
         const val MAP_H = DESIGN_H
 
-        /** Scrim: opaque up to here, then a gradient to fully transparent at [SCRIM_END]. */
-        private const val SCRIM_SOLID = 480f
-        private const val SCRIM_END = 920f
+        /** The AI orb: a 168 px box centred on (2452, 618), the map's bottom-right corner. */
+        private const val ORB_SIZE = 168f
+        private const val ORB_CX = 2452f
+        private const val ORB_CY = 618f
 
-        private const val SLANT = F1.SLANT
 
         /** How many cards the entrance staggers (the turn card is not part of it). */
         private const val CARD_COUNT = 5
@@ -162,6 +136,13 @@ class IdriveHomeView @JvmOverloads constructor(
 
     /** Where the live map's picture is drawn. The engine's display is created at this size. */
     val mapTexture = TextureView(context)
+
+    /**
+     * v5.27 — the "비엠아" AI orb. It is a child view of its own so its animation repaints 168 px
+     * and not the whole home canvas (the v5.14 lesson: a per-frame full-screen redraw is what
+     * cost the GPU).
+     */
+    val aiOrb = AiOrbView(context)
 
     private val content = ContentView(context)
 
@@ -189,15 +170,6 @@ class IdriveHomeView @JvmOverloads constructor(
      */
     private var entrance = 1f
     private var entranceAnim: ValueAnimator? = null
-
-    /** A one-second repaint while a traffic light is on the card, so its seconds tick down. */
-    private val lightTick = object : Runnable {
-        override fun run() {
-            if (!navi.active || navi.light == null) return
-            content.invalidate()
-            postDelayed(this, 1_000L)
-        }
-    }
 
     private var scale = 1f
     private var offX = 0f
@@ -239,6 +211,7 @@ class IdriveHomeView @JvmOverloads constructor(
         setBackgroundColor(0xFF0A0E16.toInt())
         addView(mapTexture, LayoutParams(0, 0))
         addView(content, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(aiOrb, LayoutParams(0, 0))
         rail.onPick = { item -> onRailPick?.invoke(item) }
         addView(rail, LayoutParams(0, 0))
         mapTexture.alpha = 0f
@@ -262,7 +235,17 @@ class IdriveHomeView @JvmOverloads constructor(
             }
         }
 
-        override fun onTouchEvent(event: MotionEvent): Boolean = contentTouch(event)
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val x = (event.x - offX) / scale
+            val y = (event.y - offY) / scale
+            // v5.27 — the map is its own pane now, so a touch that does not start on one of the
+            // three cards belongs to the navigation app under it. Returning false from ACTION_DOWN
+            // is what lets the event fall through this full-screen layer to `mapTexture`, whose
+            // own listener hands it to the virtual display. Before v5.27 this layer swallowed the
+            // down event whole, and the map could not be panned, zoomed or tapped at all.
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) return onCard(x, y)
+            return contentTouch(event)
+        }
     }
 
     fun setReading(next: HudReading) {
@@ -294,15 +277,13 @@ class IdriveHomeView @JvmOverloads constructor(
     }
 
     /**
-     * v5.0: Naver Map's live navigation notification — the top-centre card. An inactive state
-     * removes the card entirely, so the map is wide open when there is nothing to say.
+     * v5.27 (2026-12-08) — the turn-by-turn card is gone from the home screen (the user's
+     * *"상단 턴바이턴 카드 제거"*), so the state is kept for later use and nothing is drawn for it.
+     * The navigation notification itself is still parsed; the full-screen map and the cluster are
+     * unaffected.
      */
     fun setNaviState(state: NaviTurnState) {
         navi = state
-        removeCallbacks(lightTick)
-        val hasLight = state.active && state.light != null
-        if (hasLight) postDelayed(lightTick, 1_000L)
-        content.invalidate()
     }
 
     /** True once the map app has drawn its first frame; until then the drawn fallback shows. */
@@ -313,11 +294,12 @@ class IdriveHomeView @JvmOverloads constructor(
         content.invalidate()
     }
 
-    /** The line under the fallback ("지도 불러오는 중", "네이버 지도가 설치되어 있지 않습니다"). */
+    /**
+     * v5.27 revision: the map pane no longer prints a state line — the user asked for the map
+     * alone. The engine's reports are still accepted (and logged by it) so nothing else changes.
+     */
     fun setMapNote(note: String) {
-        if (mapNote == note) return
         mapNote = note
-        content.invalidate()
     }
 
     fun setRailSelected(item: ModeRail.Item?) {
@@ -329,17 +311,7 @@ class IdriveHomeView @JvmOverloads constructor(
      * layer stays attached (hidden) behind the split screen and the cluster, and a tick left
      * running there would wake the CPU every second for a picture nobody sees.
      */
-    override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        super.onVisibilityChanged(changedView, visibility)
-        if (changedView !== this) return
-        removeCallbacks(lightTick)
-        if (visibility == View.VISIBLE && navi.active && navi.light != null) {
-            postDelayed(lightTick, 1_000L)
-        }
-    }
-
     override fun onDetachedFromWindow() {
-        removeCallbacks(lightTick)
         entranceAnim?.cancel()
         entranceAnim = null
         super.onDetachedFromWindow()
@@ -368,6 +340,11 @@ class IdriveHomeView @JvmOverloads constructor(
             MeasureSpec.makeMeasureSpec(mapW, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(mapH, MeasureSpec.EXACTLY)
         )
+        val orbSize = (ORB_SIZE * s).roundToInt().coerceAtLeast(1)
+        aiOrb.measure(
+            MeasureSpec.makeMeasureSpec(orbSize, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(orbSize, MeasureSpec.EXACTLY)
+        )
         content.measure(
             MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
@@ -387,6 +364,12 @@ class IdriveHomeView @JvmOverloads constructor(
             (offY + MAP_T * s).roundToInt(),
             (offX + DESIGN_W * s).roundToInt(),
             (offY + (MAP_T + MAP_H) * s).roundToInt()
+        )
+        aiOrb.layout(
+            (offX + (ORB_CX - ORB_SIZE / 2f) * s).roundToInt(),
+            (offY + (ORB_CY - ORB_SIZE / 2f) * s).roundToInt(),
+            (offX + (ORB_CX + ORB_SIZE / 2f) * s).roundToInt(),
+            (offY + (ORB_CY + ORB_SIZE / 2f) * s).roundToInt()
         )
         content.layout(0, 0, right - left, bottom - top)
     }
@@ -413,30 +396,33 @@ class IdriveHomeView @JvmOverloads constructor(
             drawMapFallback(canvas)
         }
         drawScrim(canvas)
-        staggered(canvas, 0) { drawTopStrip(canvas) }
+        drawMapEdge(canvas)
+        staggered(canvas, 0) { drawClock(canvas) }
         staggered(canvas, 1) { drawTelemetryCard(canvas) }
         staggered(canvas, 2) { drawMediaCard(canvas) }
         staggered(canvas, 3) { drawTripCard(canvas) }
-        staggered(canvas, 4) { drawQuickBar(canvas) }
-        drawTurnCard(canvas)
 
         canvas.restore()
     }
 
     /**
-     * The user's fade: opaque `#FF0A0E16` to x 480, then the same colour running to fully
-     * transparent at x 920. The cards sit on top of it; the map dissolves under them.
+     * v5.27 — the information column's own dark ground. It ends where the map begins, so the map
+     * is an independent rectangle with a clear 20 px gap instead of a picture dissolving under the
+     * cards (the user's 2026-12-08 layout).
      */
     private fun drawScrim(canvas: Canvas) {
         fill.shader = null
         fill.color = SCRIM
-        canvas.drawRect(0f, 0f, SCRIM_SOLID, DESIGN_H, fill)
-        fill.shader = LinearGradient(
-            SCRIM_SOLID, 0f, SCRIM_END, 0f,
-            SCRIM, 0x000A0E16, Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(SCRIM_SOLID, 0f, SCRIM_END, DESIGN_H, fill)
+        canvas.drawRect(0f, 0f, MAP_L, DESIGN_H, fill)
+    }
+
+    /** The map panel's rim: one faint line on the gap side, so the rectangle reads as its own pane. */
+    private fun drawMapEdge(canvas: Canvas) {
         fill.shader = null
+        fill.color = 0x1FFFFFFF
+        canvas.drawRect(MAP_L, 0f, MAP_L + 1.5f, DESIGN_H, fill)
+        fill.color = 0x1AFFFFFF
+        canvas.drawRect(MAP_L, 0f, DESIGN_W, 1.5f, fill)
     }
 
     /**
@@ -500,12 +486,9 @@ class IdriveHomeView @JvmOverloads constructor(
         canvas.drawPath(path, fill)
         canvas.restore()
 
-        text.typeface = orbitronBold
-        text.textSize = 17f
-        text.letterSpacing = 0.12f
-        text.textAlign = Paint.Align.LEFT
-        text.color = 0xFF6E7681.toInt()
-        canvas.drawText(mapNote.ifBlank { "NAVER MAP" }, MAP_L + 28f, MAP_T + 36f, text)
+        // v5.27 revision (2026-12-08) — no `NAVER MAP` label and no state line on the map: the
+        // pane is the chosen navigation app's own picture, whoever it is (the user's *"네비 앱
+        // 선택 기능도 추가됐으니 어떤 내비 앱이든 깔끔하게 지도만"*).
         canvas.restore()
     }
 
@@ -633,51 +616,55 @@ class IdriveHomeView @JvmOverloads constructor(
         canvas.drawText(cell.unit, l + 19f + numberWidth, t + 58f, text)
     }
 
+    /**
+     * v5.27 — the NOW PLAYING card, enlarged into the room the smaller top row freed: a 180 px
+     * cover, a 44 px title, a 21 px artist line, a wider track and 52 px transport buttons.
+     */
     private fun drawMediaCard(canvas: Canvas) {
         glassCard(canvas, COL_L, CARD_B_T, COL_R, CARD_B_B)
         val snapshot = nowPlaying
         val artLeft = COL_L + 18f
-        val artTop = CARD_B_T + 22f
-        val artSize = 140f
+        val artTop = CARD_B_T + 24f
+        val artSize = 240f
         drawArt(canvas, artLeft, artTop, artSize, snapshot?.art)
 
-        val x = artLeft + artSize + 22f
+        val x = artLeft + artSize + 28f
         val hasSession = snapshot?.hasSession == true
         text.typeface = orbitronBold
-        text.textSize = 12.5f
+        text.textSize = 13f
         text.letterSpacing = 0.14f
         text.textAlign = Paint.Align.LEFT
         text.color = if (hasSession) ACCENT else MUTED
         canvas.drawText(
             if (hasSession) "${snapshot?.app?.uppercase() ?: "MEDIA"}  /  NOW PLAYING"
             else "MEDIA  /  NOW PLAYING",
-            x, CARD_B_T + 32f, text
+            x, CARD_B_T + 50f, text
         )
 
         text.typeface = orbitronBold
-        text.textSize = 33f
+        text.textSize = 46f
         text.letterSpacing = 0f
         text.color = INK
         val title = if (hasSession) {
-            ellipsize(snapshot?.title?.ifBlank { "-" } ?: "-", COL_R - x - 18f, text)
+            ellipsize(snapshot?.title?.ifBlank { "-" } ?: "-", COL_R - x - 22f, text)
         } else {
             "재생 중인 앱 없음"
         }
-        canvas.drawText(title, x, CARD_B_T + 76f, text)
+        canvas.drawText(title, x, CARD_B_T + 116f, text)
 
         text.typeface = orbitronBold
-        text.textSize = 18f
+        text.textSize = 22f
         text.color = MUTED
         val artist = if (hasSession) {
-            ellipsize(snapshot?.artist?.ifBlank { "—" } ?: "—", COL_R - x - 18f, text)
+            ellipsize(snapshot?.artist?.ifBlank { "—" } ?: "—", COL_R - x - 22f, text)
         } else {
             "음악을 재생하면 앨범아트와 곡 정보가 나옵니다"
         }
-        canvas.drawText(artist, x, CARD_B_T + 104f, text)
+        canvas.drawText(artist, x, CARD_B_T + 156f, text)
 
         val trackLeft = x
-        val trackRight = COL_R - 18f
-        val trackY = CARD_B_T + 126f
+        val trackRight = COL_R - 22f
+        val trackY = CARD_B_T + 192f
         fill.shader = null
         fill.color = TRACK
         canvas.drawRoundRect(trackLeft, trackY - 2f, trackRight, trackY + 2f, 2f, 2f, fill)
@@ -694,13 +681,13 @@ class IdriveHomeView @JvmOverloads constructor(
                 trackLeft + (trackRight - trackLeft) * progress, trackY + 2f,
                 2f, 2f, fill
             )
-            canvas.drawCircle(trackLeft + (trackRight - trackLeft) * progress, trackY, 5f, fill)
+            canvas.drawCircle(trackLeft + (trackRight - trackLeft) * progress, trackY, 7f, fill)
         }
 
-        val buttonY = CARD_B_T + 156f
-        drawTransport(canvas, x + 26f, buttonY, 0)
-        drawTransport(canvas, x + 94f, buttonY, 1)
-        drawTransport(canvas, x + 162f, buttonY, 2)
+        val buttonY = CARD_B_T + 250f
+        drawTransport(canvas, x + 34f, buttonY, 0, 28f)
+        drawTransport(canvas, x + 124f, buttonY, 1, 28f)
+        drawTransport(canvas, x + 214f, buttonY, 2, 28f)
     }
 
     private fun drawArt(canvas: Canvas, l: Float, t: Float, size: Float, art: Bitmap?) {
@@ -730,9 +717,16 @@ class IdriveHomeView @JvmOverloads constructor(
         canvas.restore()
     }
 
-    /** `which`: 0 previous, 1 play/pause, 2 next. */
-    private fun drawTransport(canvas: Canvas, cx: Float, cy: Float, which: Int) {
+    /** `which`: 0 previous, 1 play/pause, 2 next. [radius] is the button's own circle. */
+    private fun drawTransport(canvas: Canvas, cx: Float, cy: Float, which: Int, radius: Float = 22f) {
         val playing = nowPlaying?.playing == true
+        if (radius != 22f) {
+            val k = radius / 22f
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.scale(k, k)
+            canvas.translate(-cx, -cy)
+        }
         fill.shader = null
         fill.color = 0x1FFFFFFF
         canvas.drawCircle(cx, cy, 22f, fill)
@@ -762,378 +756,75 @@ class IdriveHomeView @JvmOverloads constructor(
                 canvas.drawPath(path, stroke)
             }
         }
+        if (radius != 22f) canvas.restore()
     }
 
     private fun drawTripCard(canvas: Canvas) {
         glassCard(canvas, COL_L, CARD_C_T, COL_R, CARD_C_B)
-        separator(canvas, 373f, CARD_C_T + 18f, CARD_C_T + 96f)
-        separator(canvas, 622f, CARD_C_T + 18f, CARD_C_T + 96f)
+        separator(canvas, 373f, CARD_C_T + 12f, CARD_C_T + 92f)
+        separator(canvas, 622f, CARD_C_T + 12f, CARD_C_T + 92f)
 
-        label(canvas, "ECON", COL_L + 22f, CARD_C_T + 30f)
+        label(canvas, "ECON", COL_L + 22f, CARD_C_T + 28f)
         val econ = reading.econKmL?.let { "%.1f".format(it) }
-        drawValue(canvas, econ, COL_L + 22f, CARD_C_T + 74f, 34f)
-        unit(canvas, "km/L", COL_L + 22f + digitsWidth(econ, 34f) + 8f, CARD_C_T + 72f)
+        drawValue(canvas, econ, COL_L + 22f, CARD_C_T + 78f, 34f)
+        unit(canvas, "km/L", COL_L + 22f + digitsWidth(econ, 34f) + 8f, CARD_C_T + 76f)
 
-        label(canvas, "FUEL LEVEL", 395f, CARD_C_T + 30f)
+        label(canvas, "FUEL LEVEL", 395f, CARD_C_T + 28f)
         val fuel = reading.fuelPct?.toString()
-        drawValue(canvas, fuel, 395f, CARD_C_T + 74f, 34f)
-        unit(canvas, "%", 395f + digitsWidth(fuel, 34f) + 8f, CARD_C_T + 72f)
+        drawValue(canvas, fuel, 395f, CARD_C_T + 78f, 34f)
+        unit(canvas, "%", 395f + digitsWidth(fuel, 34f) + 8f, CARD_C_T + 76f)
 
-        label(canvas, "DRIVE MODE", 644f, CARD_C_T + 30f)
+        label(canvas, "DRIVE MODE", 644f, CARD_C_T + 28f)
         val sport = reading.gear?.startsWith("S") == true
         text.typeface = orbitronBold
         text.textSize = 26f
         text.letterSpacing = 0.06f
         text.textAlign = Paint.Align.LEFT
         text.color = if (sport) SPORT_INK else ACCENT
-        canvas.drawText(if (sport) "SPORT" else "COMFORT", 644f, CARD_C_T + 74f, text)
-    }
-
-    private fun drawQuickBar(canvas: Canvas) {
-        val firstRow = listOf(Quick.NAVER, Quick.FLO, Quick.YOUTUBE)
-        val secondRow = listOf(Quick.BIMMERLINK, Quick.DASHBOARD)
-        for ((index, quick) in firstRow.withIndex()) {
-            val l = COL_L + index * (QUICK_W1 + QUICK_GAP)
-            drawChip(canvas, l, QUICK_T1, l + QUICK_W1, QUICK_B1, quick)
-        }
-        for ((index, quick) in secondRow.withIndex()) {
-            val l = COL_L + index * (QUICK_W2 + QUICK_GAP)
-            drawChip(canvas, l, QUICK_T2, l + QUICK_W2, QUICK_B2, quick)
-        }
-    }
-
-    private fun drawChip(canvas: Canvas, l: Float, t: Float, r: Float, b: Float, quick: Quick) {
-        box.set(l, t, r, b)
-        fill.shader = null
-        fill.color = 0xF00D1219.toInt()
-        canvas.drawRoundRect(box, 12f, 12f, fill)
-        stroke.color = 0x2EFFFFFF
-        stroke.strokeWidth = 1.2f
-        canvas.drawRoundRect(box, 12f, 12f, stroke)
-
-        // The app's colour as a slim bar on the left edge; the label itself is centred on the
-        // chip's own centre on both axes, so every button reads the same however long its name is.
-        val cy = (t + b) / 2f
-        fill.color = quick.dot
-        canvas.drawRoundRect(l + 14f, cy - 10f, l + 19f, cy + 10f, 2.5f, 2.5f, fill)
-
-        text.typeface = orbitronBold
-        text.textSize = 15f
-        text.letterSpacing = 0.06f
-        text.textSkewX = F1.SKEW
-        text.color = 0xFFD6DEE8.toInt()
-        F1.centeredText(canvas, text, quick.label, (l + r) / 2f, cy)
+        canvas.drawText(if (sport) "SPORT" else "COMFORT", 644f, CARD_C_T + 78f, text)
     }
 
     // --------------------------------------------------------------- top strip
 
     /**
-     * The clock / GEAR / SPEED / RPM card at the top right.
+     * v5.27 (2026-12-08) — the clock alone.
      *
-     * It is a glass card of exactly the turn-by-turn card's height (`y 10 … 94`, the user's
-     * 2026-12-04 request that the two line up), so the top row reads as one line of cards: the
-     * telemetry card on the left, the turn card in the middle, this one on the right. Nothing is
-     * drawn as a full-width bar any more — the map keeps its whole top edge in between.
+     * The GEAR / SPEED / RPM strip that shared this card is gone (it lives on the M Sport cluster,
+     * where it has a whole screen), and what is left is a translucent dark pane on the map's
+     * top-right corner: the map's own picture shows faintly through it instead of being covered by
+     * an opaque card (the user's *"반투명 시계"*).
      */
-    private fun drawTopStrip(canvas: Canvas) {
-        glassCard(canvas, HUD_L, HUD_T, HUD_R, HUD_B)
+    private fun drawClock(canvas: Canvas) {
+        val room = CLOCK_R - CLOCK_L - CLOCK_PAD * 2f
+        box.set(CLOCK_L, CLOCK_T, CLOCK_R, CLOCK_B)
+        fill.shader = null
+        fill.color = CLOCK_FILL
+        canvas.drawRoundRect(box, 14f, 14f, fill)
+        stroke.color = CLOCK_EDGE
+        stroke.strokeWidth = 1f
+        canvas.drawRoundRect(box, 14f, 14f, stroke)
+        fill.shader = null
+        fill.color = 0x1CFFFFFF
+        canvas.drawRect(CLOCK_L + 18f, CLOCK_T + 2f, CLOCK_R - 18f, CLOCK_T + 3f, fill)
 
-        // Clock — the sub-line under it was removed on 2026-12-04, so the clock itself is bigger
-        // and sits on the card's own centre line instead of above a second row.
         text.typeface = orbitronBold
-        text.textSize = 46f
+        text.textSize = 42f
         text.letterSpacing = 0.02f
-        text.textAlign = Paint.Align.RIGHT
+        text.textSkewX = F1.SKEW
+        // v5.27 revision — the clock sits in the middle of its pane on both axes, not against
+        // the right edge (the user's *"시계 박스 중앙 정렬"*).
+        text.textAlign = Paint.Align.CENTER
         text.color = INK
-        // A 12-hour clock ("AM 12:59") is the widest this card ever holds; if it would reach the
-        // separator the clock is shrunk instead of overprinting it.
-        var clockSize = 46f
-        text.textSize = clockSize
-        while (clockSize > 30f && text.measureText(clockMain) > CLOCK_ROOM) {
+        // A 12-hour clock ("AM 12:59") is the widest this pane ever holds; if it would reach the
+        // rim the clock is shrunk instead of overprinting it.
+        var clockSize = 42f
+        while (clockSize > 26f && text.measureText(clockMain) > room) {
             clockSize -= 1f
             text.textSize = clockSize
         }
-        val clockMetrics = text.fontMetrics
-        val clockBaseline = (HUD_T + HUD_B) / 2f - (clockMetrics.ascent + clockMetrics.descent) / 2f
-        canvas.drawText(clockMain, CLOCK_RIGHT, clockBaseline, text)
-
-        separator(canvas, 1728f, 22f, 82f)
-        drawGearBox(canvas, 1742f, 18f, 92f, 58f)
-        separator(canvas, 1880f, 22f, 82f)
-
-        // SPEED — the only DSEG7 run on this card, and only the digits themselves.
-        text.typeface = orbitronBold
-        text.textSize = 11.5f
-        text.letterSpacing = 0.16f
-        text.textAlign = Paint.Align.LEFT
-        text.textSkewX = F1.SKEW
-        text.color = MUTED
-        canvas.drawText("SPEED", SPEED_X, 33f, text)
-        val speed = reading.speedKph
-        val speedRatio = speed?.let { (it / 300f).coerceIn(0f, 1f) } ?: 0f
-        drawDigits(canvas, speed?.toString(), "888", SPEED_X, 80f, 38f, F1.gradient(speedRatio))
-
-        // v5.0 fix (2026-12-04): the unit used to be drawn right after `digitsWidth()`, and that
-        // call leaves the paint on DSEG7 at 38 px — so `km/h` came out as giant segment glyphs
-        // that ran into the gauge. The width is measured first, the unit's own paint set after.
-        // v5.1 (2026-12-04): `7f` left `km/h` almost touching a one-digit reading (the user's
-        // `0` in the car photo). The unit keeps a clear gap from the digits whatever their count.
-        val speedWidth = dsegWidth(speed?.toString() ?: "888", 38f)
-        text.typeface = orbitronBold
-        text.textSize = 13f
-        text.letterSpacing = 0f
-        text.textSkewX = F1.SKEW
-        text.color = UNIT
-        canvas.drawText("km/h", SPEED_X + speedWidth + KMH_GAP, 79f, text)
-        drawGauge(canvas, SPEED_GAUGE_L, 26f, SPEED_GAUGE_W, 46f, 22, speedRatio)
-
-        separator(canvas, 2212f, 22f, 82f)
-
-        // RPM
-        text.typeface = orbitronBold
-        text.textSize = 11.5f
-        text.letterSpacing = 0.16f
-        text.textSkewX = F1.SKEW
-        text.color = MUTED
-        canvas.drawText("RPM", RPM_X, 33f, text)
-        val rpm = reading.rpm
-        val rpmRatio = rpm?.let { (it / 6500f).coerceIn(0f, 1f) } ?: 0f
-        drawDigits(canvas, rpm?.toString(), "8888", RPM_X, 80f, 38f, F1.gradient(rpmRatio))
-        drawGauge(canvas, RPM_GAUGE_L, 26f, RPM_GAUGE_W, 46f, 22, rpmRatio)
-    }
-
-    // ------------------------------------------------------- turn-by-turn card
-
-    /**
-     * v5.0: Naver Map's current guidance, in the top-centre card the user's concept shows
-     * (`x 900 … 1365`). It exists only while a navigation notification is active, so the map is
-     * not narrowed by an empty frame.
-     */
-    private fun drawTurnCard(canvas: Canvas) {
-        if (!navi.active) return
-        box.set(TURN_L, TURN_T, TURN_R, TURN_B)
-        fill.shader = LinearGradient(
-            TURN_L, TURN_T, TURN_R, TURN_B,
-            0xF00C1219.toInt(), 0xEE080C12.toInt(), Shader.TileMode.CLAMP
-        )
-        canvas.drawRoundRect(box, 14f, 14f, fill)
-        fill.shader = null
-        stroke.color = 0x6638AFF0.toInt()
-        stroke.strokeWidth = 1.6f
-        canvas.drawRoundRect(box, 14f, 14f, stroke)
-
-        val iconCx = TURN_L + 44f
-        val iconCy = (TURN_T + TURN_B) / 2f
-        val bitmap = navi.icon
-        if (bitmap != null && !bitmap.isRecycled) {
-            val side = 52f
-            box.set(iconCx - side / 2f, iconCy - side / 2f, iconCx + side / 2f, iconCy + side / 2f)
-            // The bitmap belongs to Naver Map's notification and the app may recycle it while the
-            // card still shows it; a recycled bitmap would throw inside onDraw, so the card falls
-            // back to its own arrow instead.
-            runCatching { canvas.drawBitmap(bitmap, null, box, bitmapPaint) }
-        } else {
-            drawTurnArrow(canvas, iconCx, iconCy, 25f, navi.turn)
-        }
-
-        val textLeft = TURN_L + 82f
-        val lightWidth = if (navi.light != null) 104f else 0f
-        val textRight = TURN_R - 16f - lightWidth
-
-        text.typeface = orbitronBold
-        text.textSize = 31f
-        text.letterSpacing = 0.02f
-        text.textAlign = Paint.Align.LEFT
-        text.color = 0xFFEAF4FF.toInt()
-        canvas.drawText(navi.distance.ifBlank { "안내 중" }, textLeft, TURN_T + 44f, text)
-
-        text.typeface = orbitronBold
-        text.textSize = 14f
-        text.letterSpacing = 0.02f
-        text.color = 0xFF9AA3B0.toInt()
-        canvas.drawText(
-            ellipsize(navi.instruction.ifBlank { "네이버 지도 길안내" }, textRight - textLeft, text),
-            textLeft,
-            TURN_T + 72f,
-            text
-        )
-
-        if (navi.light != null) {
-            drawLightBadge(canvas, TURN_R - 104f, TURN_T + 12f, TURN_R - 14f, TURN_B - 12f)
-        }
-    }
-
-    /** The traffic light and its remaining seconds, counting down from the notification. */
-    private fun drawLightBadge(canvas: Canvas, l: Float, t: Float, r: Float, b: Float) {
-        val light = navi.light ?: return
-        box.set(l, t, r, b)
-        fill.shader = null
-        fill.color = 0x1FFFFFFF
-        canvas.drawRoundRect(box, 10f, 10f, fill)
-        val cy = (t + b) / 2f
-        val color = if (light == Light.RED) 0xFFFF3B30.toInt() else 0xFF35E08A.toInt()
-        fill.color = color and 0x33FFFFFF
-        canvas.drawCircle(l + 22f, cy, 14f, fill)
-        fill.color = color
-        canvas.drawCircle(l + 22f, cy, 9f, fill)
-
-        val remaining = navi.lightRemaining(android.os.SystemClock.elapsedRealtime())
-        text.typeface = orbitronBold
-        text.textSize = 21f
-        text.letterSpacing = 0.02f
-        text.textAlign = Paint.Align.LEFT
-        text.color = color
-        canvas.drawText("${remaining}s", l + 42f, cy + 8f, text)
-    }
-
-    /** A direction arrow for the manoeuvre, used when the notification brings no icon. */
-    private fun drawTurnArrow(canvas: Canvas, cx: Float, cy: Float, size: Float, turn: Turn) {
-        val r = size
-        stroke.color = 0xFF9BE9FF.toInt()
-        stroke.strokeWidth = 5f
-        fill.shader = null
-        fill.color = 0xFF9BE9FF.toInt()
-        when (turn) {
-            Turn.LEFT, Turn.RIGHT -> {
-                // The head is drawn at `cx - r * dir`, so a right turn needs `dir = -1`.
-                val dir = if (turn == Turn.LEFT) 1f else -1f
-                canvas.drawLine(cx - r * 0.2f * dir, cy + r, cx - r * 0.2f * dir, cy - r * 0.2f, stroke)
-                path.reset()
-                path.moveTo(cx - r * 0.2f * dir, cy - r * 0.1f)
-                path.lineTo(cx - r * 0.85f * dir, cy - r * 0.1f)
-                canvas.drawPath(path, stroke)
-                path.reset()
-                path.moveTo(cx - r * 1.0f * dir, cy - r * 0.1f)
-                path.lineTo(cx - r * 0.62f * dir, cy - r * 0.42f)
-                path.lineTo(cx - r * 0.62f * dir, cy + r * 0.22f)
-                path.close()
-                canvas.drawPath(path, fill)
-            }
-
-            Turn.UTURN -> {
-                path.reset()
-                path.moveTo(cx + r * 0.35f, cy + r)
-                path.lineTo(cx + r * 0.35f, cy - r * 0.35f)
-                path.quadTo(cx + r * 0.35f, cy - r * 0.8f, cx - r * 0.05f, cy - r * 0.8f)
-                path.quadTo(cx - r * 0.45f, cy - r * 0.8f, cx - r * 0.45f, cy - r * 0.35f)
-                path.lineTo(cx - r * 0.45f, cy + r * 0.2f)
-                canvas.drawPath(path, stroke)
-                path.reset()
-                path.moveTo(cx - r * 0.45f, cy + r * 0.42f)
-                path.lineTo(cx - r * 0.75f, cy + r * 0.05f)
-                path.lineTo(cx - r * 0.15f, cy + r * 0.05f)
-                path.close()
-                canvas.drawPath(path, fill)
-            }
-
-            Turn.ROUNDABOUT -> {
-                canvas.drawCircle(cx, cy, r * 0.7f, stroke)
-                path.reset()
-                path.moveTo(cx + r * 0.95f, cy - r * 0.45f)
-                path.lineTo(cx + r * 0.45f, cy - r * 0.75f)
-                path.lineTo(cx + r * 0.55f, cy - r * 0.15f)
-                path.close()
-                canvas.drawPath(path, fill)
-            }
-
-            Turn.MERGE, Turn.RAMP -> {
-                canvas.drawLine(cx - r * 0.65f, cy + r, cx + r * 0.35f, cy - r * 0.4f, stroke)
-                path.reset()
-                path.moveTo(cx + r * 0.45f, cy - r * 0.95f)
-                path.lineTo(cx + r * 0.85f, cy - r * 0.1f)
-                path.lineTo(cx - r * 0.05f, cy - r * 0.2f)
-                path.close()
-                canvas.drawPath(path, fill)
-            }
-
-            Turn.DESTINATION -> {
-                canvas.drawCircle(cx, cy - r * 0.15f, r * 0.65f, stroke)
-                canvas.drawCircle(cx, cy - r * 0.15f, r * 0.22f, fill)
-                canvas.drawLine(cx, cy + r * 0.5f, cx, cy + r, stroke)
-            }
-
-            Turn.STRAIGHT, Turn.NONE -> {
-                canvas.drawLine(cx, cy + r, cx, cy - r * 0.4f, stroke)
-                path.reset()
-                path.moveTo(cx, cy - r)
-                path.lineTo(cx - r * 0.45f, cy - r * 0.4f)
-                path.lineTo(cx + r * 0.45f, cy - r * 0.4f)
-                path.close()
-                canvas.drawPath(path, fill)
-            }
-        }
-    }
-
-    private fun drawGearBox(canvas: Canvas, left: Float, top: Float, width: Float, height: Float) {
-        val shift = height * SLANT
-        path.reset()
-        path.moveTo(left, top + height)
-        path.lineTo(left + width, top + height)
-        path.lineTo(left + width + shift, top)
-        path.lineTo(left + shift, top)
-        path.close()
-        fill.shader = LinearGradient(
-            left, 0f, left + width + shift, 0f,
-            0xE0232831.toInt(), 0xF00E1118.toInt(), Shader.TileMode.CLAMP
-        )
-        canvas.drawPath(path, fill)
-        fill.shader = null
-        stroke.color = 0xCC38AFF0.toInt()
-        stroke.strokeWidth = 1.6f
-        canvas.drawPath(path, stroke)
-
-        val gear = reading.gear
-        text.typeface = orbitronBold
-        text.textSize = 10f
-        text.letterSpacing = 0.16f
-        text.textSkewX = F1.SKEW
-        text.textAlign = Paint.Align.CENTER
-        text.color = MUTED
-        val cx = left + (width + shift) / 2f
-        canvas.drawText("GEAR", cx, top + 20f, text)
-        text.typeface = orbitronBold
-        text.textSize = 28f
-        text.letterSpacing = 0.04f
-        text.textSkewX = F1.SKEW
-        text.color = when {
-            gear == null -> DIM
-            gear.startsWith("S") -> SPORT_INK
-            gear == "R" -> 0xFFFFE600.toInt()
-            gear == "N" || gear == "P" -> INK
-            else -> ACCENT
-        }
-        canvas.drawText(gear ?: "--", cx, top + 58f, text)
-    }
-
-    private fun drawGauge(
-        canvas: Canvas,
-        left: Float,
-        top: Float,
-        width: Float,
-        height: Float,
-        segments: Int,
-        ratio: Float
-    ) {
-        val shift = height * SLANT
-        val pitch = width / segments
-        val segW = pitch * 0.84f
-        val lit = (ratio * segments).roundToInt().coerceIn(0, segments)
-        fill.shader = null
-        for (index in 0 until segments) {
-            val x = left + index * pitch
-            path.reset()
-            path.moveTo(x, top + height)
-            path.lineTo(x + segW, top + height)
-            path.lineTo(x + segW + shift, top)
-            path.lineTo(x + shift, top)
-            path.close()
-            fill.color = if (index < lit) {
-                F1.gradient(index / (segments - 1f))
-            } else {
-                SEGMENT_OFF
-            }
-            canvas.drawPath(path, fill)
-        }
+        val metrics = text.fontMetrics
+        val baseline = (CLOCK_T + CLOCK_B) / 2f - (metrics.ascent + metrics.descent) / 2f + 1f
+        canvas.drawText(clockMain, (CLOCK_L + CLOCK_R) / 2f, baseline, text)
     }
 
     // ------------------------------------------------------------------ pieces
@@ -1271,41 +962,33 @@ class IdriveHomeView @JvmOverloads constructor(
 
     // ------------------------------------------------------------------- touch
 
+    /** Is (x, y) on one of the three cards of the information column? */
+    private fun onCard(x: Float, y: Float): Boolean {
+        if (x < COL_L || x > COL_R) return false
+        return y in CARD_A_T..CARD_A_B || y in CARD_B_T..CARD_B_B || y in CARD_C_T..CARD_C_B
+    }
+
     private fun contentTouch(event: MotionEvent): Boolean {
         if (event.actionMasked != MotionEvent.ACTION_UP) return true
         val x = (event.x - offX) / scale
         val y = (event.y - offY) / scale
 
-        val firstRow = listOf(Quick.NAVER, Quick.FLO, Quick.YOUTUBE)
-        for ((index, quick) in firstRow.withIndex()) {
-            val l = COL_L + index * (QUICK_W1 + QUICK_GAP)
-            if (x in l..(l + QUICK_W1) && y in QUICK_T1..QUICK_B1) {
-                onQuickLaunch?.invoke(quick)
-                return true
-            }
-        }
-        val secondRow = listOf(Quick.BIMMERLINK, Quick.DASHBOARD)
-        for ((index, quick) in secondRow.withIndex()) {
-            val l = COL_L + index * (QUICK_W2 + QUICK_GAP)
-            if (x in l..(l + QUICK_W2) && y in QUICK_T2..QUICK_B2) {
-                onQuickLaunch?.invoke(quick)
-                return true
-            }
-        }
         if (x in 622f..COL_R && y in CARD_C_T..CARD_C_B) {
             onDriveMode?.invoke()
             return true
         }
-        if (y in (CARD_B_T + 130f)..(CARD_B_T + 182f)) {
-            val x0 = COL_L + 18f + 140f + 22f
+        // v5.27 — the enlarged card's 52 px transport buttons (centres 30 / 108 / 186 px right of
+        // the text column, 196 px below the card's top).
+        if (y in (CARD_B_T + 212f)..(CARD_B_T + 288f)) {
+            val x0 = COL_L + 18f + 240f + 28f
             when {
-                x in (x0 + 2f)..(x0 + 50f) -> {
+                x in (x0 + 34f - 34f)..(x0 + 34f + 34f) -> {
                     onMediaPrevious?.invoke(); return true
                 }
-                x in (x0 + 70f)..(x0 + 118f) -> {
+                x in (x0 + 124f - 34f)..(x0 + 124f + 34f) -> {
                     onMediaToggle?.invoke(); return true
                 }
-                x in (x0 + 138f)..(x0 + 186f) -> {
+                x in (x0 + 214f - 34f)..(x0 + 214f + 34f) -> {
                     onMediaNext?.invoke(); return true
                 }
             }
@@ -1331,7 +1014,8 @@ class IdriveHomeView @JvmOverloads constructor(
     private val CELL_FILL = 0xF0131720.toInt()
     private val CELL_EDGE = 0x14FFFFFF
     private val TRACK = 0x33FFFFFF
-    private val SEGMENT_OFF = 0xFF2C313A.toInt()
+    private val CLOCK_FILL = 0x2E090C13
+    private val CLOCK_EDGE = 0x2EFFFFFF
     private val UNIT = 0xFF8A93A0.toInt()
 
     private val VALUE_COOLANT = 0xFFFFFFFF.toInt()

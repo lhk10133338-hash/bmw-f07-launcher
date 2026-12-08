@@ -532,6 +532,43 @@
 
             <TextView
                 style="@style/SettingsSection"
+                android:text="@string/section_home_navi" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/btnPickNavi"
+                    style="@style/SettingsButton"
+                    android:text="@string/navi_pick" />
+
+                <TextView
+                    android:id="@+id/btnClearNavi"
+                    style="@style/SettingsButton"
+                    android:layout_marginStart="8dp"
+                    android:text="@string/navi_default" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvNaviApp"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text=""
+                android:textColor="@color/text_secondary"
+                android:textSize="11sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/navi_hint"
+                android:textColor="@color/text_secondary"
+                android:textSize="10sp" />
+
+            <TextView
+                style="@style/SettingsSection"
                 android:text="@string/section_presets" />
 
             <LinearLayout
