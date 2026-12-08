@@ -567,6 +567,97 @@
                 android:textColor="@color/text_secondary"
                 android:textSize="10sp" />
 
+            <!--
+                v5.29 (2026-12-08) — the "비엠아" AI assistant: the key, the one test button, the
+                microphone and the wake word that is not in this build yet.
+            -->
+            <!-- v5.29: the AI block is its own LinearLayout so the preview renderer can draw
+                 exactly this section (BMW-MN-Launcher_v5.29_AiSettings.png). -->
+            <LinearLayout
+                android:id="@+id/aiBlock"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    style="@style/SettingsSection"
+                    android:text="@string/section_ai" />
+
+                <TextView
+                    android:id="@+id/tvAiKeyStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text=""
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+
+                <EditText
+                    android:id="@+id/etAiKey"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:hint="@string/ai_key_hint"
+                    android:imeOptions="actionDone"
+                    android:importantForAutofill="no"
+                    android:inputType="textVisiblePassword"
+                    android:maxLines="1"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/btnAiKeySave"
+                        style="@style/SettingsButton"
+                        android:text="@string/ai_key_save" />
+
+                    <TextView
+                        android:id="@+id/btnAiTest"
+                        style="@style/SettingsButton"
+                        android:layout_marginStart="8dp"
+                        android:text="@string/ai_test" />
+
+                    <TextView
+                        android:id="@+id/btnAiMic"
+                        style="@style/SettingsButton"
+                        android:layout_marginStart="8dp"
+                        android:text="@string/ai_mic" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/tvAiResult"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text=""
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/switchAiWake"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:enabled="false"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="2dp"
+                    android:text="@string/ai_wake_switch"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/ai_hint"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="10sp" />
+            </LinearLayout>
+
             <TextView
                 style="@style/SettingsSection"
                 android:text="@string/section_presets" />

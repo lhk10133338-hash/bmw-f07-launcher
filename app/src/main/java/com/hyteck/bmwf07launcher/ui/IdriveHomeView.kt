@@ -171,6 +171,13 @@ class IdriveHomeView @JvmOverloads constructor(
      */
     var onAiInvoke: ((AiOrbView.State) -> Unit)? = null
 
+    /**
+     * v5.29 — the real call: the launcher starts a turn (microphone → Gemini → TTS). Set, both the
+     * orb and the telemetry card report through here and the turn itself moves the orb's state; the
+     * v5.28 state cycle stays as the fallback when nothing is attached (the preview, the hand test).
+     */
+    var onAiTap: (() -> Unit)? = null
+
     // ------------------------------------------------------------------ state
 
     private var reading: HudReading = HudReading()
@@ -1005,13 +1012,30 @@ class IdriveHomeView @JvmOverloads constructor(
     /**
      * v5.28 (2026-12-08) — one way to call the AI, for both the orb and the telemetry card.
      *
-     * The orb's own tap already lands in [AiOrbView]'s click listener; this one walks its state a
-     * step and tells the caller, so the card and the orb behave alike and LauncherActivity has one
-     * place to attach the microphone to (v5.29 in the AI design). Nothing here starts a recording.
+     * v5.29: when [onAiTap] is set (the launcher has the microphone behind it) the tap goes there
+     * and this screen only reports it; the turn decides the orb's state. Without it the v5.28 cycle
+     * still runs, which is what the preview and the touch test exercise.
      */
     fun invokeAi() {
+        val tap = onAiTap
+        if (tap != null) {
+            tap()
+            onAiInvoke?.invoke(aiOrb.state)
+            return
+        }
         aiOrb.cycle()
         onAiInvoke?.invoke(aiOrb.state)
+    }
+
+    /** v5.29 — the turn's phase, painted on the orb (the launcher's worker thread posts this). */
+    fun setAiState(state: AiOrbView.State) {
+        aiOrb.state = state
+        if (state == AiOrbView.State.IDLE) aiOrb.level = 0f
+    }
+
+    /** v5.29 — the microphone level while LISTENING, 0..1. */
+    fun setAiLevel(level: Float) {
+        aiOrb.level = level
     }
 
     // ------------------------------------------------------------------- touch

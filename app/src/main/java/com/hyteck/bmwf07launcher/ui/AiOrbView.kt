@@ -47,7 +47,7 @@ class AiOrbView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
-    enum class State { IDLE, THINKING, SPEAKING }
+    enum class State { IDLE, LISTENING, THINKING, SPEAKING }
 
     var state: State = State.IDLE
         set(value) {
@@ -56,6 +56,26 @@ class AiOrbView @JvmOverloads constructor(
             startedAt = SystemClock.elapsedRealtime()
             invalidate()
         }
+
+    /**
+     * v5.29 — the microphone's own level, 0..1, written by [com.hyteck.bmwf07launcher.ai.AiRecorder]'s
+     * thread while the orb listens. It is `@Volatile` and clamped on the way in: a reading that
+     * arrives a frame late is a frame late, and one that arrives during another state is ignored.
+     */
+    @Volatile
+    var level: Float = 0f
+        set(value) {
+            field = value.coerceIn(0f, 1f)
+        }
+
+    /**
+     * v5.29 — a tap that means "call the AI", when the launcher has a microphone behind it.
+     *
+     * Set, the orb reports the tap instead of walking its own three states: the real turn decides
+     * the state (LISTENING → THINKING → SPEAKING → IDLE) and a tap during a turn must not push the
+     * orb on by itself. Left null (the preview and the v5.27 hand test) the tap cycles as before.
+     */
+    var onTap: (() -> Unit)? = null
 
     /** Told after a tap (or [cycle]) changed the state, for the caller's log. */
     var onStateChanged: ((State) -> Unit)? = null
@@ -103,7 +123,12 @@ class AiOrbView @JvmOverloads constructor(
         // implementation runs this listener, so `onClick → cycle → performClick → onClick` recursed
         // until the stack ran out. That `StackOverflowError` is the "런처 중지됨" of v5.27
         // (*"Ai 불러도 대답없고 런처 중지됨"*, `bmw_launcher_crash.txt` 2026-12-08 19:2x).
-        setOnClickListener { advance() }
+        //
+        // v5.29: with [onTap] set, a tap is the AI's entry and the turn itself moves the state.
+        setOnClickListener {
+            val tap = onTap
+            if (tap != null) tap() else advance()
+        }
     }
 
     /** A tap on the orb: IDLE → THINKING → SPEAKING → IDLE (v5.27's hand test). */
@@ -118,6 +143,7 @@ class AiOrbView @JvmOverloads constructor(
     private fun advance() {
         state = when (state) {
             State.IDLE -> State.THINKING
+            State.LISTENING -> State.THINKING
             State.THINKING -> State.SPEAKING
             State.SPEAKING -> State.IDLE
         }
@@ -183,6 +209,7 @@ class AiOrbView @JvmOverloads constructor(
         // 1. the halo — the map stays visible under it, so the alpha is kept low
         val halo = when (state) {
             State.IDLE -> 0.17f
+            State.LISTENING -> 0.26f
             State.THINKING -> 0.24f
             State.SPEAKING -> 0.24f
         } * (0.85f + 0.15f * breath)
@@ -197,6 +224,7 @@ class AiOrbView @JvmOverloads constructor(
 
         when (state) {
             State.IDLE -> drawIdle(canvas, t, breath)
+            State.LISTENING -> drawListening(canvas, t, breath)
             State.THINKING -> drawThinking(canvas, t)
             State.SPEAKING -> drawSpeaking(canvas, t)
         }
@@ -228,6 +256,60 @@ class AiOrbView @JvmOverloads constructor(
             )
             canvas.drawLine(cx - half, y, cx + half, y, stroke)
             y += spacing
+        }
+    }
+
+    /**
+     * LISTENING (v5.29): the microphone is open.
+     *
+     * Deliberately different from IDLE at a glance without adding a word: three rings walk *inward*
+     * from the rim (sound arriving, where SPEAKING's rings leave), the core breathes faster, and 24
+     * short bars around the rim follow [level] — the recorder's own RMS — so the driver can see the
+     * cabin is being heard, and can see when it is not.
+     */
+    private fun drawListening(canvas: Canvas, t: Float, breath: Float) {
+        // rings coming in: the opposite direction of SPEAKING's echo
+        for (i in 0 until 3) {
+            val phase = ((t * 0.9f + i / 3f) % 1f)
+            val r = radius * (1.38f - phase * 0.36f)
+            stroke.color = (((phase * 110f).toInt()) shl 24) or 0x2ED9FF
+            stroke.strokeWidth = 1.6f
+            canvas.drawCircle(cx, cy, r, stroke)
+        }
+
+        rim(canvas, radius, 2.4f, 0xFFB6F0FF.toInt(), 0x66B6F0FF)
+
+        // the core: larger and quicker than IDLE's, because it is awake now
+        val coreSize = radius * 1.52f
+        bitmapPaint.alpha = ((0.82f + 0.18f * breath) * 255f).toInt().coerceIn(0, 255)
+        box.set(cx - coreSize / 2f, cy - coreSize / 2f, cx + coreSize / 2f, cy + coreSize / 2f)
+        canvas.drawBitmap(core, null, box, bitmapPaint)
+        bitmapPaint.alpha = 255
+        fill.color = 0xFFF5FCFF.toInt()
+        canvas.drawCircle(cx, cy, radius * 0.12f, fill)
+
+        // 24 bars *inside* the rim, growing with the microphone's own level — the opposite of
+        // SPEAKING's bars outside it, so "listening" and "talking" are never one shape.
+        val levelNow = level
+        val bars = 24
+        val inner = radius * 0.58f
+        val reach = radius * 0.40f
+        stroke.color = 0xCC9BE9FF.toInt()
+        stroke.strokeWidth = 3f
+        for (i in 0 until bars) {
+            val wobble = 0.75f + 0.25f * sin(i * 0.9f + t * 6f)
+            // a floor so a silent cabin still shows a ring of quiet ticks
+            val env = (0.06f + 0.94f * levelNow) * wobble
+            val angle = Math.toRadians((-90f + 360f * i / bars).toDouble())
+            val r0 = inner
+            val r1 = inner + reach * env.coerceIn(0f, 1f)
+            canvas.drawLine(
+                cx + r0 * cos(angle).toFloat(),
+                cy + r0 * sin(angle).toFloat(),
+                cx + r1 * cos(angle).toFloat(),
+                cy + r1 * sin(angle).toFloat(),
+                stroke
+            )
         }
     }
 

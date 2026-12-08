@@ -22,6 +22,9 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
+import com.hyteck.bmwf07launcher.ai.AiDiagnostics
+import com.hyteck.bmwf07launcher.ai.AiKey
+import com.hyteck.bmwf07launcher.ai.AiSecrets
 import com.hyteck.bmwf07launcher.data.AppRepository
 import com.hyteck.bmwf07launcher.data.Preset
 import com.hyteck.bmwf07launcher.data.LauncherMode
@@ -127,6 +130,13 @@ class SettingsActivity : ScaledActivity() {
             val action = pendingObdAction
             pendingObdAction = null
             action?.invoke()
+        }
+
+    /** v5.29 — the microphone prompt of the AI section. */
+    private val micPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            updateAiUi(getString(if (granted) R.string.ai_mic_granted else R.string.ai_mic_needed))
+            ObdLog.add(if (granted) "AI 마이크 권한 허용됨" else "AI 마이크 권한 거부됨")
         }
 
     /** The engine posts on the main thread already; this only paints the row. */
@@ -259,6 +269,7 @@ class SettingsActivity : ScaledActivity() {
         setupLauncherScale()
         setupMusic()
         setupNavi()
+        setupAi()
         setupPresets()
         setupDock()
         setupObd()
@@ -932,6 +943,73 @@ class SettingsActivity : ScaledActivity() {
     }
 
     // --------------------------------------------------------------- presets
+
+    // ------------------------------------------------------------ AI (v5.29)
+
+    /**
+     * v5.29 (2026-12-08) — the "비엠아" section: the key, the one test button, the microphone, and
+     * the wake word that this build does not have yet.
+     *
+     * The key field is never filled with a key: it starts empty, a typed value is saved with its own
+     * button and the field is cleared again, and the line above shows [AiKey.status] (a mask) — so a
+     * screenshot of this screen cannot leak the secret, which is exactly how the driver reports a
+     * problem in the car.
+     */
+    private fun setupAi() {
+        updateAiUi(null)
+        binding.etAiKey.setText("")
+        binding.switchAiWake.isChecked = false
+        binding.switchAiWake.isEnabled = false
+
+        binding.btnAiKeySave.setOnClickListener {
+            val typed = binding.etAiKey.text?.toString()?.trim().orEmpty()
+            if (typed.isEmpty()) {
+                AiSecrets.clear(this)
+                toast(getString(R.string.ai_key_cleared))
+            } else {
+                AiSecrets.save(this, typed)
+                toast(getString(R.string.ai_key_saved))
+            }
+            binding.etAiKey.setText("")
+            updateAiUi(null)
+        }
+
+        binding.btnAiTest.setOnClickListener {
+            val typed = binding.etAiKey.text?.toString()?.trim().orEmpty()
+            binding.btnAiTest.isEnabled = false
+            updateAiUi(getString(R.string.ai_testing))
+            AiDiagnostics.run(this, typed.ifBlank { null }) { report ->
+                if (isFinishing) return@run
+                binding.btnAiTest.isEnabled = true
+                binding.etAiKey.setText("")
+                updateAiUi(report)
+            }
+        }
+
+        binding.btnAiMic.setOnClickListener {
+            if (micGranted()) {
+                updateAiUi(getString(R.string.ai_mic_granted))
+            } else {
+                runCatching { micPermission.launch(Manifest.permission.RECORD_AUDIO) }
+            }
+        }
+    }
+
+    private fun micGranted(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /** Repaints the key line (and, when given, the last test report). */
+    private fun updateAiUi(message: String?) {
+        if (!::binding.isInitialized) return
+        try {
+            val mic = getString(if (micGranted()) R.string.ai_mic_granted else R.string.ai_mic_needed)
+            binding.tvAiKeyStatus.text = AiKey.status(this) + " · " + mic
+            if (message != null) binding.tvAiResult.text = message
+        } catch (t: Throwable) {
+            ObdLog.add("AI 설정 화면 갱신 실패 (${t.javaClass.simpleName})")
+        }
+    }
 
     private fun setupPresets() {
         binding.btnImportDefaults.setOnClickListener {

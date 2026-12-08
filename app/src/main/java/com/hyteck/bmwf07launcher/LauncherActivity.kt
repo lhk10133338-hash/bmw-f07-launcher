@@ -3,6 +3,8 @@ package com.hyteck.bmwf07launcher
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.Manifest
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -33,9 +35,14 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import com.hyteck.bmwf07launcher.ai.AiAssistant
+import com.hyteck.bmwf07launcher.ai.AiCarState
+import com.hyteck.bmwf07launcher.ai.AiSession
+import com.hyteck.bmwf07launcher.ai.AiKey
 import com.hyteck.bmwf07launcher.data.AppInfo
 import com.hyteck.bmwf07launcher.data.AppRepository
 import com.hyteck.bmwf07launcher.data.LauncherMode
@@ -64,6 +71,7 @@ import com.hyteck.bmwf07launcher.obd.ObdStatus
 import com.hyteck.bmwf07launcher.service.LauncherAccessibilityService
 import com.hyteck.bmwf07launcher.shizuku.ShizukuBridge
 import com.hyteck.bmwf07launcher.touch.VirtualTouchRouter
+import com.hyteck.bmwf07launcher.ui.AiOrbView
 import com.hyteck.bmwf07launcher.ui.HudReading
 import com.hyteck.bmwf07launcher.ui.PanePanel
 import com.hyteck.bmwf07launcher.ui.RatioMenu
@@ -369,6 +377,33 @@ class LauncherActivity : ScaledActivity() {
      */
     private var lastReading: HudReading? = null
 
+    /**
+     * v5.29 — the assistant, and the reading it answers from.
+     *
+     * The turn runs on its own thread, so it must not read [lastReading]'s mutable field or the
+     * 올인원's live state off the main thread: [aiReading] is the immutable copy the last paint made,
+     * published through this `@Volatile` field. If nothing has been painted yet the assistant gets
+     * an empty state and says "못 읽었어" instead of a number nobody measured.
+     */
+    @Volatile
+    private var aiReading: HudReading = HudReading()
+
+    private var aiAssistant: AiAssistant? = null
+
+    /** The microphone prompt, for the first call on a fresh install (the standard build). */
+    private val micPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            ObdLog.add(if (granted) "AI 마이크 권한 허용됨" else "AI 마이크 권한 거부됨")
+            if (granted) {
+                runAiTurn()
+            } else {
+                // The orb was put in LISTENING for the prompt; a refused microphone returns it to
+                // its resting state instead of leaving it looking like it is hearing the driver.
+                if (::binding.isInitialized) binding.homeLayer.setAiState(AiOrbView.State.IDLE)
+                toast("마이크 권한이 없으면 비엠아와 말할 수 없어")
+            }
+        }
+
     // ------------------------------------------------------------ modes (v5.0)
 
     /**
@@ -431,6 +466,7 @@ class LauncherActivity : ScaledActivity() {
             // v5.25: nothing changed since the last paint — the same numbers are already on the glass.
             if (!force && reading == lastReading) return
             lastReading = reading
+            aiReading = reading
             hud?.setReading(reading)
             if (::binding.isInitialized) {
                 // v5.0: one reading, three screens — but only the one in front of the driver is drawn
@@ -608,6 +644,33 @@ class LauncherActivity : ScaledActivity() {
             lastAiState = state
         }
 
+        // v5.29 — the microphone, Gemini and the TTS are behind that tap now.
+        aiAssistant = AiAssistant(
+            context = this,
+            carState = { AiCarState.of(aiReading) },
+            onPhase = { phase, _ ->
+                binding.homeLayer.setAiState(
+                    when (phase) {
+                        AiSession.Phase.IDLE -> AiOrbView.State.IDLE
+                        AiSession.Phase.LISTENING -> AiOrbView.State.LISTENING
+                        AiSession.Phase.THINKING -> AiOrbView.State.THINKING
+                        AiSession.Phase.SPEAKING -> AiOrbView.State.SPEAKING
+                    }
+                )
+            },
+            onOutcome = { outcome ->
+                // What was not spoken is shown: a unit without a Korean voice still answers.
+                if (!outcome.spoken) {
+                    val text = outcome.answer ?: outcome.failure
+                    if (!text.isNullOrBlank()) toast(text)
+                }
+            },
+            onLevel = { level -> binding.homeLayer.setAiLevel(level) }
+        )
+        home.onAiTap = { startAiTurn() }
+        // A finger on the orb itself is the same entry as a finger on the telemetry card.
+        home.aiOrb.onTap = { startAiTurn() }
+
         val sport = binding.sportLayer
         sport.onRailPick = { item -> onRailPick(item) }
         // v5.3 (2026-12-04): the cluster's own three shortcuts and its media pill. Until now the
@@ -642,6 +705,45 @@ class LauncherActivity : ScaledActivity() {
         Thread {
             runCatching { NotificationAccess.tryEnableSilently(this) }
         }.apply { isDaemon = true }.start()
+    }
+
+    /**
+     * v5.29 — the AI's one entry: a tap on the orb or on the telemetry card.
+     *
+     * The microphone permission is asked for here, once, and only then does a turn start: a
+     * recording that would fail on the permission check is not worth five seconds of the orb
+     * saying it is listening.
+     */
+    private fun startAiTurn() {
+        val assistant = aiAssistant ?: return
+        // A second tap during a turn must not paint LISTENING over the answer being spoken.
+        if (assistant.isBusy()) {
+            toast("아직 대답하는 중이야")
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            ObdLog.add("AI 호출 — 마이크 권한 요청")
+            if (::binding.isInitialized) binding.homeLayer.setAiState(AiOrbView.State.LISTENING)
+            runCatching { micPermission.launch(Manifest.permission.RECORD_AUDIO) }
+            return
+        }
+        // Immediate feedback: the turn's own LISTENING phase arrives with the first audio frame,
+        // and the driver's finger should not wait for it.
+        if (::binding.isInitialized) binding.homeLayer.setAiState(AiOrbView.State.LISTENING)
+        ObdLog.add("AI 호출 — 비엠아")
+        assistant.startTurn()
+    }
+
+    /** Starts one turn on the assistant's own thread; the phases come back on the main one. */
+    private fun runAiTurn() {
+        val assistant = aiAssistant ?: return
+        if (assistant.isBusy()) {
+            toast("아직 대답하는 중이야")
+            return
+        }
+        startAiTurn()
     }
 
     private fun onRailPick(item: ModeRail.Item) {
@@ -3329,6 +3431,9 @@ class LauncherActivity : ScaledActivity() {
     override fun onDestroy() {
         cancelAutoPlay()
         closeBrowser()
+        // v5.29 — the assistant's thread and any sentence being spoken end with the launcher.
+        aiAssistant?.shutdown()
+        aiAssistant = null
         wakeToken++
         closeWake()
         handler.removeCallbacks(modeClockTick)
