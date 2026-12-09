@@ -1,28 +1,50 @@
 package com.hyteck.bmwf07launcher.ai
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import com.hyteck.bmwf07launcher.obd.ObdLog
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * v5.29 (2026-12-08) — the answer, out loud in Korean.
+ * v5.33 (2026-12-10) — the answer is spoken by Gemini itself, and the unit's engine is the net
+ * under it.
  *
- * The unit is a Chinese-firmware head unit, so a Korean voice is not guaranteed: the design says so
- * (*"이 올인원은 중국 펌웨어라 한국어 음성이 없을 수 있으므로"*). This class therefore asks before it
- * promises anything — `isLanguageAvailable(KOREAN)` — and reports `false` rather than speaking
- * something unintelligible; the launcher then shows the same sentence on the screen, and the
- * settings screen lists the engines the unit does have ([describe]).
+ * The unit is a Chinese-firmware head unit, so a Korean voice is not guaranteed, and the Google
+ * TTS APK the driver tried to install was refused (system signature / architecture). v5.33
+ * therefore asks [AiGeminiTts] for the sentence as audio first — `gemini-3.8-flash-tts`, voice
+ * `Kore` — and plays those bytes on an [AudioTrack] on the music stream, which is the stream the
+ * AI gate already paused and the one the unit's amplifier is certainly listening to.
  *
- * The text-to-speech engine is created once and reused: the first turn pays its start-up, the next
- * ones speak at once. `utteranceId` is unique per call so a late `onDone` from a cancelled sentence
- * can never finish the wrong turn.
+ * The order is the driver's: **Gemini first, the unit's engine a moment later**. A missing key, a
+ * timeout, a `404`, an answer with no audio or a track that will not open all end the same way —
+ * `speakLegacy`, the v5.29 path, which is also the whole behaviour on a unit with no key, and
+ * which reports `false` instead of mispronouncing Korean when the engine has no Korean voice.
+ *
+ * One sentence at a time: a new [speak] cancels the previous Gemini fetch or playback before it
+ * starts, and [shutdown] silences both paths. `utteranceId` stays unique per legacy call so a late
+ * `onDone` from a cancelled sentence can never finish the wrong turn.
  */
-class AiSpeaker(private val context: Context) : AiSession.Speaker {
+class AiSpeaker(
+    private val context: Context,
+    /**
+     * v5.33 — the Gemini key to speak with, read per sentence so a key typed in the settings screen
+     * takes effect on the very next answer. Null or blank → the unit's own TTS engine, as in v5.29.
+     */
+    private val geminiKey: (() -> String?)? = null
+) : AiSession.Speaker {
+
+    // ------------------------------------------------------------- legacy engine
 
     private var tts: TextToSpeech? = null
     private var initialising = false
@@ -35,12 +57,238 @@ class AiSpeaker(private val context: Context) : AiSession.Speaker {
 
     private val main = Handler(Looper.getMainLooper())
 
-    /** The utterance currently being spoken, and the guard that ends it if `onDone` never comes. */
+    /** The legacy utterance currently being spoken, and the guard that ends it if `onDone` never comes. */
     private var currentId: String? = null
     private var currentDone: ((Boolean) -> Unit)? = null
     private var currentGuard: Runnable? = null
 
+    // ------------------------------------------------------------- Gemini speech
+
+    /** One in-flight synthesis+playback, cancelled by the next sentence or by [shutdown]. */
+    private class Token {
+        @Volatile
+        var cancelled = false
+    }
+
+    @Volatile
+    private var geminiToken: Token? = null
+
+    @Volatile
+    private var activeTrack: AudioTrack? = null
+
+    /** What actually said the last sentence, for the settings screen. */
+    @Volatile
+    private var lastEngine: String = ""
+
+    /** `"Gemini TTS (gemini-3.8-flash-tts, Kore)"`, `"기기 TTS"`, or `""` before the first turn. */
+    fun lastEngine(): String = lastEngine
+
     override fun speak(text: String, done: (Boolean) -> Unit) {
+        if (text.isBlank()) {
+            done(false)
+            return
+        }
+        val key = runCatching { geminiKey?.invoke() }.getOrNull()
+        if (!key.isNullOrBlank()) {
+            speakGemini(text, key, done)
+            return
+        }
+        speakLegacy(text, done)
+    }
+
+    /** Does the unit have an engine that claims Korean? `null` until the engine has started. */
+    fun hasKorean(): Boolean? = koreanVoice
+
+    /** True once the engine started successfully — the settings screen shows this. */
+    fun isReady(): Boolean = ready
+
+    /**
+     * One line for the settings screen: which voice answers now, the engines the unit reports and
+     * whether Korean is among their languages. This is the answer to *"이 올인원에 한국어 TTS 엔진이
+     * 있는지"*, readable in the car without a log dump.
+     */
+    fun describe(): String {
+        val gemini = if (runCatching { geminiKey?.invoke() }.getOrNull().isNullOrBlank()) {
+            "Gemini 키 없음 — 기기 TTS만"
+        } else {
+            "Gemini 직접 음성 ${AiGeminiTts.VOICE} 사용 (실패하면 기기 TTS)"
+        }
+        val engines = runCatching { tts?.engines }.getOrNull() ?: runCatching {
+            TextToSpeech(context, null).let { probe ->
+                val list = probe.engines
+                runCatching { probe.shutdown() }
+                list
+            }
+        }.getOrNull().orEmpty()
+        val names = engines.joinToString(", ") { "${it.label}(${it.name})" }
+        val lang = when (koreanVoice) {
+            true -> "한국어 음성 사용 가능"
+            false -> "한국어 음성 없음"
+            null -> "한국어 음성 확인 중"
+        }
+        val engineLine = if (names.isBlank()) {
+            "TTS 엔진 없음 · $lang"
+        } else {
+            "TTS 엔진: $names · $lang"
+        }
+        val said = lastEngine.takeIf { it.isNotBlank() }?.let { " · 마지막 발화: $it" }.orEmpty()
+        return "$gemini · $engineLine$said"
+    }
+
+    /** Stops anything being said (called when the launcher goes away). */
+    fun shutdown() {
+        cancelGemini()
+        runCatching { tts?.stop() }
+        runCatching { tts?.shutdown() }
+        tts = null
+        ready = false
+        initialising = false
+        val waiting = ArrayList(pending)
+        pending.clear()
+        for ((_, done) in waiting) runCatching { done(false) }
+        finishCurrent(false)
+    }
+
+    // ------------------------------------------------------------- Gemini speech
+
+    /**
+     * Fetches the sentence as audio and plays it. The fetch and the playback both run off the main
+     * thread (this is called from the AI worker); the caller's [done] is always called once, on the
+     * main thread, and `false` means "it did not play — the caller may show it on screen instead".
+     */
+    private fun speakGemini(text: String, key: String, done: (Boolean) -> Unit) {
+        cancelGemini()
+        val token = Token()
+        geminiToken = token
+        val once = AtomicBoolean(false)
+        val finish: (Boolean) -> Unit = { ok ->
+            if (once.compareAndSet(false, true)) main.post { runCatching { done(ok) } }
+        }
+        val thread = Thread {
+            val started = SystemClock.elapsedRealtime()
+            val clip = runCatching { AiGeminiTts(key).synthesize(text) }.getOrNull()
+            if (token.cancelled) {
+                finish(false)
+                return@Thread
+            }
+            if (clip == null) {
+                // No Gemini voice this time: the unit's own engine answers immediately, as in v5.29.
+                ObdLog.add("Gemini TTS 실패 — 기기 TTS로 대체")
+                main.post {
+                    if (token.cancelled) {
+                        finish(false)
+                    } else {
+                        speakLegacy(text) { ok -> finish(ok) }
+                    }
+                }
+                return@Thread
+            }
+            val made = SystemClock.elapsedRealtime() - started
+            lastEngine = "Gemini TTS (${clip.model}, ${clip.voice})"
+            ObdLog.add(
+                "AI 발화 — Gemini TTS ${clip.model} · ${clip.voice} · ${clip.pcm.sampleRate}Hz · " +
+                    "생성 ${made}ms · ${seconds(clip.durationMs())}초 분량"
+            )
+            val played = playPcm(clip.pcm, token)
+            if (!played) ObdLog.add("Gemini TTS 재생 실패 (AudioTrack) — 기기 TTS로 대체")
+            if (!played && !token.cancelled) {
+                main.post { speakLegacy(text) { ok -> finish(ok) } }
+                return@Thread
+            }
+            finish(played)
+        }
+        thread.isDaemon = true
+        thread.name = "MN-TTS"
+        runCatching { thread.start() }.onFailure {
+            ObdLog.add("Gemini TTS 스레드 실패 — ${it.javaClass.simpleName}")
+            finish(false)
+        }
+    }
+
+    /**
+     * Writes [pcm] to an [AudioTrack] on the music stream and waits for the queue to drain, so the
+     * caller's "done" means the driver actually heard the end of the sentence.
+     *
+     * The format comes from the audio itself ([AiTtsAudio.Pcm]): Gemini answers 24 kHz mono 16-bit
+     * today, but a changed rate plays at the right speed because the rate is read, not assumed.
+     */
+    private fun playPcm(pcm: AiTtsAudio.Pcm, token: Token): Boolean {
+        if (pcm.bytes.isEmpty()) return false
+        val channels = if (pcm.channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        val encoding = if (pcm.bits <= 8) AudioFormat.ENCODING_PCM_8BIT else AudioFormat.ENCODING_PCM_16BIT
+        val minBuffer = runCatching { AudioTrack.getMinBufferSize(pcm.sampleRate, channels, encoding) }
+            .getOrDefault(-1)
+        val frameBytes = (pcm.channels * pcm.bits / 8).coerceAtLeast(1)
+        // 250 ms of audio, or the device's own minimum — whichever the unit needs.
+        val bufferSize = maxOf(minBuffer, pcm.sampleRate / 4 * frameBytes)
+        val track = runCatching {
+            AudioTrack(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+                AudioFormat.Builder()
+                    .setEncoding(encoding)
+                    .setSampleRate(pcm.sampleRate)
+                    .setChannelMask(channels)
+                    .build(),
+                bufferSize,
+                AudioTrack.MODE_STREAM,
+                AudioManager.AUDIO_SESSION_ID_GENERATE
+            )
+        }.getOrNull() ?: return false
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            return false
+        }
+        activeTrack = track
+        var written = 0
+        try {
+            runCatching { track.play() }.getOrElse {
+                runCatching { track.release() }
+                activeTrack = null
+                return false
+            }
+            while (written < pcm.bytes.size && !token.cancelled) {
+                val chunk = minOf(WRITE_CHUNK, pcm.bytes.size - written)
+                val sent = runCatching {
+                    track.write(pcm.bytes, written, chunk, AudioTrack.WRITE_BLOCKING)
+                }.getOrDefault(-1)
+                if (sent <= 0) break
+                written += sent
+            }
+            // The queue is still draining after the last write: wait it out (bounded by the audio's
+            // own length) so the music resume does not cut the last syllable.
+            val frames = written / frameBytes
+            val deadline = SystemClock.elapsedRealtime() + pcm.durationMs() + 1_500L
+            while (!token.cancelled &&
+                runCatching { track.playbackHeadPosition }.getOrDefault(0) < frames &&
+                SystemClock.elapsedRealtime() < deadline
+            ) {
+                runCatching { Thread.sleep(20) }
+            }
+            return !token.cancelled && written > 0
+        } finally {
+            runCatching { track.stop() }
+            runCatching { track.release() }
+            if (activeTrack === track) activeTrack = null
+        }
+    }
+
+    /** Cancels a fetch or a playback that is still running; the old caller gets `false`. */
+    private fun cancelGemini() {
+        val token = geminiToken
+        geminiToken = null
+        token?.cancelled = true
+        activeTrack?.let { track ->
+            runCatching { track.pause() }
+            runCatching { track.flush() }
+        }
+    }
+
+    // ------------------------------------------------------------- legacy engine
+
+    private fun speakLegacy(text: String, done: (Boolean) -> Unit) {
         if (text.isBlank()) {
             done(false)
             return
@@ -63,53 +311,6 @@ class AiSpeaker(private val context: Context) : AiSession.Speaker {
         }
         speakNow(text, done)
     }
-
-    /** Does the unit have an engine that claims Korean? `null` until the engine has started. */
-    fun hasKorean(): Boolean? = koreanVoice
-
-    /** True once the engine started successfully — the settings screen shows this. */
-    fun isReady(): Boolean = ready
-
-    /**
-     * One line for the settings screen: the engines the unit reports and whether Korean is among
-     * their languages. This is the answer to *"이 올인원에 한국어 TTS 엔진이 있는지"*, readable in the
-     * car without a log dump.
-     */
-    fun describe(): String {
-        val engines = runCatching { tts?.engines }.getOrNull() ?: runCatching {
-            TextToSpeech(context, null).let { probe ->
-                val list = probe.engines
-                runCatching { probe.shutdown() }
-                list
-            }
-        }.getOrNull().orEmpty()
-        val names = engines.joinToString(", ") { "${it.label}(${it.name})" }
-        val lang = when (koreanVoice) {
-            true -> "한국어 음성 사용 가능"
-            false -> "한국어 음성 없음 — 대답은 화면에 표시"
-            null -> "한국어 음성 확인 중"
-        }
-        return if (names.isBlank()) {
-            "TTS 엔진 없음 · $lang"
-        } else {
-            "TTS 엔진: $names · $lang"
-        }
-    }
-
-    /** Stops anything being said (called when the launcher goes away). */
-    fun shutdown() {
-        runCatching { tts?.stop() }
-        runCatching { tts?.shutdown() }
-        tts = null
-        ready = false
-        initialising = false
-        val waiting = ArrayList(pending)
-        pending.clear()
-        for ((_, done) in waiting) runCatching { done(false) }
-        finishCurrent(false)
-    }
-
-    // ------------------------------------------------------------------ engine
 
     private fun ensureEngine() {
         if (ready || initialising || initFailed) return
@@ -156,6 +357,7 @@ class AiSpeaker(private val context: Context) : AiSession.Speaker {
 
             override fun onDone(utteranceId: String?) {
                 if (utteranceId != currentId) return
+                lastEngine = "기기 TTS"
                 finishCurrent(true)
             }
 
@@ -220,5 +422,13 @@ class AiSpeaker(private val context: Context) : AiSession.Speaker {
         val done = currentDone
         currentDone = null
         if (done != null) runCatching { done(ok) }
+    }
+
+    /** `4.7` — a duration for the log, in seconds with one decimal. */
+    private fun seconds(ms: Int): String = "${ms / 1000}.${(ms % 1000) / 100}"
+
+    private companion object {
+        /** 4 KB per write: small enough that a cancel takes effect within a few milliseconds. */
+        const val WRITE_CHUNK = 4096
     }
 }

@@ -43,7 +43,11 @@ class AiAssistant(
     private val worker = Handler(thread.looper)
 
     private val recorder = AiRecorder(appContext)
-    private val speaker = AiSpeaker(appContext)
+    /**
+     * v5.33 — the sentence is spoken by Gemini itself; the key is read per answer so one typed in
+     * the settings screen is used on the next turn.
+     */
+    private val speaker = AiSpeaker(appContext, geminiKey = { AiKey.effective(appContext) })
     private val media = AiMediaGate(appContext, musicCard)
 
     /**

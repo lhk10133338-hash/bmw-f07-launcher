@@ -43,7 +43,7 @@ object AiDiagnostics {
                 report.append("Gemini: ").append(if (key.isNullOrBlank()) "키 없음" else AiKey.status(app))
                     .append('\n')
 
-                val speaker = AiSpeaker(app)
+                val speaker = AiSpeaker(app, geminiKey = { AiKey.effective(app) })
                 try {
                     val answer = if (key.isNullOrBlank()) {
                         null
@@ -87,8 +87,8 @@ object AiDiagnostics {
                     if (delivered) latch.await(15, TimeUnit.SECONDS)
                     report.append("TTS: ").append(speaker.describe()).append('\n')
                     report.append(
-                        if (spoken) "TTS 발화 OK — 방금 소리 났어"
-                        else "TTS 발화 실패 — 한국어 음성이 없으면 대답은 화면에 표시돼"
+                        if (spoken) "TTS 발화 OK — 방금 소리 났어 (${speaker.lastEngine().ifBlank { "?" }})"
+                        else "TTS 발화 실패 — 방금 소리가 안 났어 (대답은 화면에 표시돼)"
                     )
                     if (!spoken) ObdLog.add("AI 테스트 — TTS 발화 실패")
                 } finally {
