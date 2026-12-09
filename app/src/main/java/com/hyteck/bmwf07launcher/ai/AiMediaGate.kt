@@ -131,6 +131,78 @@ class AiMediaGate(
 
     // ------------------------------------------------------------------ pause
 
+    /**
+     * v5.32 — whether music is playing right now.
+     *
+     * The prompt tells the model *"음악: 재생 중"*, which is what makes *"지금 노래 뭐야"* and *"한
+     * 곡만 더"* answerable; it is the same three-witness answer the pause uses, so the sentence and
+     * the action never disagree about whether the car was singing.
+     */
+    fun isMusicPlaying(): Boolean = runCatching { evidence().anyPlaying }.getOrDefault(false)
+
+    // --------------------------------------------------------------- commands
+
+    /**
+     * v5.32 — one transport command from the driver's voice, after the answer has been spoken.
+     *
+     * The routes are the pause's routes in the same order, because the same players answer them:
+     * the session's own `transportControls` (FLO and everything else that publishes a usable
+     * session), then a package-scoped `ACTION_MEDIA_BUTTON` (the route v5.16 taught us FLO answers),
+     * then the standard media key every player hears. A command has no verification to wait for —
+     * a track change is answered by the player's own metadata callback, which [NowPlaying] already
+     * listens to — so the first route that accepts the call is the one reported.
+     */
+    override fun command(kind: AiSession.MediaCommand): Boolean {
+        val e = evidence()
+        val target = e.controller?.packageName
+            ?: e.cardPackage.takeIf { it.isNotBlank() }
+            ?: runCatching { Settings(context).musicPackage }.getOrNull()
+        ObdLog.add("AI 미디어 명령 — ${kind.name} (${describe(e)})")
+
+        val controller = e.controller
+        if (controller != null) {
+            val sent = runCatching {
+                when (kind) {
+                    AiSession.MediaCommand.NEXT -> controller.transportControls.skipToNext()
+                    AiSession.MediaCommand.PREVIOUS -> controller.transportControls.skipToPrevious()
+                    AiSession.MediaCommand.PLAY -> controller.transportControls.play()
+                    AiSession.MediaCommand.PAUSE -> controller.transportControls.pause()
+                    AiSession.MediaCommand.TOGGLE -> {
+                        if (isPlayingState(stateOf(controller))) {
+                            controller.transportControls.pause()
+                        } else {
+                            controller.transportControls.play()
+                        }
+                    }
+                }
+                true
+            }.getOrDefault(false)
+            if (sent) {
+                ObdLog.add("AI 미디어 — ${kind.name} (MediaSession, ${target ?: ""})")
+                return true
+            }
+        }
+
+        val keyCode = when (kind) {
+            AiSession.MediaCommand.NEXT -> KeyEvent.KEYCODE_MEDIA_NEXT
+            AiSession.MediaCommand.PREVIOUS -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            AiSession.MediaCommand.PLAY -> KeyEvent.KEYCODE_MEDIA_PLAY
+            AiSession.MediaCommand.PAUSE -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            AiSession.MediaCommand.TOGGLE -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        }
+        if (!target.isNullOrBlank() && sendPackageKey(target, keyCode)) {
+            ObdLog.add("AI 미디어 — ${kind.name} (패키지 버튼, $target)")
+            return true
+        }
+        val sent = sendMediaKey(keyCode)
+        ObdLog.add(
+            "AI 미디어 — ${kind.name} " + if (sent) "(미디어 키)" else "실패"
+        )
+        return sent
+    }
+
+    private fun isPlayingState(state: Int?): Boolean = state != null && state in PLAYING_STATES
+
     override fun pauseIfPlaying(): Boolean {
         reset()
         val e = evidence()

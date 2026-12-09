@@ -34,6 +34,43 @@ ARM64 실기기와 x86_64 에뮬레이터(LD플레이어 등) 모두에서 설�
 5.5는 8색 스펙트럼 위에서 묻히던 **광선검 바늘을 다시 세우고**, 중앙 상단을 `GEAR / ZF 8HP`와 **20도 X-Ray `TPMS / TIRE PRESSURE`** 두 카드로 나눠 네 바퀴 공기압을 띄우며, 부팅 때 **음악 앱 프로세스를 직접 깨워** 재생을 걸고, `4034` 연료 DID와 **`41xx`~`43xx`·`7E1` DID 스캔**을 더한 버전입니다(아래 5.5 절).
 상단 바·하단 바를 없애고 **화면 전체를 두 개의 분할 창**, 왼쪽에 **56dp 슬림 독**만 남겼습니다.
 
+## 5.32 — 비엠아가 말로만 답하지 않고 직접 실행하고, 부르는 키를 정한다
+
+실차 피드백(2026-12-09, v5.31): *"음성 인식은 되는데 내비 검색, 다음 곡 같은 걸 다 안 된다고 거절해"*,
+*"우리 런처 AI를 부를 수 있는 키를 별도로 설정해서 부를 수 없을까?"*
+
+### 1. 한 번의 응답 = 한 문장 + 한 가지 동작
+
+`AiPrompt`의 6번 규칙("차량 상태와 무관한 요청은 짧게 거절해")을 없애고, 모델이 **JSON 한 줄**로 답하게 했다:
+`{"say":"강남역으로 길 안내할게.","action":"navi_route","params":{"query":"강남역"}}`.
+Gemini 요청에는 `responseMimeType: application/json`을 붙이고(400이 오면 그 요청만 없이 한 번 재시도),
+`AiAction.parse`가 마크다운 펜스·앞뒤 문장·한국어 액션 이름까지 읽어낸다. JSON이 전혀 없으면 v5.31처럼 문장 하나로 끝난다.
+
+### 2. 실행할 수 있는 것 (SystemUID + platform 서명의 권한을 그대로 사용)
+
+| action | 실행 경로 |
+|---|---|
+| `navi_route` / `navi_search` | 설정에서 고른 내비 앱의 스킴 → `geo:0,0?q=` → 앱만 실행. 홈 지도 가상화면은 먼저 놓아 안내 음성이 두 번 나지 않게 한다 |
+| `media_next`/`prev`/`pause`/`play`/`toggle` | `MediaController.transportControls` → 패키지 지정 미디어 버튼 → 표준 미디어 키 |
+| `volume_up`/`down`/`set`/`mute`/`unmute` | `AudioManager`(STREAM_MUSIC, 올인원 최대 30단계) |
+| `brightness_up`/`down`/`set` | `Settings.System.SCREEN_BRIGHTNESS`(수동 모드 먼저, 최소 15/255) |
+| `switch_mode` | 홈 / 계기판 / 분할 / 설정 화면 전환 |
+| `launch_app` | 설치된 앱 이름 매칭(라벨·패키지·한국어 별칭) 후 실행. "설정"은 런처 설정 |
+
+음악 명령은 **문장을 말한 뒤**에 보낸다(TTS 위로 다음 곡이 깔리지 않게). `media_pause`는 AI가 멈춘 음악을
+끝까지 멈춰 두고, `media_next`/`prev`는 먼저 재생을 되살린 뒤 곡을 넘긴다. 그 밖의 동작은 문장보다 먼저
+실행해서, 실패하면 "했어" 대신 실패한 이유를 말한다(예: "내비 앱을 못 찾았어.").
+
+### 3. AI 호출 키 (하드웨어 · 리모컨 · 핸들)
+
+설정 → 비엠아에 `AI 호출 키 지정`을 넣었다. `[키 지정하기]`를 누르면 "지금 부르고 싶은 버튼을 눌러 주세요"
+배너가 뜨고, 다음에 눌린 `keyCode`가 저장된다(`BACK`은 취소, 볼륨·전원·홈·메뉴·통화 키는 거절).
+
+- **런처 화면 위**: `LauncherActivity.dispatchKeyEvent`가 첫 `ACTION_DOWN`만 받아 즉시 대화를 시작하고 이벤트를 소비한다.
+- **다른 앱(내비·음악) 위**: 접근성 서비스가 `flagRequestFilterKeyEvents`로 같은 키를 받아 런처를 앞으로 불러
+  (`AiInvoke`, `LauncherActivity`의 `EXTRA_AI_INVOKE`) 한 번의 대화를 시작한다. 설정의 `[접근성 설정]` 버튼으로 바로 켤 수 있다.
+- **음성 키**: `android.intent.action.VOICE_COMMAND` / `android.speech.action.VOICE_SEARCH_HANDS_FREE` 인텐트도 받는다.
+
 ## 5.5 — 광선검이 다시 보이고, 네 바퀴가 한눈에 들어오고, 시동과 함께 음악이 걸린다
 
 실차 피드백(2026-12-04): *"광선검이 8색 게이지 위에서 흐릿해 잘 안 보인다"*,

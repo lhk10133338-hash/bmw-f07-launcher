@@ -199,6 +199,22 @@ class Settings(context: Context) {
         get() = prefs.getString(KEY_START_MODE, MODE_IDRIVE_HOME) ?: MODE_IDRIVE_HOME
         set(value) = putString(KEY_START_MODE, value)
 
+    /**
+     * v5.32 (2026-12-09) — the button that calls "비엠아".
+     *
+     * `KeyEvent.KEYCODE_UNKNOWN` (0) means no button has been assigned, which is how an installation
+     * that never opens the setting behaves: exactly as before, with the orb and the telemetry card
+     * as the only entries. Any other value is the raw `keyCode` the driver pressed in the capture
+     * screen; the meaning of the number is [com.hyteck.bmwf07launcher.ai.AiHotkey]'s business (which
+     * keys may be assigned, what the button is called).
+     */
+    var aiKeyCode: Int
+        get() = prefs.getInt(KEY_AI_KEY_CODE, 0)
+        set(value) = write { it.putInt(KEY_AI_KEY_CODE, value) }
+
+    /** Forgets the assigned button, so no key calls the assistant until one is set again. */
+    fun clearAiKey() = write { it.remove(KEY_AI_KEY_CODE) }
+
     var introEnabled: Boolean
         get() = prefs.getBoolean(KEY_INTRO, true)
         set(value) = write { it.putBoolean(KEY_INTRO, value) }
@@ -395,6 +411,7 @@ class Settings(context: Context) {
         private const val KEY_OBD_ADDRESS = "obd_adapter_address"
         private const val KEY_OBD_NAME = "obd_adapter_name"
         private const val KEY_OBD_TRANSPORT = "obd_transport"
+        private const val KEY_AI_KEY_CODE = "ai_key_code"
         private const val KEY_INTRO = "intro_enabled"
         private const val KEY_INTRO_SKIP_RETURN = "intro_skip_return"
         private const val KEY_INTRO_URI = "intro_uri"

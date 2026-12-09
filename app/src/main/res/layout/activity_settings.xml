@@ -591,6 +591,60 @@
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp" />
 
+                <!--
+                    v5.32 (2026-12-09) — the button that calls "비엠아". The driver presses the key
+                    he wants (a wheel button, a Bluetooth remote, an 올인원 physical key) and its
+                    keyCode is saved; BACK cancels, and volume/power/home are refused.
+                -->
+                <TextView
+                    android:id="@+id/tvAiKeyAssigned"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/ai_key_assigned_none"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/btnAiKeyAssign"
+                        style="@style/SettingsButton"
+                        android:text="@string/ai_key_assign" />
+
+                    <TextView
+                        android:id="@+id/btnAiKeyClear"
+                        style="@style/SettingsButton"
+                        android:layout_marginStart="8dp"
+                        android:text="@string/ai_key_reset" />
+
+                    <TextView
+                        android:id="@+id/btnAiKeyAccessibility"
+                        style="@style/SettingsButton"
+                        android:layout_marginStart="8dp"
+                        android:text="@string/ai_key_accessibility" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/tvAiKeyCapture"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text=""
+                    android:textColor="#FFCC00"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/ai_key_hotkey_hint"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="10sp" />
+
                 <EditText
                     android:id="@+id/etAiKey"
                     android:layout_width="match_parent"

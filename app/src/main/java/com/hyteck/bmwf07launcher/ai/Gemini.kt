@@ -68,13 +68,20 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
     override fun ask(wav: ByteArray, systemPrompt: String): Answer =
         ask(wav, systemPrompt, AiPrompt.userText())
 
-    /** The same, with the text part chosen by the caller (the settings ping uses its own). */
+    /**
+     * The same, with the text part chosen by the caller (the settings ping uses its own).
+     *
+     * v5.32 — the answer is asked for as JSON (`responseMimeType: application/json`), because the
+     * reply now carries the sentence *and* the action. A model or API generation that rejects that
+     * config answers `400`, and the body is retried once without it: the prompt asks for the same
+     * one-line object either way, and the parser ([AiAction.parse]) reads a plain sentence too.
+     */
     fun ask(wav: ByteArray, system: String, userText: String): Answer =
-        send { model -> buildRequest(wav, system, userText, model) }
+        send(json = true) { model, json -> buildRequest(wav, system, userText, model, json) }
 
     /** A text-only round trip, used by the settings screen's *"AI 연결 · TTS 테스트"*. */
     fun ping(system: String, text: String = AiPrompt.PING_TEXT): Answer =
-        send { model -> buildTextRequest(system, text, model) }
+        send(json = false) { model, json -> buildTextRequest(system, text, model, json) }
 
     /**
      * One request, walked down [MODELS] when a name is gone, and retried once on a 503.
@@ -82,19 +89,27 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
      * [build] produces the body for a given model name, so the audio call and the ping share this
      * loop instead of each writing its own fallback logic.
      */
-    private fun send(build: (String) -> String): Answer {
+    private fun send(json: Boolean, build: (String, Boolean) -> String): Answer {
         if (apiKey.isBlank()) return Answer.Failure(Answer.Kind.NO_KEY)
         var last: Answer.Failure = Answer.Failure(Answer.Kind.SERVER, "no model tried")
         var tried = 0
         for (model in MODELS) {
             tried++
-            val first = post(model, build(model))
+            var body = build(model, json)
+            var first = post(model, body)
+            // v5.32 — a `responseMimeType` this model/generation does not accept is a 400 and
+            // nothing else: the same request without it is the v5.31 shape, which the model still
+            // answers (the prompt itself asks for the JSON object).
+            if (json && first is Answer.Failure && first.kind == Answer.Kind.BAD_REQUEST) {
+                body = build(model, false)
+                first = post(model, body)
+            }
             if (first is Answer.Text) return first
             var failure = first as Answer.Failure
             // 503: the model is momentarily over capacity. One more try after a pause.
             if (failure.kind == Answer.Kind.SERVER && failure.detail.contains("503")) {
                 sleep(RETRY_PAUSE_MS)
-                val again = post(model, build(model))
+                val again = post(model, body)
                 if (again is Answer.Text) return again
                 failure = again as Answer.Failure
             }
@@ -121,7 +136,8 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
         wav: ByteArray,
         system: String,
         userText: String,
-        model: String = MODELS.first()
+        model: String = MODELS.first(),
+        json: Boolean = true
     ): String {
         val base64 = Base64.getEncoder().encodeToString(wav)
         val parts = JSONArray().apply {
@@ -139,16 +155,21 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
         return JSONObject().apply {
             put("systemInstruction", instruction(system))
             put("contents", contents(parts))
-            put("generationConfig", generationConfig())
+            put("generationConfig", generationConfig(json))
         }.toString()
     }
 
     /** The settings screen's ping: one short text in, one short text out. */
-    fun buildTextRequest(system: String, text: String, model: String = MODELS.first()): String =
+    fun buildTextRequest(
+        system: String,
+        text: String,
+        model: String = MODELS.first(),
+        json: Boolean = false
+    ): String =
         JSONObject().apply {
             put("systemInstruction", instruction(system))
             put("contents", contents(JSONArray().put(JSONObject().put("text", text))))
-            put("generationConfig", generationConfig())
+            put("generationConfig", generationConfig(json))
         }.toString()
 
     private fun instruction(system: String): JSONObject =
@@ -164,10 +185,15 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
     /**
      * Low temperature, 300 tokens — a spoken answer is two sentences, and the ceiling also caps how
      * long the driver waits. No `thinkingConfig`: these models answer it with `400`.
+     *
+     * v5.32 — [json] adds `responseMimeType: application/json` so the `{"say":…,"action":…}` line
+     * comes back as one object rather than as prose around it. The ping leaves it off: it asks for
+     * a sentence to be spoken by the TTS check.
      */
-    private fun generationConfig(): JSONObject = JSONObject().apply {
+    private fun generationConfig(json: Boolean = true): JSONObject = JSONObject().apply {
         put("temperature", 0.4)
         put("maxOutputTokens", 300)
+        if (json) put("responseMimeType", "application/json")
     }
 
     // ----------------------------------------------------------------- the wire

@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.provider.Settings as AndroidSettings
@@ -23,6 +24,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import com.hyteck.bmwf07launcher.ai.AiDiagnostics
+import com.hyteck.bmwf07launcher.ai.AiHotkey
 import com.hyteck.bmwf07launcher.ai.AiKey
 import com.hyteck.bmwf07launcher.ai.AiSecrets
 import com.hyteck.bmwf07launcher.data.AppRepository
@@ -320,6 +322,8 @@ class SettingsActivity : ScaledActivity() {
 
     override fun onPause() {
         super.onPause()
+        // v5.32 — a capture that is left behind must not keep swallowing keys.
+        if (capturingAiKey) endAiKeyCapture()
         mainHandler.removeCallbacks(obdLogTick)
         McuLiveClient.removeListener(mcuListener)
     }
@@ -993,6 +997,88 @@ class SettingsActivity : ScaledActivity() {
                 runCatching { micPermission.launch(Manifest.permission.RECORD_AUDIO) }
             }
         }
+
+        setupAiKey()
+    }
+
+    // --------------------------------------------------- AI 호출 키 (v5.32)
+
+    /**
+     * v5.32 (2026-12-09) — the button that calls "비엠아".
+     *
+     * Nothing here guesses which keys the unit has: the driver presses the one he wants and that
+     * `keyCode` is saved ([Settings.aiKeyCode]). `BACK` cancels the capture, and the keys that
+     * already have a job (volume, power, home, menu, the call keys — [AiHotkey.isReserved]) are
+     * refused with a sentence instead of being taken away from the unit.
+     */
+    private var capturingAiKey = false
+
+    private fun setupAiKey() {
+        refreshAiKeyLine()
+        binding.btnAiKeyAssign.setOnClickListener { beginAiKeyCapture() }
+        binding.btnAiKeyClear.setOnClickListener {
+            endAiKeyCapture()
+            settings.clearAiKey()
+            refreshAiKeyLine()
+            toast(getString(R.string.ai_key_hotkey_cleared))
+            ObdLog.add("AI 호출 키 — 해제")
+        }
+        binding.btnAiKeyAccessibility.setOnClickListener {
+            val opened = runCatching {
+                startActivity(Intent(AndroidSettings.ACTION_ACCESSIBILITY_SETTINGS))
+                true
+            }.getOrDefault(false)
+            if (!opened) toast(getString(R.string.ai_key_accessibility_failed))
+        }
+    }
+
+    private fun refreshAiKeyLine() {
+        if (!::binding.isInitialized) return
+        binding.tvAiKeyAssigned.text =
+            getString(R.string.ai_key_assigned, AiHotkey.label(settings.aiKeyCode))
+    }
+
+    private fun beginAiKeyCapture() {
+        capturingAiKey = true
+        AiHotkey.capturing = true
+        binding.tvAiKeyCapture.visibility = View.VISIBLE
+        binding.tvAiKeyCapture.text = getString(R.string.ai_key_capture_wait)
+        ObdLog.add("AI 호출 키 — 입력 대기")
+    }
+
+    private fun endAiKeyCapture() {
+        capturingAiKey = false
+        AiHotkey.capturing = false
+        if (::binding.isInitialized) binding.tvAiKeyCapture.visibility = View.GONE
+    }
+
+    /**
+     * A press while the capture is open is the assignment: the activity sees the key before any of
+     * its views do, so a button the unit sends to this window (`OK`, `MEDIA_NEXT`, a remote's own
+     * code) is captured even when nothing on the screen would focus it.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!capturingAiKey) return super.dispatchKeyEvent(event)
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            if (event.keyCode == AiHotkey.CANCEL) {
+                endAiKeyCapture()
+                toast(getString(R.string.ai_key_capture_cancelled))
+                return true
+            }
+            if (!AiHotkey.isAssignable(event.keyCode)) {
+                binding.tvAiKeyCapture.text =
+                    getString(R.string.ai_key_reserved, AiHotkey.label(event.keyCode))
+                return true
+            }
+            settings.aiKeyCode = event.keyCode
+            endAiKeyCapture()
+            refreshAiKeyLine()
+            toast(getString(R.string.ai_key_hotkey_saved, AiHotkey.label(event.keyCode)))
+            ObdLog.add("AI 호출 키 — ${AiHotkey.label(event.keyCode)} 지정")
+            return true
+        }
+        // Down-repeats and key-ups belong to the capture too, so they do not leak to the screen.
+        return true
     }
 
     private fun micGranted(): Boolean =

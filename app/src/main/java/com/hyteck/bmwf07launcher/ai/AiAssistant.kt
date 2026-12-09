@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import com.hyteck.bmwf07launcher.data.AppRepository
+import com.hyteck.bmwf07launcher.data.Settings
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -26,7 +28,13 @@ class AiAssistant(
      * v5.30 — the launcher's media card, the third opinion on whether music is playing before the
      * orb asks its question (see [AiMediaGate]). Null when there is no launcher screen.
      */
-    musicCard: () -> com.hyteck.bmwf07launcher.media.NowPlaying.Snapshot? = { null }
+    musicCard: () -> com.hyteck.bmwf07launcher.media.NowPlaying.Snapshot? = { null },
+    /**
+     * v5.32 — the launcher's own screens and map pane, so the assistant can change the screen and
+     * hand a destination to the navigation app. Null when there is no running launcher screen, and
+     * then the actions that need one answer "그건 지금 할 수 없어".
+     */
+    private val screens: AiActionExecutor.Screens? = null
 ) {
 
     private val appContext = context.applicationContext
@@ -37,6 +45,19 @@ class AiAssistant(
     private val recorder = AiRecorder(appContext)
     private val speaker = AiSpeaker(appContext)
     private val media = AiMediaGate(appContext, musicCard)
+
+    /**
+     * v5.32 — the Android half of the assistant's actions. Built once: it reads the settings (the
+     * navi app), the launcher's app list and the screens, all of which are already in this process.
+     */
+    private val actuator: AiActionExecutor? = screens?.let { sink ->
+        AiActionExecutor(
+            context = appContext,
+            settings = Settings(appContext),
+            repo = AppRepository(appContext),
+            screens = sink
+        )
+    }
 
     private val busy = AtomicBoolean(false)
 
@@ -64,7 +85,10 @@ class AiAssistant(
                     media = media,
                     carState = carState,
                     apiKey = key,
-                    log = { line -> com.hyteck.bmwf07launcher.obd.ObdLog.add(line) }
+                    log = { line -> com.hyteck.bmwf07launcher.obd.ObdLog.add(line) },
+                    actuator = actuator,
+                    screen = { screens?.currentScreen() },
+                    playing = { screens != null && media.isMusicPlaying() }
                 )
                 session.onPhase = { phase, text -> main.post { onPhase(phase, text) } }
                 val outcome = session.run()

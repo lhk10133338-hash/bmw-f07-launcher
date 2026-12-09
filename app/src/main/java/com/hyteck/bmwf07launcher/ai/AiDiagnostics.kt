@@ -53,9 +53,12 @@ object AiDiagnostics {
                         val ms = SystemClock.elapsedRealtime() - started
                         when (result) {
                             is Gemini.Answer.Text -> {
+                                // v5.32 — the reply is one JSON line (say + action); the report and
+                                // the TTS check want the sentence inside it.
+                                val said = AiAction.parse(result.text).say.ifBlank { result.text }
                                 report.append("연결 OK — ").append(result.model)
                                     .append(", ").append(ms).append("ms\n")
-                                    .append("대답: ").append(result.text).append('\n')
+                                    .append("대답: ").append(said).append('\n')
                                 ObdLog.add("AI 테스트 — 연결 OK (${result.model}, ${ms}ms)")
                             }
                             is Gemini.Answer.Failure -> {
@@ -73,7 +76,9 @@ object AiDiagnostics {
                     report.append("마이크: ").append(if (microphone) "허용됨" else "권한 없음 — 설정의 버튼으로 허용")
                         .append('\n')
 
-                    val text = (answer as? Gemini.Answer.Text)?.text ?: "비엠아 음성 테스트야. 잘 들려?"
+                    val text = (answer as? Gemini.Answer.Text)
+                        ?.let { AiAction.parse(it.text).say.ifBlank { it.text } }
+                        ?: "비엠아 음성 테스트야. 잘 들려?"
                     val latch = CountDownLatch(1)
                     var spoken = false
                     val delivered = runCatching {

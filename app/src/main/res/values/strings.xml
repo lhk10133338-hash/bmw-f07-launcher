@@ -120,6 +120,20 @@
     <string name="ai_mic">마이크 권한</string>
     <string name="ai_mic_granted">마이크 허용됨</string>
     <string name="ai_mic_needed">마이크 허용 필요</string>
+    <string name="ai_busy">아직 대답하는 중이야</string>
+    <string name="ai_key_assign">AI 호출 키 지정</string>
+    <string name="ai_key_reset">키 초기화</string>
+    <string name="ai_key_accessibility">접근성 설정</string>
+    <string name="ai_key_accessibility_failed">접근성 설정을 열지 못했어</string>
+    <string name="ai_key_accessibility_toast">BMW MN-Launcher 접근성 서비스를 켜면 다른 앱 위에서도 이 키로 불러</string>
+    <string name="ai_key_assigned">AI 호출 키: %1$s</string>
+    <string name="ai_key_assigned_none">AI 호출 키: 미지정</string>
+    <string name="ai_key_capture_wait">지금 부르고 싶은 버튼을 눌러 주세요 — BACK 은 취소</string>
+    <string name="ai_key_capture_cancelled">키 지정을 취소했어</string>
+    <string name="ai_key_reserved">%1$s 는 원래 기능이 있어 지정할 수 없어 — 다른 버튼을 눌러 주세요</string>
+    <string name="ai_key_hotkey_saved">AI 호출 키를 %1$s 로 지정했어</string>
+    <string name="ai_key_hotkey_cleared">AI 호출 키를 해제했어</string>
+    <string name="ai_key_hotkey_hint">런처 화면에서는 이 키를 누르면 바로 비엠아가 듣고, 내비·음악 같은 다른 앱 화면에서는 접근성 서비스가 켜져 있을 때 같은 키로 불러옵니다. 볼륨·전원·홈·뒤로·통화 키는 지정할 수 없어요. 핸들 음성 버튼이 Voice Command 를 보내면 그대로 받습니다.</string>
     <string name="ai_wake_switch">호출어 "비엠아" — 다음 버전</string>
     <string name="ai_hint">홈 화면 오른쪽 아래 오브나 차량 정보 카드를 누르면 5초 안에 말한 질문을 듣고, 차량 센서값과 함께 제미나이에 보내 짧게 답합니다. 대답하는 동안 음악은 잠시 멈추고, 끝나면 아까 재생하던 곡만 다시 재생합니다. 마이크는 그 몇 초 동안만 켜집니다. 호출어 "비엠아" 상시 감지는 오프라인 음성 모델이 필요해 다음 단계로 미뤘습니다.</string>
 

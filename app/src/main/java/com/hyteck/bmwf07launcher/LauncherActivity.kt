@@ -40,8 +40,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import com.hyteck.bmwf07launcher.ai.AiActionExecutor
 import com.hyteck.bmwf07launcher.ai.AiAssistant
 import com.hyteck.bmwf07launcher.ai.AiCarState
+import com.hyteck.bmwf07launcher.ai.AiHotkey
+import com.hyteck.bmwf07launcher.ai.AiInvoke
+import com.hyteck.bmwf07launcher.ai.AiScreen
 import com.hyteck.bmwf07launcher.ai.AiSession
 import com.hyteck.bmwf07launcher.ai.AiKey
 import com.hyteck.bmwf07launcher.data.AppInfo
@@ -391,6 +395,72 @@ class LauncherActivity : ScaledActivity() {
 
     private var aiAssistant: AiAssistant? = null
 
+    /**
+     * v5.32 (2026-12-09) — the button the driver assigned to call "비엠아".
+     *
+     * Read once per resume instead of on every key: `dispatchKeyEvent` sees every press of every
+     * button on the unit, and a `SharedPreferences` read there would be a disk lookup in the key
+     * path. [AiHotkey.NONE] means no button, which is the state of an installation that never
+     * opened the setting.
+     */
+    @Volatile
+    private var aiHotkey: Int = AiHotkey.NONE
+
+    /**
+     * v5.32 — the launcher's half of the assistant's actions ([AiActionExecutor.Screens]).
+     *
+     * It is a field rather than a block inside `setupModeScreens` because [AiAssistant] is built
+     * there and takes it; every method hops to this activity's own thread, since a turn runs on
+     * `MN-AI` and `setMode`/`startActivity` belong to the main one.
+     */
+    private val aiScreens = object : AiActionExecutor.Screens {
+
+        override fun switchMode(screen: AiScreen): Boolean {
+            if (isFinishing || isDestroyed) return false
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                when (screen) {
+                    AiScreen.HOME -> setMode(LauncherMode.IDRIVE_HOME)
+                    AiScreen.SPORT -> setMode(LauncherMode.SPORT)
+                    AiScreen.SPLIT -> setMode(LauncherMode.SPLIT)
+                    AiScreen.SETTINGS -> openSettings()
+                }
+            }
+            return true
+        }
+
+        override fun openNavigation(intent: Intent, label: String): Boolean {
+            if (isFinishing || isDestroyed) return false
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                // One Naver Map only: the home screen's copy is released before the app is brought
+                // forward with the destination (the same rule as [openNaverFullScreen]).
+                mapDisplay?.stop()
+                if (::binding.isInitialized) {
+                    binding.homeLayer.setMapLive(false)
+                    binding.homeLayer.setMapNote(getString(R.string.map_loading))
+                }
+                try {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                    ObdLog.add("AI 내비 — $label 앞으로")
+                } catch (t: Throwable) {
+                    ObdLog.add("AI 내비 — $label 실행 실패 (${t.javaClass.simpleName})")
+                    toast("$label — ${t.javaClass.simpleName}")
+                    // The map pane was released for a start that did not happen: bring it back.
+                    handler.postDelayed({ startHomeMap() }, MAP_RETRY_DELAY_MS)
+                }
+            }
+            return true
+        }
+
+        override fun currentScreen(): String = when (mode) {
+            LauncherMode.SPLIT -> "분할"
+            LauncherMode.SPORT -> "계기판"
+            LauncherMode.IDRIVE_HOME -> "홈"
+        }
+    }
+
     /** The microphone prompt, for the first call on a fresh install (the standard build). */
     private val micPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -411,7 +481,11 @@ class LauncherActivity : ScaledActivity() {
      * v5.0: the screen the launcher is showing right now — the v4.21 split, the iDrive 8.5 home or
      * the M Sport cluster. [Settings.startMode] chooses which one it opens with; the rail and the
      * dock's `iD`/`M` buttons change it while running.
+     *
+     * v5.32 — `@Volatile`: the assistant's worker thread reads it for the prompt ("지금 화면: 홈")
+     * and for `switch_mode`, while the main thread changes it.
      */
+    @Volatile
     private var mode: LauncherMode = LauncherMode.IDRIVE_HOME
 
     /** The live Naver Map on the home screen; null until the home screen first comes up. */
@@ -518,6 +592,7 @@ class LauncherActivity : ScaledActivity() {
         }
 
         settings = Settings(this)
+        aiHotkey = settings.aiKeyCode
         applyTheme()
         repo = AppRepository(this)
         apps = repo.apps
@@ -674,7 +749,10 @@ class LauncherActivity : ScaledActivity() {
             onLevel = { level -> binding.homeLayer.setAiLevel(level) },
             // v5.30 — the media card is the third witness to "is the music playing" (the session
             // list and `isMusicActive` can both be blind on this unit), so the gate is given it.
-            musicCard = { nowPlaying?.current() }
+            musicCard = { nowPlaying?.current() },
+            // v5.32 — the assistant's hands: the screens, the settings screen and the map pane it
+            // has to release before a navigation app is handed a destination.
+            screens = aiScreens
         )
         home.onAiTap = { startAiTurn() }
         // A finger on the orb itself is the same entry as a finger on the telemetry card.
@@ -1913,6 +1991,44 @@ class LauncherActivity : ScaledActivity() {
             if (settings.dockAutoHide) scheduleDockHide()
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    /**
+     * v5.32 (2026-12-09) — the assigned button, wherever this screen is.
+     *
+     * The key arrives here before any view sees it, which is what makes it work on all three
+     * screens (the orb lives on the home screen only) and on top of the dock, a pane menu or the
+     * settings sheet's parent. Only the first `ACTION_DOWN` counts ([AiHotkey.triggers]), so a held
+     * button does not start a second turn, and the event is consumed: nothing else on the unit gets
+     * the key the driver gave to the assistant.
+     *
+     * While another app is in front the accessibility service does the same job and starts this
+     * activity ([com.hyteck.bmwf07launcher.service.LauncherAccessibilityService.onKeyEvent]); it
+     * stays out of the way while this screen is visible ([isVisible]).
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (AiHotkey.triggers(event, aiHotkey)) {
+            ObdLog.add("AI 호출 키 — ${AiHotkey.label(aiHotkey)}")
+            triggerAiAssistant()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    /**
+     * Starts one turn from anywhere in the launcher — the orb, the telemetry card, the assigned key
+     * or the voice-command intent.
+     *
+     * A turn that is already running is left alone with one sentence instead of a second recording:
+     * a driver pressing the button twice must not talk into two microphones.
+     */
+    private fun triggerAiAssistant() {
+        if (isFinishing || isDestroyed) return
+        if (aiAssistant?.isBusy() == true) {
+            toast(getString(R.string.ai_busy))
+            return
+        }
+        startAiTurn()
     }
 
     // ------------------------------------------------------------------- top HUD
@@ -3325,6 +3441,25 @@ class LauncherActivity : ScaledActivity() {
         updateEmptyStates()
     }
     private fun handleIntent(intent: Intent?): Boolean {
+        // v5.32 — the assigned key reached us while another app was in front: the accessibility
+        // service started this activity, and the turn begins once the screen is really up (the
+        // surface, the audio focus and the microphone prompt all need a resumed activity).
+        if (intent?.getBooleanExtra(AiInvoke.EXTRA_AI_INVOKE, false) == true) {
+            intent.removeExtra(AiInvoke.EXTRA_AI_INVOKE)
+            handler.postDelayed({
+                if (!isFinishing && !isDestroyed) triggerAiAssistant()
+            }, AI_INVOKE_DELAY_MS)
+            return true
+        }
+        // v5.32 — a voice key the unit sends as an intent (핸들 음성 버튼, 리모컨): the launcher is
+        // the app it chose, so the same turn starts here.
+        if (intent != null && intent.action in VOICE_ACTIONS) {
+            ObdLog.add("AI 호출 — 음성 인텐트 (${intent.action})")
+            handler.postDelayed({
+                if (!isFinishing && !isDestroyed) triggerAiAssistant()
+            }, AI_INVOKE_DELAY_MS)
+            return true
+        }
         val pkg = intent?.getStringExtra(EXTRA_PACKAGE) ?: return false
         val side = if (intent.getStringExtra(EXTRA_SIDE) == "right") Side.RIGHT else Side.LEFT
         val coldStart = !sessionStarted
@@ -3413,6 +3548,9 @@ class LauncherActivity : ScaledActivity() {
 
     override fun onResume() {
         super.onResume()
+        visible = true
+        // v5.32 — a button assigned in the settings screen takes effect on the way back.
+        if (::settings.isInitialized) aiHotkey = settings.aiKeyCode
         lastResumeAt = SystemClock.elapsedRealtime()
         applyImmersive()
         // v4.13: coming back from the drawer, the settings screen or another window (the reverse
@@ -3544,6 +3682,7 @@ class LauncherActivity : ScaledActivity() {
 
     override fun onPause() {
         super.onPause()
+        visible = false
         closePanePanels()
         handler.removeCallbacks(restoreRunnable)
     }
@@ -3777,6 +3916,33 @@ class LauncherActivity : ScaledActivity() {
         const val EXTRA_PACKAGE = "extra_package"
         const val EXTRA_SIDE = "extra_side"
         private const val TAG = "MNLauncher"
+
+        /**
+         * v5.32 — true while this screen is in front.
+         *
+         * The accessibility service reads it: while the launcher is visible its own
+         * [dispatchKeyEvent] handles the assigned key, and a second handling from the service would
+         * be a second turn.
+         */
+        @Volatile
+        private var visible = false
+
+        fun isVisible(): Boolean = visible
+
+        /** v5.32 — a key that starts the assistant while the launcher comes back from another app. */
+        private const val AI_INVOKE_DELAY_MS = 420L
+
+        /** v5.32 — enough for the home screen's map pane to come back after a failed navi start. */
+        private const val MAP_RETRY_DELAY_MS = 600L
+
+        /**
+         * v5.32 — the voice intents a unit's own voice key sends when the launcher is the app it
+         * hands them to (see the manifest's filters on this activity).
+         */
+        private val VOICE_ACTIONS = setOf(
+            "android.intent.action.VOICE_COMMAND",
+            "android.speech.action.VOICE_SEARCH_HANDS_FREE"
+        )
 
         /** v4.13: token of "a menu is in front of the user" — the top HUD hides its clock for it. */
         private const val HUD_MENU = "menu"

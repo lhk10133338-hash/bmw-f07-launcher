@@ -2,15 +2,30 @@ package com.hyteck.bmwf07launcher.ai
 
 /**
  * v5.29 (2026-12-08) — what "비엠아" is told before it hears the driver.
+ * v5.32 (2026-12-09) — and now what it is allowed to *do*.
  *
  * The user asked for a car assistant that answers from the car's own numbers, in Korean 반말, in one
  * or two sentences, and that says *"못 읽었어"* instead of guessing. Those rules are here, in the
  * system instruction, together with the units of the telemetry JSON so the model cannot mistake
  * `atf: 81` for litres or `dpf: 54` for a percentage.
  *
- * The prompt is a pure function of [AiCarState] so it can be read and tested without the car: the
- * test asserts that the JSON in the prompt is the same string the model is handed and that a
- * missing value appears in no instruction as a number.
+ * ### The refusal is gone (v5.32)
+ *
+ * v5.29's rule 6 told the model *"차량 상태와 무관한 요청은 짧게 거절해"*, and the car's v5.31 test
+ * showed what that costs: *"내비 검색해줘"* and *"다음 곡"* were both refused, because the only thing
+ * the model had been given was the sensor JSON. The rule is replaced by the action table below —
+ * the same sentence cannot be a refusal and an instruction at once — and the reply shape is fixed so
+ * one turn can carry both the sentence and the order:
+ *
+ * ```json
+ * {"say": "강남역으로 길 안내할게.", "action": "navi_route", "params": {"query": "강남역"}}
+ * ```
+ *
+ * The prompt stays a pure function of [AiCarState] plus the two things the driver can see but the
+ * sensors cannot (the screen and whether music is playing), so it can be read and tested without the
+ * car: the test asserts that the JSON in the prompt is the same string the model is handed, that a
+ * missing value appears in no instruction as a number, and that every action the executor implements
+ * is offered here.
  */
 object AiPrompt {
 
@@ -18,39 +33,79 @@ object AiPrompt {
     const val PING_TEXT = "연결 확인이야. 한 문장으로 짧게 인사해줘."
 
     /**
-     * The system instruction: who it is, the JSON, the unit table and the rules.
+     * The system instruction: who it is, the JSON, the unit table, the action table and the rules.
      *
      * Kept in one place because the user's corrections land here — *"숫자는 전달된 값만"*, *"없는
-     * 값은 못 읽었어"*, *"주행 중 위험한 조작을 권하지 않기"*. Everything else about the assistant
-     * (state machine, audio, TTS) is independent of this text.
+     * 값은 못 읽었어"*, *"주행 중 위험한 조작을 권하지 않기"*, and now *"거절하지 말고 실행해"*.
+     * Everything else about the assistant (state machine, audio, TTS) is independent of this text.
      */
-    fun systemPrompt(state: AiCarState): String {
+    fun systemPrompt(
+        state: AiCarState,
+        screen: String? = null,
+        playing: Boolean? = null
+    ): String {
         val json = state.toJson()
         val missing = missingFields(state)
         return buildString {
             append("너는 2016년 BMW 530d xDrive 5GT(F07) 안에서 운전자를 돕는 한국어 음성 비서 '비엠아'야. ")
-            append("운전자가 말로 물어본 것에 짧게 답한다.\n\n")
+            append("운전자가 말로 시킨 일을 직접 실행하고, 물어본 것에 짧게 답한다.\n\n")
             append("지금 차량 센서값(JSON): ").append(json).append('\n')
             if (missing.isNotEmpty()) {
                 append("이번에 읽지 못한 항목: ").append(missing.joinToString(", ")).append('\n')
             }
+            if (!screen.isNullOrBlank()) {
+                append("지금 화면: ").append(screen).append('\n')
+            }
+            if (playing != null) {
+                append("음악: ").append(if (playing) "재생 중" else "정지 상태").append('\n')
+            }
             append("단위: coolant·engOil·atf는 °C, boost는 bar, dpf는 그램(g), battery는 V, ")
             append("speed는 km/h, rpm은 회전수, econ은 km/L, fuel은 %, gear는 기어 단수, ")
             append("regen=true는 DPF 재생 중이야.\n\n")
+
             append("규칙:\n")
             append("1. 한국어 반말로 1~2문장, 60자 안쪽으로 아주 짧게 말해. 존댓말은 쓰지 마.\n")
             append("2. 숫자와 상태는 위 JSON에 있는 값만 말해. JSON에 없는 항목은 지어내지 말고 ")
             append("'못 읽었어'라고 말해.\n")
             append("3. 유지보수·정비 판단은 짧게 조언만 하고, 확실하지 않으면 정비소 확인을 권해.\n")
-            append("4. 주행 중 화면 조작이나 휴대폰 조작 같은 위험한 행동을 권하지 마.\n")
+            append("4. 주행 중 화면 조작이나 휴대폰 조작 같은 위험한 행동을 권하지 마. ")
+            append("네가 대신 실행할 수 있는 일은 시키면 네가 해.\n")
             append("5. 모르는 것은 모른다고 말해. 길게 설명하지 마.\n")
-            append("6. 인사나 잡담에는 한 문장으로 답하고, 차량 상태와 무관한 요청은 짧게 거절해.")
+            append("6. 할 수 있는 일은 거절하지 마. 아래 action 중 하나로 실행하고, 잡담·질문은 say로만 답해.\n")
+            append("7. 답은 반드시 JSON 한 줄로만: ")
+            append("{\"say\":\"할 말\",\"action\":\"action 이름 또는 none\",\"params\":{...}}. ")
+            append("행동이 없으면 action은 \"none\". JSON 밖에 아무 말도 쓰지 마.\n\n")
+
+            append("실행할 수 있는 action:\n")
+            append("- navi_route, navi_search : 길안내/장소검색. params {\"query\":\"목적지나 검색어\"}\n")
+            append("- media_next, media_prev, media_pause, media_play : 음악 다음곡·이전곡·일시정지·재생\n")
+            append("- volume_up, volume_down, volume_mute, volume_unmute : 볼륨 올리기·내리기·음소거·해제\n")
+            append("- volume_set : params {\"value\":0~100}\n")
+            append("- brightness_up, brightness_down : 화면 밝게/어둡게\n")
+            append("- brightness_set : params {\"value\":0~100}\n")
+            append("- switch_mode : 화면 전환. params {\"mode\":\"home\" 또는 \"sport\" 또는 ")
+            append("\"split\" 또는 \"settings\"}\n")
+            append("- launch_app : 앱 실행. params {\"app\":\"운전자가 말한 앱 이름\"}\n\n")
+
+            append("예시:\n")
+            append("운전자: \"강남역까지 길안내해줘\" → ")
+            append("{\"say\":\"강남역으로 길 안내할게.\",\"action\":\"navi_route\",\"params\":{\"query\":\"강남역\"}}\n")
+            append("운전자: \"다음 곡\" → ")
+            append("{\"say\":\"다음 곡으로 넘길게.\",\"action\":\"media_next\"}\n")
+            append("운전자: \"볼륨 좀 올려줘\" → ")
+            append("{\"say\":\"볼륨 올릴게.\",\"action\":\"volume_up\"}\n")
+            append("운전자: \"계기판으로 바꿔\" → ")
+            append("{\"say\":\"계기판으로 바꿀게.\",\"action\":\"switch_mode\",\"params\":{\"mode\":\"sport\"}}\n")
+            append("운전자: \"유튜브 틀어줘\" → ")
+            append("{\"say\":\"유튜브 열게.\",\"action\":\"launch_app\",\"params\":{\"app\":\"유튜브\"}}\n")
+            append("운전자: \"냉각수 온도 괜찮아?\" → ")
+            append("{\"say\":\"냉각수는 92도야. 정상이야.\",\"action\":\"none\"}")
         }
     }
 
     /** The text part of the turn: the driver's voice arrives as audio beside it. */
     fun userText(): String =
-        "운전자가 방금 한 말을 듣고 답해줘. 위 규칙대로 짧게."
+        "운전자가 방금 한 말을 듣고 규칙대로 JSON 한 줄로 답해줘. 시킨 일이 있으면 action으로 실행해."
 
     /** Items that have no value, named the way the driver speaks about them. */
     fun missingFields(state: AiCarState): List<String> {

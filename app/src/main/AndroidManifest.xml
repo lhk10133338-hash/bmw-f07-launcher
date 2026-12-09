@@ -27,6 +27,34 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!--
+      v5.32 (2026-12-09) — the AI's hands, as far as the platform allows them.
+
+        · WRITE_SETTINGS        — 화면 밝기 (`Settings.System.SCREEN_BRIGHTNESS`) from a voice
+                                  command (ai/AiActionExecutor.kt). On the platform-signed SystemUID
+                                  build the app-op is granted at install; an ordinary installation
+                                  still needs the driver to allow it once in the system screen.
+        · WRITE_SECURE_SETTINGS — signature permission, held by the SystemUID build: the fallback
+                                  for a firmware whose brightness lives in a secure setting.
+        · START_ANY_ACTIVITY    — signature permission: an action that opens an app ("유튜브 열어")
+                                  starts an activity from the assistant's own worker thread, i.e.
+                                  not from a user gesture.
+        · MODIFY_AUDIO_SETTINGS is already declared above; QUERY_ALL_PACKAGES is declared below and
+          is what lets the app-name match see every installed app.
+
+      Nothing here spends money, deletes data or reaches another person; the actions are the
+      launcher's own screens, the unit's volume and brightness, and the apps the driver already has.
+    -->
+    <uses-permission
+        android:name="android.permission.WRITE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.START_ANY_ACTIVITY"
+        tools:ignore="ProtectedPermissions" />
+
+    <!--
       v4.9: the auto-play chain waits for a data connection before it sends the media key
       (ConnectivityManager.activeNetwork / getNetworkCapabilities).
     -->
@@ -191,6 +219,19 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <!--
+              v5.32 — a wheel/remote voice button that the unit sends as an intent. When the
+              launcher is the app the driver picked for it, the same turn starts here
+              (LauncherActivity.handleIntent → triggerAiAssistant).
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VOICE_COMMAND" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.speech.action.VOICE_SEARCH_HANDS_FREE" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
