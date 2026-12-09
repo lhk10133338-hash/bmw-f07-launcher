@@ -36,7 +36,12 @@ class AiSession(
     private val media: Media,
     val carState: () -> AiCarState,
     private val precheck: String? = null,
-    private val log: (String) -> Unit = {}
+    private val log: (String) -> Unit = {},
+    /**
+     * v5.31 — how long one sentence is waited for. A member so a test can prove that a speaker
+     * which never answers still ends the turn (and releases the music) without waiting 40 s.
+     */
+    private val speakTimeoutMs: Long = SPEAK_TIMEOUT_MS
 ) {
 
     enum class Phase { IDLE, LISTENING, THINKING, SPEAKING }
@@ -168,8 +173,8 @@ class AiSession(
             true
         } ?: false
         if (!delivered) return false
-        if (!latch.await(SPEAK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-            log("TTS 응답 없음 — ${SPEAK_TIMEOUT_MS / 1000}초 뒤 넘어감")
+        if (!latch.await(speakTimeoutMs, TimeUnit.MILLISECONDS)) {
+            log("TTS 응답 없음 — ${speakTimeoutMs / 1000}초 뒤 넘어감")
             return false
         }
         return ok

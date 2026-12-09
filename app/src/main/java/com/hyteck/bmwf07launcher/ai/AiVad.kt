@@ -2,6 +2,16 @@ package com.hyteck.bmwf07launcher.ai
 
 /**
  * v5.29 (2026-12-08) — when the recording stops. v5.30 (2026-12-09): the clock, not the frame count.
+ * v5.31 (2026-12-09): a lower bar for the second question, and a floor that may still fall.
+ *
+ * ### v5.31 — the bar the second question has to clear
+ *
+ * The car's report is *"처음 1회만 알아듣고 그 다음부터는 계속 똑같이 안 들리는 것 같아"*. One of the two
+ * reasons is here: the threshold was set for the first question's microphone. `minRms` 500 → 260,
+ * `floorFactor` 2.4 → 1.8, `maxFloorRms` 3,000 → 2,200, and the learned floor is no longer frozen
+ * once its window closes — a quieter frame that arrives later lowers it, so the TTS tail or the
+ * music's last note that landed in the first 300 ms cannot set the bar above the driver's voice.
+ * The other reason is the microphone itself, which is `AiRecorder`'s v5.31 fallback.
  *
  * The design's rule is *"최대 5초, 무음 1.2초면 조기 종료"*: the driver's question is one breath long,
  * so waiting the full five seconds for every question makes the orb feel slow. This is an energy
@@ -50,10 +60,22 @@ class AiVad(
     val silenceMs: Int = 1_200,
     /** How long the floor is learned before the threshold is trusted (300 ms). */
     private val floorMs: Int = 300,
-    /** Below this RMS (of a 16-bit signal) nothing is ever speech. */
-    private val minRms: Double = 500.0,
-    /** How far above the learned floor speech has to stand. */
-    private val floorFactor: Double = 2.4,
+    /**
+     * Below this RMS (of a 16-bit signal) nothing is ever speech.
+     *
+     * v5.31 — 500 → 260. The car's second question was answered with "음성 없음" while the first
+     * one was heard: the HAL reopens the microphone with less gain, and a voice that cleared 500 at
+     * turn one sat under it at turn two. 260 is still above a fan at idle and far above the digit
+     * noise of a quiet cabin.
+     */
+    private val minRms: Double = 260.0,
+    /**
+     * How far above the learned floor speech has to stand.
+     *
+     * v5.31 — 2.4 → 1.8, for the same second turn: with a floor learned at 600 the old factor put
+     * the bar at 1,440 and a normal speaking voice under it.
+     */
+    private val floorFactor: Double = 1.8,
     /** v5.30 — the microphone's own start pop, ignored for judgement and for the floor. */
     private val warmupMs: Int = 250,
     /** v5.30 — the recording lives at least this long after the driver was first heard. */
@@ -67,8 +89,11 @@ class AiVad(
      * window; without a ceiling a noisy window would put the bar above the driver's own voice and
      * the recording would end as "음성 없음" instead of the v5.29 "0.1초". A voice above this still
      * counts as speech, and the log line after the recording shows the floor it happened with.
+     *
+     * v5.31 — 3,000 → 2,200: the ceiling is itself the highest bar the floor can set, and 3,000
+     * was above a normal speaking voice on this unit when the cabin was loud.
      */
-    private val maxFloorRms: Double = 3_000.0
+    private val maxFloorRms: Double = 2_200.0
 ) {
 
     /** What the caller does after one frame. */
@@ -142,6 +167,12 @@ class AiVad(
             floor = if (floorCount == 0) rms else minOf(floor, rms)
             floorCount++
             if (floorCount * frameMs >= floorMs) floorReady = true
+        } else if (rms < floor) {
+            // v5.31 — the floor may still fall after its window has closed. The 300 ms it is
+            // learned in can hold the tail of the TTS that just finished or the last note of the
+            // music that was paused, and a floor fixed over that is a bar the driver's own voice
+            // then has to clear. A quieter frame later is the cabin's real floor, so it wins.
+            floor = rms
         }
 
         val threshold = maxOf(minRms, minOf(floor * floorFactor, maxFloorRms))

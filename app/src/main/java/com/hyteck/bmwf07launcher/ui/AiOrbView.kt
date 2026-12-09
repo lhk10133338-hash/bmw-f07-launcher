@@ -13,6 +13,7 @@ import android.util.AttributeSet
 import android.view.View
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.pow
 import kotlin.math.sin
 
 /**
@@ -40,6 +41,31 @@ import kotlin.math.sin
  *
  * There is no Korean text in the orb, by the user's instruction: a state is told by light, shape
  * and motion alone. IDLE breathes, THINKING sweeps a radar, SPEAKING throws a ring of voice bars.
+ *
+ * ### v5.31 — the aura
+ *
+ * The driver's approved style sheet is `downloads/BMW-MN-Launcher_AI_Aura_Clean.gif`: a clean ring
+ * at rest, and while the orb works, a wide soft aura behind it that brightens and dims as slowly as
+ * breathing. Two of his sentences are the specification — *"반짝이는 빼자"* (no sparkles, no stars,
+ * no glitter) and *"평상시에는 그냥 가만히 있다가 동작할 때만 … 서서히 뒤에 아우라가 살짝 천천히
+ * 깜빡깜빡이는"* (still at rest; only while working, a slow blink behind it).
+ *
+ *  - **IDLE** — no aura at all and no blink: one still halo at `0.14` alpha, the rim, the core and
+ *    the slow 20 s arc. The halo may vary by 4 %, no more.
+ *  - **LISTENING / THINKING / SPEAKING** — the halo is replaced by three layers: the baked base
+ *    glow, a far aura that reaches the edge of the box, and a near aura that clings to the ring,
+ *    plus a soft bloom on the rim itself. Their alpha follows one slow breath, 0.38 Hz (a 2.6 s
+ *    period), `0.25 + 0.75 · pulse^1.35`, so the light is off most of the cycle and swells gently
+ *    rather than pulsing at the frame rate.
+ *
+ * The four state drawings below are untouched: a listening orb still walks its rings inward, a
+ * thinking one still sweeps its radar, a speaking one still throws its bars outward.
+ *
+ * ### Nothing new is drawn per frame
+ *
+ * The two aura layers are radial gradients baked into bitmaps once (like [glow]); a frame only
+ * sets an alpha, a rectangle and a few stroke colours on the paints it already had. No
+ * `BlurMaskFilter`, no `RenderEffect`, no allocation — the v5.14 rule still holds.
  */
 class AiOrbView @JvmOverloads constructor(
     context: Context,
@@ -96,6 +122,12 @@ class AiOrbView @JvmOverloads constructor(
 
     /** The soft halo around the orb, built once (white light, tinted at draw time). */
     private val glow: Bitmap = buildGlow()
+
+    /** v5.31 — the wide aura: light that reaches the edge of the box, brightest at the ring. */
+    private val auraFar: Bitmap = buildAura(far = true)
+
+    /** v5.31 — the near aura: the light that clings to the rim. */
+    private val auraNear: Bitmap = buildAura(far = false)
 
     /** The core's light, built once: bright at the centre, out by its rim. */
     private val core: Bitmap = buildCore()
@@ -206,17 +238,17 @@ class AiOrbView @JvmOverloads constructor(
         val t = ((SystemClock.elapsedRealtime() - startedAt) / 1000f).coerceAtLeast(0f)
         val breath = 0.55f + 0.45f * (0.5f + 0.5f * sin(2f * PI.toFloat() * 0.55f * t))
 
-        // 1. the halo — the map stays visible under it, so the alpha is kept low
-        val halo = when (state) {
-            State.IDLE -> 0.17f
-            State.LISTENING -> 0.26f
-            State.THINKING -> 0.24f
-            State.SPEAKING -> 0.24f
-        } * (0.85f + 0.15f * breath)
-        bitmapPaint.alpha = (halo * 255f).toInt().coerceIn(0, 255)
-        box.set(0f, 0f, SIZE, SIZE)
-        canvas.drawBitmap(glow, null, box, bitmapPaint)
-        bitmapPaint.alpha = 255
+        // 1. the light behind the orb
+        //    v5.31 — at rest it is one still halo (0.14, ±4 %); while the orb works the aura takes
+        //    its place and the breath is the slow one from the approved GIF.
+        if (state == State.IDLE) {
+            bitmapPaint.alpha = (IDLE_HALO * (0.96f + 0.04f * breath) * 255f).toInt().coerceIn(0, 255)
+            box.set(0f, 0f, SIZE, SIZE)
+            canvas.drawBitmap(glow, null, box, bitmapPaint)
+            bitmapPaint.alpha = 255
+        } else {
+            drawAura(canvas, t, auraRingRadius())
+        }
 
         // 2. the glass disc
         canvas.drawBitmap(glass, null, disc, bitmapPaint)
@@ -230,6 +262,66 @@ class AiOrbView @JvmOverloads constructor(
         }
 
         canvas.restore()
+    }
+
+    /** The radius each working state's own ring is drawn at — the aura's bloom goes around it. */
+    private fun auraRingRadius(): Float = when (state) {
+        State.IDLE -> radius
+        State.LISTENING -> radius
+        State.THINKING -> radius * 0.86f
+        State.SPEAKING -> radius * 1.02f
+    }
+
+    /**
+     * v5.31 — the breathing aura, drawn behind the ring while the orb works.
+     *
+     * Three layers, all baked or stroked (nothing allocated here):
+     *
+     *  1. the base glow at pulse-driven alpha — the same bitmap IDLE uses, so the light under the
+     *     disc is continuous from rest to work;
+     *  2. the far aura — a radial gradient reaching the box's edge, dim at the centre line so the
+     *     ring is what the eye finds first;
+     *  3. the near aura — a tighter gradient whose brightest band sits on the ring, drawn with a
+     *     floor of [AURA_NEAR_MIN] so the rim never goes out even at the bottom of the breath.
+     *
+     * The breath is 0.38 Hz (2.6 s): the driver's *"천천히 깜빡깜빡"*. Its curve
+     * `0.25 + 0.75 · pulse^1.35` spends most of the cycle low and swells slowly, which is what makes
+     * it read as light breathing rather than a beacon.
+     */
+    private fun drawAura(canvas: Canvas, t: Float, ring: Float) {
+        val pulse = auraPulse(t)
+
+        bitmapPaint.alpha = (AURA_BASE_ALPHA * (0.55f + 0.45f * pulse) * 255f)
+            .toInt().coerceIn(0, 255)
+        box.set(0f, 0f, SIZE, SIZE)
+        canvas.drawBitmap(glow, null, box, bitmapPaint)
+
+        bitmapPaint.alpha = (AURA_FAR_ALPHA * pulse * 255f).toInt().coerceIn(0, 255)
+        canvas.drawBitmap(auraFar, null, box, bitmapPaint)
+
+        val near = AURA_NEAR_MIN + (1f - AURA_NEAR_MIN) * pulse
+        bitmapPaint.alpha = (AURA_NEAR_ALPHA * near * 255f).toInt().coerceIn(0, 255)
+        canvas.drawBitmap(auraNear, null, box, bitmapPaint)
+        bitmapPaint.alpha = 255
+
+        // The rim's own bloom: three wide, faint strokes on the state's ring radius, breathing with
+        // the aura. The crisp line is still drawn by the state's `rim()` afterwards.
+        val glow = 0.30f + 0.70f * pulse
+        stroke.color = (((0.07f * glow * 255f).toInt()) shl 24) or 0x9BE9FF
+        stroke.strokeWidth = 22f
+        canvas.drawCircle(cx, cy, ring, stroke)
+        stroke.color = (((0.12f * glow * 255f).toInt()) shl 24) or 0x9BE9FF
+        stroke.strokeWidth = 12f
+        canvas.drawCircle(cx, cy, ring, stroke)
+        stroke.color = (((0.20f * glow * 255f).toInt()) shl 24) or 0x9BE9FF
+        stroke.strokeWidth = 5f
+        canvas.drawCircle(cx, cy, ring, stroke)
+    }
+
+    /** `0.25 + 0.75 · pulse^1.35` — one slow breath of the aura, 0.38 Hz. */
+    private fun auraPulse(t: Float): Float {
+        val wave = 0.5f + 0.5f * sin(2f * PI.toFloat() * AURA_HZ * t)
+        return 0.25f + 0.75f * wave.coerceIn(0f, 1f).pow(1.35f)
     }
 
     /** One line per failure kind, so a repeating fault does not flood the log. */
@@ -502,6 +594,40 @@ class AiOrbView @JvmOverloads constructor(
         return bitmap
     }
 
+    /**
+     * v5.31 — one aura layer, baked once at 256 px.
+     *
+     * The ring sits at 58 of the box's 84 px radius (0.69), so the gradient's bright band is put
+     * there: [far] keeps a little light out to the edge of the box, [near] is the band that hugs
+     * the rim and fades quickly. Both are transparent in the middle — the glass disc is drawn over
+     * that part anyway, and a centre-weighted gradient would light the map under the disc's rim.
+     */
+    private fun buildAura(far: Boolean): Bitmap {
+        val size = 256
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.shader = if (far) {
+            RadialGradient(
+                size / 2f, size / 2f, size / 2f,
+                intArrayOf(
+                    0x009BE9FF, 0x1A9BE9FF, 0x4D9BE9FF, 0x269BE9FF, 0x0A9BE9FF, 0x009BE9FF
+                ),
+                floatArrayOf(0f, 0.30f, 0.66f, 0.82f, 0.94f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        } else {
+            RadialGradient(
+                size / 2f, size / 2f, size / 2f,
+                intArrayOf(0x009BE9FF, 0x009BE9FF, 0x669BE9FF, 0x2E9BE9FF, 0x009BE9FF),
+                floatArrayOf(0f, 0.45f, 0.69f, 0.84f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+        return bitmap
+    }
+
     private fun buildGlass(): Bitmap {
         val size = 256
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -517,5 +643,23 @@ class AiOrbView @JvmOverloads constructor(
 
     private companion object {
         const val SIZE = 168f
+
+        /** v5.31 — the still halo at rest: "평상시에는 그냥 가만히". */
+        const val IDLE_HALO = 0.14f
+
+        /** v5.31 — one aura breath every 2.6 s. */
+        const val AURA_HZ = 0.38f
+
+        /** v5.31 — the base glow under the aura, at the top of the breath. */
+        const val AURA_BASE_ALPHA = 0.20f
+
+        /** v5.31 — the far layer at the top of the breath: wide, and faint by design. */
+        const val AURA_FAR_ALPHA = 0.55f
+
+        /** v5.31 — the near layer at the top of the breath. */
+        const val AURA_NEAR_ALPHA = 0.60f
+
+        /** v5.31 — how much of the near layer stays at the bottom of the breath. */
+        const val AURA_NEAR_MIN = 0.45f
     }
 }

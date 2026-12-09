@@ -204,6 +204,56 @@ class AiAudioTest {
         assertTrue(last.speechHeard)
     }
 
+    // --------------------------------------------- v5.31 the second-turn bar
+
+    /**
+     * v5.31 — the driver's *"처음 1회만 알아듣고 그 다음부터는 계속 똑같이 안 들리는 것 같아"*: a
+     * cabin floor of 600 and a voice at 1,200. The v5.30 bar (600 × 2.4 = 1,440) called that voice
+     * silence; the v5.31 bar (600 × 1.8 = 1,080) hears it.
+     */
+    @Test
+    fun aQuietVoiceOverTheCabinIsHeardOnTheSecondTurn() {
+        val vad = AiVad()
+        for (at in 0L..280L step 20L) vad.feed(600.0, at)
+        assertEquals("the cabin's floor", 600.0, vad.floor, 0.001)
+
+        var heard = false
+        for (at in 300L..360L step 20L) {
+            val step = vad.feed(1_200.0, at)
+            heard = heard || step.speechHeard
+        }
+        assertTrue("1,200은 새 기준 1,080을 넘는다", heard)
+        assertEquals(1_200.0, vad.peak, 0.001)
+    }
+
+    /**
+     * v5.31 — the floor is not frozen once its 300 ms window closes. The TTS tail or the music's
+     * last note lands there, and a fixed floor over it is a bar above the driver's own voice.
+     */
+    @Test
+    fun theFloorStillFallsWhenTheCabinGoesQuiet() {
+        val vad = AiVad()
+        for (at in 0L..280L step 20L) vad.feed(900.0, at)
+        assertEquals("learned over the tail", 900.0, vad.floor, 0.001)
+
+        vad.feed(120.0, 300L)
+        assertEquals("the quieter frame is the cabin now", 120.0, vad.floor, 0.001)
+
+        var step = vad.feed(700.0, 320L)
+        step = vad.feed(700.0, 340L)
+        assertTrue("a voice at 700 clears max(260, 120 × 1.8)", step.speechHeard)
+    }
+
+    /** v5.31 — the relaxed floor still has a bottom: a leak under 260 is never the driver. */
+    @Test
+    fun aFrameUnderTheMinimumIsStillNotSpeech() {
+        val vad = AiVad()
+        for (at in 0L..280L step 20L) vad.feed(40.0, at)
+        var step = AiVad.Step(true, false)
+        for (at in 300L..600L step 20L) step = vad.feed(200.0, at)
+        assertFalse("200 < minRms 260", step.speechHeard)
+    }
+
     // -------------------------------------------------------------- AiCarState
 
     @Test

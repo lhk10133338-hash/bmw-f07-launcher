@@ -478,6 +478,119 @@ class PreviewRenderTest {
         render(home, "BMW-MN-Launcher_v5.29_Home_Listening.png")
     }
 
+    /**
+     * v5.31 (2026-12-09) — the aura, on its own sheet and on the home screen.
+     *
+     * The driver's approved style is `downloads/BMW-MN-Launcher_AI_Aura_Clean.gif`: a clean ring at
+     * rest and, while the orb works, a wide soft light behind it that brightens and dims slowly —
+     * *"반짝이는 빼자"*, *"평상시에는 그냥 가만히 있다가 동작할 때만 … 서서히 뒤에 아우라가 살짝
+     * 천천히 깜빡깜빡이는"*. This test draws the real [com.hyteck.bmwf07launcher.ui.AiOrbView] in
+     * all four states and then measures the one thing the sentences are about: there is light
+     * outside the ring while the orb works, and almost none at rest.
+     */
+    @Test
+    fun aiOrbStatesWithTheAura() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val states = listOf(
+            com.hyteck.bmwf07launcher.ui.AiOrbView.State.IDLE to "IDLE",
+            com.hyteck.bmwf07launcher.ui.AiOrbView.State.LISTENING to "LISTENING",
+            com.hyteck.bmwf07launcher.ui.AiOrbView.State.THINKING to "THINKING",
+            com.hyteck.bmwf07launcher.ui.AiOrbView.State.SPEAKING to "SPEAKING"
+        )
+        val cell = 380
+        val cellHeight = 400
+        val sheet = Bitmap.createBitmap(cell * states.size, cellHeight, Bitmap.Config.ARGB_8888)
+        val sheetCanvas = Canvas(sheet)
+        sheetCanvas.drawColor(0xFF0A0E16.toInt())
+        val caption = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            isSubpixelText = true
+            color = 0xFF7FA6BC.toInt()
+            textSize = 22f
+            textAlign = android.graphics.Paint.Align.CENTER
+            typeface = androidx.core.content.res.ResourcesCompat.getFont(context, R.font.orbitron)
+            letterSpacing = 0.12f
+        }
+        val drawn = LinkedHashMap<String, Bitmap>()
+        for ((index, entry) in states.withIndex()) {
+            val (state, name) = entry
+            val orb = com.hyteck.bmwf07launcher.ui.AiOrbView(context)
+            orb.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(168, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(168, android.view.View.MeasureSpec.EXACTLY)
+            )
+            orb.layout(0, 0, 168, 168)
+            orb.state = state
+            if (state == com.hyteck.bmwf07launcher.ui.AiOrbView.State.LISTENING) orb.level = 0.75f
+
+            sheetCanvas.save()
+            sheetCanvas.translate(index * cell + (cell - 168) / 2f, 56f)
+            orb.draw(sheetCanvas)
+            sheetCanvas.restore()
+            sheetCanvas.drawText(name, index * cell + cell / 2f, 320f, caption)
+            sheetCanvas.drawLine(
+                index * cell + 40f, cellHeight - 24f,
+                (index + 1) * cell - 40f, cellHeight - 24f, caption
+            )
+
+            val one = Bitmap.createBitmap(168, 168, Bitmap.Config.ARGB_8888)
+            one.eraseColor(Color.TRANSPARENT)
+            orb.draw(Canvas(one))
+            drawn[name] = one
+        }
+        val dir = File("build/previews").apply { mkdirs() }
+        File(dir, "BMW-MN-Launcher_v5.31_AiOrb_States.png").outputStream().use { out ->
+            sheet.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+
+        // The aura itself: light outside the 58 px ring (radius 62 … 80 of a box whose half is
+        // 84), which IDLE must not have. Measured on the drawn pixels, not on a drawing.
+        val idleLight = bandAlpha(drawn.getValue("IDLE"), 62f, 80f)
+        for (name in listOf("LISTENING", "THINKING", "SPEAKING")) {
+            val working = bandAlpha(drawn.getValue(name), 62f, 80f)
+            assertTrue(
+                "$name must carry an aura outside the ring: $working vs IDLE's $idleLight",
+                working > idleLight * 2f
+            )
+        }
+        // And resting must stay quiet: the halo is 0.14, so nothing near the box's edge is bright.
+        assertTrue("IDLE keeps still: $idleLight", idleLight < 24f)
+        // Each state is still visibly its own shape.
+        for (name in listOf("LISTENING", "THINKING", "SPEAKING")) {
+            assertTrue("$name must differ from IDLE", !samePicture(drawn.getValue(name), drawn.getValue("IDLE")))
+        }
+
+        // The home screen with the orb working, i.e. the aura over the map.
+        val home = IdriveHomeView(context)
+        home.setReading(reading)
+        home.setClock("PM 9:58")
+        home.setNowPlaying(media)
+        home.setNaviState(navi)
+        home.setMapNote("NAVER MAP")
+        home.setAiState(com.hyteck.bmwf07launcher.ui.AiOrbView.State.LISTENING)
+        home.setAiLevel(0.75f)
+        render(home, "BMW-MN-Launcher_v5.31_Home.png")
+    }
+
+    /** The mean alpha of the pixels in an annulus of the 168 px orb box, 0 … 255. */
+    private fun bandAlpha(bitmap: Bitmap, inner: Float, outer: Float): Float {
+        val c = bitmap.width / 2f
+        var sum = 0L
+        var count = 0
+        val outer2 = outer * outer
+        val inner2 = inner * inner
+        for (y in 0 until bitmap.height) {
+            for (x in 0 until bitmap.width) {
+                val dx = x - c
+                val dy = y - c
+                val d2 = dx * dx + dy * dy
+                if (d2 < inner2 || d2 > outer2) continue
+                sum += bitmap.getPixel(x, y) ushr 24 and 0xFF
+                count++
+            }
+        }
+        return if (count == 0) 0f else sum.toFloat() / count
+    }
+
     private fun lightPixels(bitmap: Bitmap): Int {
         var count = 0
         for (x in 0 until bitmap.width) {

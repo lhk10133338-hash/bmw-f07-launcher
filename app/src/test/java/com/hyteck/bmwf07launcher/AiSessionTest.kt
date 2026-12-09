@@ -195,6 +195,32 @@ class AiSessionTest {
         assertTrue(outcome.resumedMusic)
     }
 
+    /**
+     * v5.31 — a TTS engine that accepts the sentence and never calls back must not lock the turn:
+     * the wait is bounded, the orb returns to IDLE, and the paused music is handed back. The
+     * timeout is shortened here so the test proves the rule without waiting the car's 40 s.
+     */
+    @Test
+    fun aSpeakerThatNeverAnswersStillEndsTheTurnAndRestoresTheMusic() {
+        val fakes = Fakes()
+        val session = AiSession(
+            recorder = fakes.recorder,
+            llm = fakes.llm,
+            speaker = AiSession.Speaker { _, _ -> /* never calls done */ },
+            media = fakes.media,
+            carState = { AiCarState() },
+            speakTimeoutMs = 150L
+        )
+        val phases = ArrayList<AiSession.Phase>()
+        session.onPhase = { phase, _ -> phases.add(phase) }
+        val outcome = session.run()
+
+        assertFalse(outcome.spoken)
+        assertEquals("the answer is still kept for the screen", "냉각수는 92도야.", outcome.answer)
+        assertTrue("음악은 돌아와야 한다", outcome.resumedMusic)
+        assertEquals(AiSession.Phase.IDLE, phases.last())
+    }
+
     @Test
     fun aSpeakerThatThrowsStillEndsTheTurn() {
         val fakes = Fakes()

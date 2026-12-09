@@ -52,7 +52,10 @@ class AiAssistant(
             return
         }
         val key = AiKey.effective(appContext)
-        worker.post {
+        // v5.31 — a post to a looper that is already quitting is dropped, and the `finally` inside
+        // it would never run: `busy` stayed true for the rest of the process and every later tap
+        // was ignored ("계속 똑같이 안 들리는 것 같아" is one way that reads from the driver's seat).
+        val posted = worker.post {
             try {
                 val session = AiSession.forCar(
                     recorder = recorder,
@@ -72,6 +75,10 @@ class AiAssistant(
             } finally {
                 busy.set(false)
             }
+        }
+        if (!posted) {
+            busy.set(false)
+            com.hyteck.bmwf07launcher.obd.ObdLog.add("AI 스레드 종료됨 — 이번 호출 무시")
         }
     }
 

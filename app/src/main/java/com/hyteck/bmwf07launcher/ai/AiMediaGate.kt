@@ -20,7 +20,7 @@ import com.hyteck.bmwf07launcher.service.LauncherAccessibilityService
 /**
  * v5.29 (2026-12-08) — the music stops for the question and comes back after it.
  * v5.30 (2026-12-09) — three opinions on \"is music playing\", four ways to stop it, and the route
- * written down.
+ * written down. v5.31 — the transient focus is never kept when the pause failed.
  *
  * The user's requirement of 21:59 is the whole reason this class exists: *\"AI 호출이 시작될 때 재생
  * 중이었다면 일시정지, 이미 정지 상태면 건드리지 않고, TTS까지 끝난 뒤 아까 멈춘 것만 다시 재생.\"*
@@ -186,8 +186,15 @@ class AiMediaGate(
                 remember(null, target, "오디오 포커스")
                 return true
             }
-            ObdLog.add("AI 오디오 포커스 일시정지 응답 없음 — 포커스는 잠시 유지")
+            // v5.31 — the focus is let go before giving up. Held, it was never released on this
+            // path (only `resume()` drops it, and that is only asked when something was paused),
+            // so the unit stayed ducked and the next turn met a player that was already quiet.
+            ObdLog.add("AI 오디오 포커스 일시정지 응답 없음 — 포커스 반납")
+            dropFocus()
         }
+        // Nothing was paused, so nothing is remembered and `resume()` has nothing to do: whatever
+        // focus was taken above is handed back here.
+        dropFocus()
         ObdLog.add("AI 일시정지 실패 — 음악이 계속 재생 중 (${describe(evidence())})")
         return false
     }
