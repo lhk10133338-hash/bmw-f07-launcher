@@ -604,13 +604,26 @@ class LauncherActivity : ScaledActivity() {
         val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val echo = volumeEcho?.takeIf { SystemClock.elapsedRealtime() < volumeEchoUntil }
         if (echo != null) return echo
+        // The home screen repaints ~8 times a second while the car moves, and each of these three
+        // questions is a call into the audio service: half a second of caching keeps the readout
+        // current without putting that on every frame's path.
+        val now = SystemClock.elapsedRealtime()
+        val cached = volumeCache
+        if (cached != null && now - volumeCacheAt < VOLUME_CACHE_MS) return cached
         val mcu = McuLiveClient.state
-        return IdriveHomeView.VolumeInfo(
+        val info = IdriveHomeView.VolumeInfo(
             level = mcu.volume ?: runCatching { audio?.getStreamVolume(stream) }.getOrNull(),
             maxLevel = mcu.maxVolume ?: runCatching { audio?.getStreamMaxVolume(stream) }.getOrNull(),
             muted = mcu.mute ?: runCatching { audio?.isStreamMute(stream) }.getOrNull() ?: false
         )
+        volumeCache = info
+        volumeCacheAt = now
+        return info
     }
+
+    /** The last read of the three volume questions, and when it was taken. */
+    private var volumeCache: IdriveHomeView.VolumeInfo? = null
+    private var volumeCacheAt = 0L
 
     /** What the driver last did, until the unit's own poll has had time to agree with it. */
     private var volumeEcho: IdriveHomeView.VolumeInfo? = null
@@ -618,6 +631,7 @@ class LauncherActivity : ScaledActivity() {
 
     private val volumeEchoDrop = Runnable {
         volumeEcho = null
+        volumeCache = null
         pushVolume()
     }
 
@@ -672,7 +686,6 @@ class LauncherActivity : ScaledActivity() {
         if (!::binding.isInitialized) return
         runCatching { binding.homeLayer.setVolume(volumeInfo()) }
     }
-
     private fun reportPaintFailure(where: String, error: Throwable) {
         val key = where + ":" + error.javaClass.simpleName
         if (!paintFailuresReported.add(key)) return
@@ -4176,6 +4189,9 @@ class LauncherActivity : ScaledActivity() {
          * 올인원's own poll has the last word: two of its 120 ms ticks with room to spare.
          */
         private const val VOLUME_ECHO_MS = 1_500L
+
+        /** v5.36 — how long a volume read is reused before the audio service is asked again. */
+        private const val VOLUME_CACHE_MS = 500L
 
         /** v5.0: the screen-change fade and slide — 0.8 s, with the M light crossing it. */
         private const val MODE_FADE_MS = 800L
