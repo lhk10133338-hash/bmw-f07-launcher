@@ -11,6 +11,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.TextureView
@@ -140,7 +141,70 @@ class IdriveHomeView @JvmOverloads constructor(
 
         /** How many cards the entrance staggers (the turn card is not part of it). */
         private const val CARD_COUNT = 5
+
+        // ---------------------------------------------------------------- v5.36
+        // The turn panel that took the trip card's `DRIVE MODE` cell (2026-12-10). The geometry is
+        // the approved picture (`downloads/BMW-MN-Launcher_Turn_Seq4_v3.png`): four chevrons each
+        // side of a red hazard triangle, all on the trip card's own centre line, drawn without any
+        // box or label around them.
+
+        /** The hazard triangle's centre, and the two lines the whole panel sits between. */
+        private const val TURN_CX = 744f
+        private const val TURN_TOP = 641f
+        private const val TURN_BOTTOM = 685f
+
+        /** One chevron: its apex reaches [TURN_APEX_DX] px towards its arms, arms are that tall. */
+        private const val TURN_APEX_DX = 15f
+
+        /** Apex-to-apex across the four chevrons of one side. */
+        private const val TURN_PITCH = 14f
+
+        /** The innermost chevron's apex, measured from the triangle's centre. */
+        private const val TURN_NEAR_APEX = 63f
+        private const val TURN_STROKE = 6.6f
+
+        /** The hazard triangle: 52 px wide at its base, 44 px tall. */
+        private const val HAZ_HALF_W = 26f
+
+        /**
+         * One step of the sweep: innermost 1 → 2 → 3 → 4 outward, a short hold on all four, then
+         * the dark gap that makes the panel read as blinking (the user's 2026-12-10 brief: *"약
+         * 100~130ms 스텝으로 1→2→3→4 켜지고 잠깐 유지 후 리셋 반복"*).
+         */
+        const val TURN_STEP_MS = 130L
+        const val TURN_HOLD_MS = 260L
+        const val TURN_GAP_MS = 130L
+        const val TURN_CYCLE_MS = TURN_STEP_MS * 3 + TURN_HOLD_MS + TURN_GAP_MS
+
+        /**
+         * How many of the four chevrons are lit at [phaseMs] into the cycle: 0 is the dark gap,
+         * 1…4 the sweep. Pure, so the sequence can be tested without a screen — the picture is
+         * only this number read four times.
+         */
+        fun turnLitCount(phaseMs: Long): Int {
+            val t = ((phaseMs % TURN_CYCLE_MS) + TURN_CYCLE_MS) % TURN_CYCLE_MS
+            return when {
+                t < TURN_STEP_MS -> 1
+                t < TURN_STEP_MS * 2 -> 2
+                t < TURN_STEP_MS * 3 -> 3
+                t < TURN_STEP_MS * 3 + TURN_HOLD_MS -> 4
+                else -> 0
+            }
+        }
     }
+
+    /**
+     * v5.36 — what the music card's volume cluster shows.
+     *
+     * [level] and [maxLevel] are the 올인원's own numbers when it has answered (`McuLiveState`: 28
+     * and 30 on this unit), the android `STREAM_MUSIC` volume when it has not; [muted] turns the
+     * speaker into the red crossed-out one.
+     */
+    data class VolumeInfo(
+        val level: Int? = null,
+        val maxLevel: Int? = null,
+        val muted: Boolean = false
+    )
 
     /** The rail the caller puts on top of this view (it is this view's child). */
     val rail = ModeRail(context)
@@ -157,6 +221,14 @@ class IdriveHomeView @JvmOverloads constructor(
 
     private val content = ContentView(context)
 
+    /** v5.36 — one more frame while a turn signal is sweeping (about eight a second). */
+    private val turnFrame = object : Runnable {
+        override fun run() {
+            turnFrameScheduled = false
+            if (turnActive()) content.invalidate()
+        }
+    }
+
     var onRailPick: ((ModeRail.Item) -> Unit)? = null
     var onQuickLaunch: ((Quick) -> Unit)? = null
     var onDriveMode: (() -> Unit)? = null
@@ -164,6 +236,15 @@ class IdriveHomeView @JvmOverloads constructor(
     var onMediaNext: (() -> Unit)? = null
     var onMediaPrevious: (() -> Unit)? = null
     var onOpenPlayer: (() -> Unit)? = null
+
+    /**
+     * v5.36 — the three new music-card controls: one step down, the mute toggle, one step up. The
+     * caller does the audio work (`AudioManager` on `STREAM_MUSIC`); this screen only reports the
+     * touch, exactly as the transport buttons do.
+     */
+    var onVolumeDown: (() -> Unit)? = null
+    var onVolumeMute: (() -> Unit)? = null
+    var onVolumeUp: (() -> Unit)? = null
 
     /**
      * v5.28 — the AI was called (the orb itself, or the telemetry card). The caller can log it; the
@@ -196,6 +277,23 @@ class IdriveHomeView @JvmOverloads constructor(
     private var navi: NaviTurnState = NaviTurnState()
     private var mapLive = false
     private var mapNote = "지도 연결 중"
+
+    /** v5.36 — the volume cluster's values (the caller reads them from the unit / AudioManager). */
+    private var volume = VolumeInfo()
+
+    /**
+     * v5.36 — the indicator's sweep. [turnKey] is the trio the panel is drawn from; whenever it
+     * changes to an active one the sweep starts again from the innermost chevron.
+     */
+    private var turnKey = Triple(false, false, false)
+    private var turnStart = 0L
+    private var turnFrameScheduled = false
+
+    /**
+     * The clock the sweep and the previews read. The car's own `elapsedRealtime` unless a caller
+     * (the preview renderer) pins it, so a still picture is reproducible.
+     */
+    var nowMs: () -> Long = { SystemClock.elapsedRealtime() }
 
     /**
      * v5.0 entrance: 0 while the screen slides in, 1 once it has arrived. The cards are drawn
@@ -264,6 +362,13 @@ class IdriveHomeView @JvmOverloads constructor(
             // was using. A skipped frame and one log line are the cost of never crashing here.
             try {
                 drawContent(canvas)
+                // v5.36 — the turn panel is the only thing here that moves on its own: while a
+                // signal is on it asks for the next frame, and the moment both turn off the
+                // screen goes back to being painted only when a value changes.
+                if (turnActive() && !turnFrameScheduled) {
+                    turnFrameScheduled = true
+                    postDelayed(turnFrame, TURN_STEP_MS / 3)
+                }
             } catch (t: Throwable) {
                 reportDrawFailure(t)
             }
@@ -308,8 +413,28 @@ class IdriveHomeView @JvmOverloads constructor(
     fun setReading(next: HudReading) {
         if (reading == next) return
         reading = next
+        // v5.36 — a signal that has just come on starts its sweep at the innermost chevron;
+        // a signal that was already on keeps its place in the blink.
+        val key = Triple(next.turnLeft, next.turnRight, next.hazard)
+        if (key != turnKey) {
+            if (key.first || key.second || key.third) turnStart = nowMs()
+            turnKey = key
+        }
         content.invalidate()
     }
+
+    /** v5.36 — the music card's volume cluster: the unit's values when it has them. */
+    fun setVolume(next: VolumeInfo) {
+        if (volume == next) return
+        volume = next
+        content.invalidate()
+    }
+
+    /** Is any indicator on? While it is, the panel asks for its own next frame. */
+    private fun turnActive(): Boolean = turnKey.first || turnKey.second || turnKey.third
+
+    /** How far into the blink this frame is, ms since the signal came on. */
+    private fun turnPhaseMs(): Long = nowMs() - turnStart
 
     fun setClock(main: String) {
         if (clockMain == main) return
@@ -371,6 +496,8 @@ class IdriveHomeView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         entranceAnim?.cancel()
         entranceAnim = null
+        content.removeCallbacks(turnFrame)
+        turnFrameScheduled = false
         super.onDetachedFromWindow()
     }
 
@@ -745,6 +872,7 @@ class IdriveHomeView @JvmOverloads constructor(
         drawTransport(canvas, x + 34f, buttonY, 0, 28f)
         drawTransport(canvas, x + 124f, buttonY, 1, 28f)
         drawTransport(canvas, x + 214f, buttonY, 2, 28f)
+        drawVolumeCluster(canvas)
     }
 
     private fun drawArt(canvas: Canvas, l: Float, t: Float, size: Float, art: Bitmap?) {
@@ -816,10 +944,18 @@ class IdriveHomeView @JvmOverloads constructor(
         if (radius != 22f) canvas.restore()
     }
 
+    /**
+     * v5.36 (2026-12-10) — the bottom card: economy, fuel and — where `DRIVE MODE` used to be —
+     * the car's own indicators.
+     *
+     * The `DRIVE MODE` label and its `SPORT`/`COMFORT` word are gone, and so is the separator that
+     * fenced the cell off (the user's brief: *"기존 DRIVE MODE (SPORT) 라벨 및 네모 테두리 박스를
+     * 제거하고, 그 빈 자리에 테두리 없이 4칸 동일 크기 쉐브론 화살표"*). The sport cluster is still
+     * one tap away on the rail's `CAR`.
+     */
     private fun drawTripCard(canvas: Canvas) {
         glassCard(canvas, COL_L, CARD_C_T, COL_R, CARD_C_B)
         separator(canvas, 373f, CARD_C_T + 12f, CARD_C_T + 92f)
-        separator(canvas, 622f, CARD_C_T + 12f, CARD_C_T + 92f)
 
         label(canvas, "ECON", COL_L + 22f, CARD_C_T + 28f)
         val econ = reading.econKmL?.let { "%.1f".format(it) }
@@ -831,14 +967,164 @@ class IdriveHomeView @JvmOverloads constructor(
         drawValue(canvas, fuel, 395f, CARD_C_T + 78f, 34f)
         unit(canvas, "%", 395f + digitsWidth(fuel, 34f) + 8f, CARD_C_T + 76f)
 
-        label(canvas, "DRIVE MODE", 644f, CARD_C_T + 28f)
-        val sport = reading.gear?.startsWith("S") == true
+        drawTurnPanel(canvas)
+    }
+
+    /**
+     * v5.36 — the four chevrons each side and the hazard triangle between them, from
+     * `HudReading.turnLeft` / `turnRight` / `hazard`.
+     *
+     * Off means the dark state, not an empty place: a dim slate chevron and a dim maroon triangle
+     * sit there exactly where the lit ones are, so the panel has the same shape whether the car is
+     * indicating or not. The lit side sweeps from its innermost chevron outward — the way a BMW's
+     * sequential indicator runs — and the hazard lights both sides and blinks the triangle.
+     */
+    private fun drawTurnPanel(canvas: Canvas) {
+        val lit = turnLitCount(turnPhaseMs())
+        val hazard = turnKey.third
+        val leftOn = turnKey.first || hazard
+        val rightOn = turnKey.second || hazard
+        val mid = (TURN_TOP + TURN_BOTTOM) / 2f
+
+        stroke.style = Paint.Style.STROKE
+        stroke.strokeJoin = Paint.Join.ROUND
+        stroke.strokeCap = Paint.Cap.BUTT
+        stroke.strokeWidth = TURN_STROKE
+        for (i in 0 until 4) {
+            val offset = TURN_NEAR_APEX + i * TURN_PITCH
+            // Left side: apex left of the triangle, arms reaching back towards it.
+            stroke.color = if (leftOn && lit > i) TURN_LIT else TURN_DIM
+            chevron(canvas, TURN_CX - offset, mid, -1f)
+            // Right side: the same chevron mirrored.
+            stroke.color = if (rightOn && lit > i) TURN_LIT else TURN_DIM
+            chevron(canvas, TURN_CX + offset, mid, 1f)
+        }
+        stroke.style = Paint.Style.FILL
+        stroke.strokeJoin = Paint.Join.MITER
+
+        val on = hazard && lit > 0
+        drawHazard(canvas, TURN_CX, TURN_TOP, TURN_BOTTOM, if (on) HAZ_LIT else HAZ_DIM)
+    }
+
+    /** One `«` (`dir` -1) or `»` (`dir` +1) with its apex on ([ax], [mid]). */
+    private fun chevron(canvas: Canvas, ax: Float, mid: Float, dir: Float) {
+        path.reset()
+        path.moveTo(ax - dir * TURN_APEX_DX, TURN_TOP)
+        path.lineTo(ax, mid)
+        path.lineTo(ax - dir * TURN_APEX_DX, TURN_BOTTOM)
+        canvas.drawPath(path, stroke)
+    }
+
+    /**
+     * The hazard triangle, with the driver's `!` cut out of it in the card's own dark tone.
+     *
+     * The exclamation is drawn in the card's background rather than in another colour because that
+     * is what the approved picture shows: a red triangle with the mark punched through it.
+     */
+    private fun drawHazard(canvas: Canvas, cx: Float, top: Float, bottom: Float, color: Int) {
+        fill.shader = null
+        fill.color = color
+        path.reset()
+        path.moveTo(cx, top)
+        path.lineTo(cx + HAZ_HALF_W, bottom)
+        path.lineTo(cx - HAZ_HALF_W, bottom)
+        path.close()
+        canvas.drawPath(path, fill)
+        if (color == HAZ_DIM) return
+
+        fill.color = HAZ_CUT
+        val barTop = top + 12f
+        val barBottom = top + 27.5f
+        canvas.drawRoundRect(cx - 2.45f, barTop, cx + 2.45f, barBottom, 2.45f, 2.45f, fill)
+        canvas.drawCircle(cx, bottom - 13.5f, 2.5f, fill)
+    }
+
+    /**
+     * v5.36 — the volume cluster right of the transport buttons: a hairline, the mute toggle, one
+     * step down, the level, one step up.
+     *
+     * Everything here is on the transport buttons' own centre line and uses their own circle tone
+     * (`0x1FFFFFFF` over the card), so the row reads as one set of controls; the 43 px circles are
+     * the smaller ones the mock showed. The level is the unit's (`28/30`), printed as the big number
+     * over the small ceiling, and a muted unit shows the crossed-out red speaker instead of the
+     * waves.
+     */
+    private fun drawVolumeCluster(canvas: Canvas) {
+        val cy = CARD_B_T + 250f
+        val radius = 21.5f
+        val muted = volume.muted
+
+        fill.shader = null
+        fill.color = 0x33FFFFFF
+        canvas.drawRect(652f, cy - 17f, 653.5f, cy + 17f, fill)
+
+        volumeButton(canvas, 682f, cy, radius, 0, muted)
+        volumeButton(canvas, 734f, cy, radius, 1, muted)
+        volumeButton(canvas, 828f, cy, radius, 2, muted)
+
         text.typeface = orbitronBold
-        text.textSize = 26f
-        text.letterSpacing = 0.06f
+        text.textSkewX = F1.SKEW
+        text.textAlign = Paint.Align.CENTER
+        text.letterSpacing = 0f
+        // Orbitron is wider than the mock's condensed face, so the level is set a touch smaller to
+        // keep the cluster's block the same size as the approved picture's (22 px over «28»).
+        text.textSize = 20f
+        text.color = ACCENT
+        canvas.drawText(volume.level?.toString() ?: "--", 781f, cy + 2f, text)
+        text.textSize = 11f
+        text.color = MUTED
+        canvas.drawText("/${volume.maxLevel?.toString() ?: "--"}", 781f, cy + 17f, text)
         text.textAlign = Paint.Align.LEFT
-        text.color = if (sport) SPORT_INK else ACCENT
-        canvas.drawText(if (sport) "SPORT" else "COMFORT", 644f, CARD_C_T + 78f, text)
+    }
+
+    /** One of the cluster's three circles; [kind] 0 mute, 1 down, 2 up. */
+    private fun volumeButton(canvas: Canvas, cx: Float, cy: Float, radius: Float, kind: Int, muted: Boolean) {
+        fill.shader = null
+        fill.color = 0x1FFFFFFF
+        canvas.drawCircle(cx, cy, radius, fill)
+        if (kind == 0) {
+            fill.color = INK
+            path.reset()
+            path.moveTo(cx - 8.5f, cy - 3.8f)
+            path.lineTo(cx - 4f, cy - 3.8f)
+            path.lineTo(cx + 1.8f, cy - 9.5f)
+            path.lineTo(cx + 1.8f, cy + 9.5f)
+            path.lineTo(cx - 4f, cy + 3.8f)
+            path.lineTo(cx - 8.5f, cy + 3.8f)
+            path.close()
+            canvas.drawPath(path, fill)
+            if (muted) {
+                stroke.style = Paint.Style.STROKE
+                stroke.strokeCap = Paint.Cap.ROUND
+                stroke.strokeWidth = 2.2f
+                stroke.color = MUTE_RED
+                canvas.drawLine(cx + 4.8f, cy - 4f, cx + 11f, cy + 5.5f, stroke)
+                canvas.drawLine(cx + 11f, cy - 4f, cx + 4.8f, cy + 5.5f, stroke)
+            } else {
+                stroke.style = Paint.Style.STROKE
+                stroke.strokeCap = Paint.Cap.ROUND
+                stroke.strokeWidth = 1.9f
+                stroke.color = 0xFFCBD5E0.toInt()
+                box.set(cx - 1f, cy - 5f, cx + 7f, cy + 5f)
+                canvas.drawArc(box, -50f, 100f, false, stroke)
+                box.set(cx - 1f, cy - 9f, cx + 13f, cy + 9f)
+                canvas.drawArc(box, -50f, 100f, false, stroke)
+            }
+            // `stroke` is the class's outline paint: every card's rim is drawn with it and
+            // `glassCard` never sets the style itself, so the circles must leave it as they found
+            // it (a leaked FILL here painted the trip card's rim over its whole face).
+            stroke.style = Paint.Style.STROKE
+            stroke.strokeCap = Paint.Cap.BUTT
+            stroke.strokeWidth = 1f
+            return
+        }
+        fill.color = INK
+        if (kind == 1) {
+            canvas.drawRoundRect(cx - 7.6f, cy - 1.6f, cx + 7.6f, cy + 1.6f, 1.6f, 1.6f, fill)
+        } else {
+            canvas.drawRoundRect(cx - 7.6f, cy - 1.6f, cx + 7.6f, cy + 1.6f, 1.6f, 1.6f, fill)
+            canvas.drawRoundRect(cx - 1.6f, cy - 7.6f, cx + 1.6f, cy + 7.6f, 1.6f, 1.6f, fill)
+        }
     }
 
     // --------------------------------------------------------------- top strip
@@ -894,6 +1180,9 @@ class IdriveHomeView @JvmOverloads constructor(
         )
         canvas.drawRoundRect(box, 16f, 16f, fill)
         fill.shader = null
+        // v5.36 — stated rather than assumed: this rim is an outline, and a filled `stroke` here
+        // would paint the card's whole face a flat 12 % white.
+        stroke.style = Paint.Style.STROKE
         stroke.color = 0x1FFFFFFF
         stroke.strokeWidth = 1.2f
         canvas.drawRoundRect(box, 16f, 16f, stroke)
@@ -1090,7 +1379,9 @@ class IdriveHomeView @JvmOverloads constructor(
         }
 
         if (x in 622f..COL_R && y in CARD_C_T..CARD_C_B) {
-            onDriveMode?.invoke()
+            // v5.36 — the `DRIVE MODE` cell is gone from the card, so nothing there answers a tap
+            // any more; the sport cluster is on the rail's CAR. The place now holds the car's own
+            // indicators, which are a read-out and are not touched.
             return true
         }
         // v5.27 — the enlarged card's 52 px transport buttons (centres 30 / 108 / 186 px right of
@@ -1106,6 +1397,18 @@ class IdriveHomeView @JvmOverloads constructor(
                 }
                 x in (x0 + 214f - 34f)..(x0 + 214f + 34f) -> {
                     onMediaNext?.invoke(); return true
+                }
+                // v5.36 — the volume cluster's three 43 px circles (centres 682 / 734 / 828 on the
+                // transport buttons' own line). Their 26 px reach is their own; the card's
+                // tap-to-open-player below therefore starts after them.
+                x in 656f..708f -> {
+                    onVolumeMute?.invoke(); return true
+                }
+                x in 708f..760f -> {
+                    onVolumeDown?.invoke(); return true
+                }
+                x in 802f..854f -> {
+                    onVolumeUp?.invoke(); return true
                 }
             }
         }
@@ -1126,7 +1429,6 @@ class IdriveHomeView @JvmOverloads constructor(
     private val MUTED = 0xFF8A93A0.toInt()
     private val DIM = 0xFF5C646E.toInt()
     private val ACCENT = 0xFF2ED9FF.toInt()
-    private val SPORT_INK = 0xFFFF7A1A.toInt()
     private val CELL_FILL = 0xF0131720.toInt()
     private val CELL_EDGE = 0x14FFFFFF
     private val TRACK = 0x33FFFFFF
@@ -1139,6 +1441,14 @@ class IdriveHomeView @JvmOverloads constructor(
     private val VALUE_ATF = 0xFF74C4EF.toInt()
     private val VALUE_BOOST = 0xFF00DFFF.toInt()
     private val VALUE_DPF = 0xFF69E6A4.toInt()
+
+    /** v5.36 — the indicator panel's five tones, taken from the approved picture. */
+    private val TURN_LIT = 0xFF20F06C.toInt()
+    private val TURN_DIM = 0xFF223342.toInt()
+    private val HAZ_LIT = 0xFFFF382E.toInt()
+    private val HAZ_DIM = 0xFF50343B.toInt()
+    private val HAZ_CUT = 0xFF0A0E16.toInt()
+    private val MUTE_RED = 0xFFF5595A.toInt()
 
     private val BLOCKS = arrayOf(
         floatArrayOf(120f, 170f, 430f, 280f),

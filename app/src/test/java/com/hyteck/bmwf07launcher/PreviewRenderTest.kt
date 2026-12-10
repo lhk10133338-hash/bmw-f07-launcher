@@ -282,6 +282,191 @@ class PreviewRenderTest {
         }
     }
 
+    /**
+     * v5.36 extension of [iDriveHome] — the trip card's turn panel and the music card's volume
+     * cluster, drawn from the confirmed picture (`downloads/BMW-MN-Launcher_Turn_Seq4_v3.png`).
+     *
+     * The state in the picture is the one that shows everything: the hazard on, so both sides are
+     * swept outward and the triangle is lit, and the unit's own volume `28/30` with the speaker
+     * crossed out in red. The assertion is what the brief asks for by number — the `DRIVE MODE`
+     * label and its separator are gone, the eight chevrons are green, the triangle is red with the
+     * mark cut out of it, and the three volume circles and their number sit on the transport
+     * buttons' own centre line.
+     */
+    @Test
+    fun iDriveHomeV536TurnAndVolume() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val view = IdriveHomeView(context)
+        // A pinned clock, so the sweep is at the same place in every run: 500 ms in is the hold on
+        // all four chevrons (390 … 650), with the hazard lit.
+        view.nowMs = { 1_000L }
+        view.setReading(reading.copy(turnLeft = false, turnRight = false, hazard = true))
+        view.nowMs = { 1_500L }
+        view.setClock("PM 9:58")
+        view.setNowPlaying(media)
+        view.setNaviState(navi)
+        view.setMapNote("NAVER MAP")
+        view.setVolume(IdriveHomeView.VolumeInfo(level = 28, maxLevel = 30, muted = true))
+        val bitmap = render(view, "BMW-MN-Launcher_v5.36_Home.png")
+
+        // The `DRIVE MODE` label and the `SPORT` word that sat under it are gone: the cell's label
+        // row carries no ink at all now.
+        assertNull("the DRIVE MODE label must be gone: ${inkBox(bitmap, 640, 610, 860, 645)}",
+            inkBox(bitmap, 640, 610, 860, 645))
+        // …and the separator that fenced the cell off is gone with it: the column at x 622 is the
+        // card's own glass, no brighter than the glass beside it.
+        for (y in 620..700 step 10) {
+            val at = bitmap.getPixel(622, y) and 0xFF
+            val beside = bitmap.getPixel(610, y) and 0xFF
+            assertTrue(
+                "no separator may be left at x 622 (y $y: ${Integer.toHexString(at)} beside " +
+                    "${Integer.toHexString(beside)})",
+                kotlin.math.abs(at - beside) <= 6
+            )
+        }
+        // The card itself is still the dark glass of the card above it, not a light panel: the rim
+        // is a rim (v5.36 found a paint state that filled the whole face).
+        val trip = bitmap.getPixel(600, 620)
+        assertTrue(
+            "the trip card must be the dark glass (was ${Integer.toHexString(trip)})",
+            (trip shr 16 and 0xFF) < 30
+        )
+
+        // The eight chevrons: four each side, every apex lit green at the hold.
+        // Each chevron is read at its own apex, on the panel's centre line.
+        for (x in listOf(639, 653, 667, 681, 807, 821, 835, 849)) {
+            val colour = bitmap.getPixel(x, 663)
+            assertTrue(
+                "the chevron at x $x must be lit green (was ${Integer.toHexString(colour)})",
+                isLitGreen(colour)
+            )
+        }
+        // The hazard triangle: red at its two upper corners' height, and the mark cut out of it in
+        // the card's own dark tone (a lit triangle would be solid red down the middle).
+        assertTrue("the hazard triangle must be lit", isHazardRed(bitmap.getPixel(743, 650)))
+        assertTrue("the mark must be cut out of the triangle", !isHazardRed(bitmap.getPixel(743, 656)))
+
+        // The volume cluster: 43 px circles on y 525, the level in the accent colour above the
+        // small ceiling, and the crossed-out speaker in red.
+        val circle = bitmap.getPixel(682, 512)
+        assertTrue(
+            "the mute button's circle must sit on the transport line (was ${Integer.toHexString(circle)})",
+            (circle shr 16 and 0xFF) in 25..70 && (circle and 0xFF) in 35..80
+        )
+        assertNotNull("the level must be drawn: ${accentBox(bitmap, 764, 500, 800, 532)}",
+            accentBox(bitmap, 764, 500, 800, 532))
+        assertNotNull("the crossed-out speaker must be red: ${redBox(bitmap, 680, 512, 700, 536)}",
+            redBox(bitmap, 680, 512, 700, 536))
+        assertNotNull("the minus must be drawn: ${inkBox(bitmap, 720, 515, 750, 535)}",
+            inkBox(bitmap, 720, 515, 750, 535))
+        assertNotNull("the plus must be drawn: ${inkBox(bitmap, 815, 512, 845, 540)}",
+            inkBox(bitmap, 815, 512, 845, 540))
+    }
+
+    /**
+     * v5.36 — the sweep itself, one picture per step.
+     *
+     * The brief's words are *"안쪽 → 바깥쪽으로 1→2→3→4 순차 점등 … 잠깐 유지 후 리셋 반복"*, so this
+     * draws the same view at five points of the cycle (20 ms, 150, 280, 500, 700) and counts the
+     * lit chevrons of the left side in the pixels: 1, 2, 3, 4, then none in the dark gap. The strip
+     * is saved for the eye; the counts are what the test holds.
+     */
+    @Test
+    fun iDriveTurnSweep() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val view = IdriveHomeView(context)
+        view.nowMs = { 1_000L }
+        view.setReading(reading.copy(turnLeft = true, turnRight = false, hazard = false))
+        view.setClock("PM 9:58")
+        view.setNowPlaying(media)
+        view.setNaviState(navi)
+        view.setMapNote("NAVER MAP")
+        view.setVolume(IdriveHomeView.VolumeInfo(level = 28, maxLevel = 30, muted = false))
+        view.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(height, android.view.View.MeasureSpec.EXACTLY)
+        )
+        view.layout(0, 0, width, height)
+
+        val phases = listOf(20L, 150L, 280L, 500L, 700L)
+        val expected = listOf(1, 2, 3, 4, 0)
+        val cardW = 748
+        val cardH = 104
+        val strip = Bitmap.createBitmap(cardW * phases.size, cardH, Bitmap.Config.ARGB_8888)
+        val stripCanvas = Canvas(strip)
+        stripCanvas.drawColor(0xFF000000.toInt())
+        for ((index, phase) in phases.withIndex()) {
+            view.nowMs = { 1_000L + phase }
+            val frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            frame.eraseColor(Color.TRANSPARENT)
+            view.draw(Canvas(frame))
+            stripCanvas.drawBitmap(
+                frame,
+                android.graphics.Rect(124, 606, 872, 710),
+                android.graphics.Rect(index * cardW, 0, (index + 1) * cardW, cardH),
+                null
+            )
+
+            val lit = listOf(639, 653, 667, 681).count { isLitGreen(frame.getPixel(it, 663)) }
+            org.junit.Assert.assertEquals(
+                "at ${phase}ms the left side must have $expected[index] chevrons lit",
+                expected[index], lit
+            )
+            // The other side is dark for a left turn, and the hazard is dim (only the pressed lamp
+            // blinks) — the approved GIF shows exactly that.
+            assertTrue(
+                "the right side must stay dark",
+                !isLitGreen(frame.getPixel(807, 663))
+            )
+            assertTrue(
+                "the hazard must stay dim during a left turn",
+                !isHazardRed(frame.getPixel(743, 650))
+            )
+        }
+        val dir = File("build/previews").apply { mkdirs() }
+        File(dir, "BMW-MN-Launcher_v5.36_Turn_Frames.png").outputStream().use { out ->
+            strip.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+    }
+
+    /** The panel's lit green — `#20F06C` and its neighbours, not the card's grey. */
+    private fun isLitGreen(colour: Int): Boolean {
+        val red = colour shr 16 and 0xFF
+        val green = colour shr 8 and 0xFF
+        val blue = colour and 0xFF
+        return green >= 140 && red <= 120 && green > red + 60 && blue in 40..180
+    }
+
+    /** The hazard triangle's red — `#FF382E` and its neighbours. */
+    private fun isHazardRed(colour: Int): Boolean {
+        val red = colour shr 16 and 0xFF
+        val green = colour shr 8 and 0xFF
+        val blue = colour and 0xFF
+        return red >= 180 && green <= 110 && blue <= 110
+    }
+
+    /** The bounding box of red pixels inside [l, t, r, b], or null for none. */
+    private fun redBox(
+        bitmap: Bitmap,
+        l: Int,
+        t: Int,
+        r: Int,
+        b: Int
+    ): android.graphics.Rect? {
+        var out: android.graphics.Rect? = null
+        for (y in t until b) {
+            for (x in l until r) {
+                if (!isHazardRed(bitmap.getPixel(x, y))) continue
+                val box = out ?: android.graphics.Rect(x, y, x + 1, y + 1).also { out = it }
+                box.left = minOf(box.left, x)
+                box.top = minOf(box.top, y)
+                box.right = maxOf(box.right, x + 1)
+                box.bottom = maxOf(box.bottom, y + 1)
+            }
+        }
+        return out
+    }
+
     @Test
     fun iDriveHome() {
         val context: Context = ApplicationProvider.getApplicationContext()

@@ -79,6 +79,7 @@ import com.hyteck.bmwf07launcher.shizuku.ShizukuBridge
 import com.hyteck.bmwf07launcher.touch.VirtualTouchRouter
 import com.hyteck.bmwf07launcher.ui.AiOrbView
 import com.hyteck.bmwf07launcher.ui.HudReading
+import com.hyteck.bmwf07launcher.ui.IdriveHomeView
 import com.hyteck.bmwf07launcher.ui.PanePanel
 import com.hyteck.bmwf07launcher.ui.RatioMenu
 import com.hyteck.bmwf07launcher.ui.SportClusterView
@@ -567,7 +568,13 @@ class LauncherActivity : ScaledActivity() {
                 // ([setMode] forces that), so their cards are never older than the switch.
                 when (mode) {
                     LauncherMode.SPLIT -> Unit
-                    LauncherMode.IDRIVE_HOME -> binding.homeLayer.setReading(reading)
+                    LauncherMode.IDRIVE_HOME -> {
+                        binding.homeLayer.setReading(reading)
+                        // v5.36 — the volume cluster is not part of the reading (it is the unit's
+                        // own number, or the android stream's), so it rides along with every
+                        // paint: the row is then never older than the rest of the card.
+                        binding.homeLayer.setVolume(volumeInfo())
+                    }
                     LauncherMode.SPORT -> binding.sportLayer.setReading(reading)
                 }
             }
@@ -578,6 +585,93 @@ class LauncherActivity : ScaledActivity() {
 
     /** One line per failing screen and exception kind, so a repeating fault does not flood the log. */
     private val paintFailuresReported = HashSet<String>()
+
+    // ------------------------------------------------------------ volume (v5.36)
+
+    /**
+     * The music card's three volume controls (2026-12-10).
+     *
+     * The card shows the 올인원's own numbers when it has answered them (`getCurrentVolume` 28 /
+     * `getMaxVolume` 30 / `isVolumeMute`), and the android `STREAM_MUSIC` volume when it has not —
+     * the same 30-step stream the assistant has been turning since v5.32 (`AiActionExecutor`), so
+     * the display and the buttons can never be two different scales on this unit.
+     *
+     * Nothing is written to the unit's AIDL: `McuLiveClient` reads only, by its own design, and the
+     * android mixer underneath is the path already proven in the car.
+     */
+    private fun volumeInfo(): IdriveHomeView.VolumeInfo {
+        val stream = AudioManager.STREAM_MUSIC
+        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val echo = volumeEcho?.takeIf { SystemClock.elapsedRealtime() < volumeEchoUntil }
+        if (echo != null) return echo
+        val mcu = McuLiveClient.state
+        return IdriveHomeView.VolumeInfo(
+            level = mcu.volume ?: runCatching { audio?.getStreamVolume(stream) }.getOrNull(),
+            maxLevel = mcu.maxVolume ?: runCatching { audio?.getStreamMaxVolume(stream) }.getOrNull(),
+            muted = mcu.mute ?: runCatching { audio?.isStreamMute(stream) }.getOrNull() ?: false
+        )
+    }
+
+    /** What the driver last did, until the unit's own poll has had time to agree with it. */
+    private var volumeEcho: IdriveHomeView.VolumeInfo? = null
+    private var volumeEchoUntil = 0L
+
+    private val volumeEchoDrop = Runnable {
+        volumeEcho = null
+        pushVolume()
+    }
+
+    /** One step of `STREAM_MUSIC`; a step on a muted stream lifts the mute first. */
+    private fun stepVolume(delta: Int) {
+        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val stream = AudioManager.STREAM_MUSIC
+        try {
+            if (runCatching { audio.isStreamMute(stream) }.getOrDefault(false)) {
+                runCatching { audio.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0) }
+            }
+            val direction =
+                if (delta > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+            runCatching { audio.adjustStreamVolume(stream, direction, AudioManager.FLAG_SHOW_UI) }
+            val level = runCatching { audio.getStreamVolume(stream) }.getOrNull()
+            val max = runCatching { audio.getStreamMaxVolume(stream) }.getOrNull()
+            ObdLog.add("홈 볼륨 — ${if (delta > 0) "+" else "-"}1 → ${level ?: "--"}/${max ?: "--"}")
+            echoVolume(IdriveHomeView.VolumeInfo(level, max, muted = false))
+        } catch (t: Throwable) {
+            ObdLog.add("홈 볼륨 — 조절 실패 (${t.javaClass.simpleName})".take(120))
+        }
+    }
+
+    /** The speaker button: mute ⇄ unmute on the same stream. */
+    private fun toggleVolumeMute() {
+        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val stream = AudioManager.STREAM_MUSIC
+        try {
+            val wasMuted = runCatching { audio.isStreamMute(stream) }.getOrDefault(false)
+            val flag = if (wasMuted) AudioManager.ADJUST_UNMUTE else AudioManager.ADJUST_MUTE
+            runCatching { audio.adjustStreamVolume(stream, flag, 0) }
+            val muted = runCatching { audio.isStreamMute(stream) }.getOrDefault(!wasMuted)
+            val level = runCatching { audio.getStreamVolume(stream) }.getOrNull()
+            val max = runCatching { audio.getStreamMaxVolume(stream) }.getOrNull()
+            ObdLog.add("홈 볼륨 — ${if (muted) "음소거" else "음소거 해제"}")
+            echoVolume(IdriveHomeView.VolumeInfo(level, max, muted))
+        } catch (t: Throwable) {
+            ObdLog.add("홈 볼륨 — 음소거 실패 (${t.javaClass.simpleName})".take(120))
+        }
+    }
+
+    /** Shows [info] now, and the unit's own answer again once it has caught up. */
+    private fun echoVolume(info: IdriveHomeView.VolumeInfo) {
+        volumeEcho = info
+        volumeEchoUntil = SystemClock.elapsedRealtime() + VOLUME_ECHO_MS
+        pushVolume()
+        handler.removeCallbacks(volumeEchoDrop)
+        handler.postDelayed(volumeEchoDrop, VOLUME_ECHO_MS)
+    }
+
+    private fun pushVolume() {
+        if (!::binding.isInitialized) return
+        runCatching { binding.homeLayer.setVolume(volumeInfo()) }
+    }
 
     private fun reportPaintFailure(where: String, error: Throwable) {
         val key = where + ":" + error.javaClass.simpleName
@@ -734,6 +828,15 @@ class LauncherActivity : ScaledActivity() {
         home.onMediaNext = { nowPlaying?.next() }
         home.onMediaPrevious = { nowPlaying?.previous() }
         home.onOpenPlayer = { openPlayer() }
+        // v5.36 — the music card's volume cluster. The unit's own numbers are what the card shows
+        // (28/30), so the same `STREAM_MUSIC` the assistant has been turning since v5.32 is what
+        // these three controls move; [refreshVolume] pushes the result back to the card at once and
+        // again after the unit's own poll has had time to answer.
+        home.onVolumeDown = { stepVolume(-1) }
+        home.onVolumeUp = { stepVolume(+1) }
+        home.onVolumeMute = { toggleVolumeMute() }
+        // The card opens with the unit's own numbers rather than an empty row.
+        pushVolume()
         // v5.28 — calling the AI (the orb or the telemetry card) leaves one line in the app's own
         // log until the microphone arrives, so the touch can be proved in the car from the settings
         // screen without a new screen: `AI 호출 — IDLE → THINKING`.
@@ -4067,6 +4170,12 @@ class LauncherActivity : ScaledActivity() {
 
         /** v5.0: how often the two new screens re-read the clock (same pace as [TopHud]). */
         private const val MODE_CLOCK_MS = 5_000L
+
+        /**
+         * v5.36 — how long the music card shows what the driver just did with the volume before the
+         * 올인원's own poll has the last word: two of its 120 ms ticks with room to spare.
+         */
+        private const val VOLUME_ECHO_MS = 1_500L
 
         /** v5.0: the screen-change fade and slide — 0.8 s, with the M light crossing it. */
         private const val MODE_FADE_MS = 800L

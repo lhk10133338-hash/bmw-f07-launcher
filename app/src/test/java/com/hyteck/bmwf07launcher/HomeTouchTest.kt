@@ -134,6 +134,52 @@ class HomeTouchTest {
         }
     }
 
+    /**
+     * v5.36 (2026-12-10) — the music card's three new controls take their own touches and do not
+     * fall through to the card's tap-to-open-player that lies under them.
+     */
+    @Test
+    fun theVolumeClusterTakesItsOwnTouches() {
+        for (tap in listOf(682f to "mute", 734f to "down", 828f to "up")) {
+            val view = laidOutHome()
+            var opened = 0
+            var muted = 0
+            var down = 0
+            var up = 0
+            view.onOpenPlayer = { opened++ }
+            view.onVolumeMute = { muted++ }
+            view.onVolumeDown = { down++ }
+            view.onVolumeUp = { up++ }
+            val press = event(MotionEvent.ACTION_DOWN, tap.first, 525f)
+            view.dispatchTouchEvent(press)
+            val release = event(MotionEvent.ACTION_UP, tap.first, 525f, press.eventTime)
+            view.dispatchTouchEvent(release)
+            press.recycle()
+            release.recycle()
+            assertEquals(
+                "the ${tap.second} button fires once",
+                1,
+                if (tap.second == "mute") muted else if (tap.second == "down") down else up
+            )
+            assertEquals("the ${tap.second} button must not open the player", 0, opened)
+        }
+    }
+
+    /** v5.36 — the `DRIVE MODE` cell is gone, so its place no longer switches the screen. */
+    @Test
+    fun theOldDriveModeCellNoLongerSwitchesTheScreen() {
+        val view = laidOutHome()
+        var switched = 0
+        view.onDriveMode = { switched++ }
+        val press = event(MotionEvent.ACTION_DOWN, 800f, 660f)
+        view.dispatchTouchEvent(press)
+        val release = event(MotionEvent.ACTION_UP, 800f, 660f, press.eventTime)
+        view.dispatchTouchEvent(release)
+        press.recycle()
+        release.recycle()
+        assertEquals("the indicator panel is a read-out, not a button", 0, switched)
+    }
+
     @Test
     fun theGapBetweenTheColumnAndTheMapBelongsToNoCard() {
         val view = laidOutHome()
