@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.hyteck.bmwf07launcher.data.Settings
 import com.hyteck.bmwf07launcher.obd.ObdLog
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -43,7 +44,13 @@ object AiDiagnostics {
                 report.append("Gemini: ").append(if (key.isNullOrBlank()) "키 없음" else AiKey.status(app))
                     .append('\n')
 
-                val speaker = AiSpeaker(app, geminiKey = { AiKey.effective(app) })
+                val speaker = AiSpeaker(
+                    app,
+                    geminiKey = { AiKey.effective(app) },
+                    voice = { Settings(app).aiVoice }
+                )
+                // v5.34 — which of the four voices this test is about to use in the car.
+                report.append("목소리: ").append(AiVoice.of(speaker.voiceName()).label()).append('\n')
                 try {
                     val answer = if (key.isNullOrBlank()) {
                         null
@@ -78,7 +85,7 @@ object AiDiagnostics {
 
                     val text = (answer as? Gemini.Answer.Text)
                         ?.let { AiAction.parse(it.text).say.ifBlank { it.text } }
-                        ?: "비엠아 음성 테스트야. 잘 들려?"
+                        ?: "음성 테스트야. 잘 들려?"
                     val latch = CountDownLatch(1)
                     var spoken = false
                     val delivered = runCatching {

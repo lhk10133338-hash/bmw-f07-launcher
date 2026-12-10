@@ -21,6 +21,21 @@ package com.hyteck.bmwf07launcher.ai
  * {"say": "강남역으로 길 안내할게.", "action": "navi_route", "params": {"query": "강남역"}}
  * ```
  *
+ * ### The driver is not addressed at all (v5.34)
+ *
+ * *비엠아* is what the **driver** calls this assistant. The model read its own name in the prompt and
+ * began answering *"비엠아, 냉각수는 92도야"*, which the car's TTS said out loud as *"BMR"* — the
+ * driver's report: *"AI가 자꾸 나를 BMR라고 불러"*. The driver then settled the rule himself:
+ * *"사용자를 지칭할 때는 지칭을 하지 말고 그냥 말만 하도록"* — no '비엠아', no 'BMR', no '운전자',
+ * no '사장님', no '너'. Rule 8 below says exactly that, and [Gemini.clean] strips an address if one
+ * slips through anyway.
+ *
+ * ### A question about the car gets the numbers, not the table (v5.34)
+ *
+ * Asking *"차 상태 어때"* made the model list every sensor it had, which ran the JSON line past the
+ * token ceiling and came back as an unreadable response. Rule 9 asks for the one or two numbers that
+ * answer the question.
+ *
  * The prompt stays a pure function of [AiCarState] plus the two things the driver can see but the
  * sensors cannot (the screen and whether music is playing), so it can be read and tested without the
  * car: the test asserts that the JSON in the prompt is the same string the model is handed, that a
@@ -74,7 +89,12 @@ object AiPrompt {
             append("6. 할 수 있는 일은 거절하지 마. 아래 action 중 하나로 실행하고, 잡담·질문은 say로만 답해.\n")
             append("7. 답은 반드시 JSON 한 줄로만: ")
             append("{\"say\":\"할 말\",\"action\":\"action 이름 또는 none\",\"params\":{...}}. ")
-            append("행동이 없으면 action은 \"none\". JSON 밖에 아무 말도 쓰지 마.\n\n")
+            append("행동이 없으면 action은 \"none\". JSON 밖에 아무 말도 쓰지 마.\n")
+            append("8. '비엠아'는 운전자가 너를 부르는 호출어일 뿐이야. 답할 때 운전자를 '비엠아', ")
+            append("'BMR', '운전자', '사장님', '너' 같은 어떤 호칭으로도 부르거나 지칭하지 마. ")
+            append("호칭 없이 바로 할 말만 반말로 답해. (예: '냉각수는 92도야. 정상이야.')\n")
+            append("9. 차량 상태를 물으면 센서를 전부 나열하지 마. 질문에 답하는 핵심 값 1~2개만 ")
+            append("숫자와 함께 말하고 나머지는 생략해. '전부 정상이야'처럼 뭉뚱그리지도 마.\n\n")
 
             append("실행할 수 있는 action:\n")
             append("- navi_route, navi_search : 길안내/장소검색. params {\"query\":\"목적지나 검색어\"}\n")
@@ -99,7 +119,9 @@ object AiPrompt {
             append("운전자: \"유튜브 틀어줘\" → ")
             append("{\"say\":\"유튜브 열게.\",\"action\":\"launch_app\",\"params\":{\"app\":\"유튜브\"}}\n")
             append("운전자: \"냉각수 온도 괜찮아?\" → ")
-            append("{\"say\":\"냉각수는 92도야. 정상이야.\",\"action\":\"none\"}")
+            append("{\"say\":\"냉각수는 92도야. 정상이야.\",\"action\":\"none\"}\n")
+            append("운전자: \"차 상태 어때?\" → ")
+            append("{\"say\":\"냉각수 92도, 배터리 13.1볼트. 둘 다 정상이야.\",\"action\":\"none\"}")
         }
     }
 

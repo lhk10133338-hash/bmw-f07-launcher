@@ -14,6 +14,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.provider.Settings as AndroidSettings
+import android.speech.SpeechRecognizer
 import android.util.Log
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -27,6 +28,7 @@ import com.hyteck.bmwf07launcher.ai.AiDiagnostics
 import com.hyteck.bmwf07launcher.ai.AiHotkey
 import com.hyteck.bmwf07launcher.ai.AiKey
 import com.hyteck.bmwf07launcher.ai.AiSecrets
+import com.hyteck.bmwf07launcher.ai.AiVoice
 import com.hyteck.bmwf07launcher.data.AppRepository
 import com.hyteck.bmwf07launcher.data.Preset
 import com.hyteck.bmwf07launcher.data.LauncherMode
@@ -962,8 +964,8 @@ class SettingsActivity : ScaledActivity() {
     private fun setupAi() {
         updateAiUi(null)
         binding.etAiKey.setText("")
-        binding.switchAiWake.isChecked = false
-        binding.switchAiWake.isEnabled = false
+        setupAiVoice()
+        setupAiWake()
 
         binding.btnAiKeySave.setOnClickListener {
             val typed = binding.etAiKey.text?.toString()?.trim().orEmpty()
@@ -999,6 +1001,70 @@ class SettingsActivity : ScaledActivity() {
         }
 
         setupAiKey()
+    }
+
+    // ------------------------------------------------ AI 목소리 (v5.34)
+
+    /**
+     * v5.34 (2026-12-10) — the four voices, one tap each.
+     *
+     * *"목소리가 너무 저 톤이라 밝은 목소리로 바꿔줘"* — and the driver asked to choose it *in the
+     * car*, so the choice is saved the moment it is tapped and the test button below speaks in it
+     * right away. The strings are [AiVoice]'s own words (`Zephyr · 밝고 경쾌`), so the label and the
+     * name Google receives cannot drift apart.
+     */
+    private fun setupAiVoice() {
+        binding.voiceGroup.check(
+            when (AiVoice.of(settings.aiVoice)) {
+                AiVoice.ZEPHYR -> R.id.rbVoiceZephyr
+                AiVoice.LEDA -> R.id.rbVoiceLeda
+                AiVoice.AOEDE -> R.id.rbVoiceAoede
+                AiVoice.KORE -> R.id.rbVoiceKore
+            }
+        )
+        binding.voiceGroup.setOnCheckedChangeListener { _, checkedId ->
+            val picked = when (checkedId) {
+                R.id.rbVoiceZephyr -> AiVoice.ZEPHYR
+                R.id.rbVoiceLeda -> AiVoice.LEDA
+                R.id.rbVoiceAoede -> AiVoice.AOEDE
+                R.id.rbVoiceKore -> AiVoice.KORE
+                else -> null
+            } ?: return@setOnCheckedChangeListener
+            if (picked.code == settings.aiVoice) return@setOnCheckedChangeListener
+            settings.aiVoice = picked.code
+            toast(getString(R.string.ai_voice_saved, picked.label()))
+            ObdLog.add("AI 목소리 — ${picked.label()} 선택")
+        }
+    }
+
+    /**
+     * v5.34 (2026-12-10) — *"이번에 호출어 기능도 넣어줘"*: the switch, and the truth about it.
+     *
+     * The line under the switch says which of three states this unit is in — no recognition service
+     * at all, no microphone permission, or listening — because a wake word that silently does
+     * nothing is the one outcome the driver cannot diagnose from the driver's seat.
+     */
+    private fun setupAiWake() {
+        binding.switchAiWake.isChecked = settings.aiWake
+        binding.tvAiWakeStatus.text = wakeStatusLine()
+        binding.switchAiWake.setOnCheckedChangeListener { _, checked ->
+            settings.aiWake = checked
+            binding.tvAiWakeStatus.text = wakeStatusLine()
+            toast(getString(if (checked) R.string.ai_wake_on else R.string.ai_wake_off))
+            ObdLog.add("호출어 상시 듣기 — ${if (checked) "켬" else "끔"}")
+        }
+    }
+
+    /** What the call-word switch can honestly promise on this unit, right now. */
+    private fun wakeStatusLine(): String {
+        val engine = runCatching { SpeechRecognizer.isRecognitionAvailable(this) }.getOrDefault(false)
+        val mic = micGranted()
+        return when {
+            !engine -> getString(R.string.ai_wake_no_engine)
+            !mic -> "마이크 권한이 없어 호출어를 못 들어 — 위의 마이크 버튼으로 허용해 줘"
+            settings.aiWake -> "켜짐 — 런처 화면에서 \"비엠아\"를 기다려. 대화가 시작되면 마이크를 놓아 줘"
+            else -> "꺼짐 — 스위치를 켜면 런처 화면에서 \"비엠아\"를 들어"
+        }
     }
 
     // --------------------------------------------------- AI 호출 키 (v5.32)
@@ -1091,6 +1157,7 @@ class SettingsActivity : ScaledActivity() {
         try {
             val mic = getString(if (micGranted()) R.string.ai_mic_granted else R.string.ai_mic_needed)
             binding.tvAiKeyStatus.text = AiKey.status(this) + " · " + mic
+            if (::binding.isInitialized) binding.tvAiWakeStatus.text = wakeStatusLine()
             if (message != null) binding.tvAiResult.text = message
         } catch (t: Throwable) {
             ObdLog.add("AI 설정 화면 갱신 실패 (${t.javaClass.simpleName})")

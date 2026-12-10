@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * v5.29 (2026-12-08) — the answer, out loud in Korean.
  * v5.33 (2026-12-10) — the answer is spoken by Gemini itself, and the unit's engine is the net
  * under it.
+ * v5.34 (2026-12-10) — and it speaks in the voice the driver chose ([AiVoice], `Zephyr` by default).
  *
  * The unit is a Chinese-firmware head unit, so a Korean voice is not guaranteed, and the Google
  * TTS APK the driver tried to install was refused (system signature / architecture). v5.33
@@ -41,8 +42,17 @@ class AiSpeaker(
      * v5.33 — the Gemini key to speak with, read per sentence so a key typed in the settings screen
      * takes effect on the very next answer. Null or blank → the unit's own TTS engine, as in v5.29.
      */
-    private val geminiKey: (() -> String?)? = null
+    private val geminiKey: (() -> String?)? = null,
+    /**
+     * v5.34 — the voice to read with, read per sentence for the same reason as [geminiKey]: the
+     * driver picks `Zephyr`/`Leda`/`Aoede`/`Kore` in the settings screen and the very next answer
+     * uses it. Unknown or blank → [AiGeminiTts.VOICE] (`Zephyr`).
+     */
+    private val voice: () -> String = { AiGeminiTts.VOICE }
 ) : AiSession.Speaker {
+
+    /** The voice this build will ask for now — the settings screen shows it beside the choices. */
+    fun voiceName(): String = AiVoice.of(runCatching { voice() }.getOrNull()).code
 
     // ------------------------------------------------------------- legacy engine
 
@@ -80,7 +90,7 @@ class AiSpeaker(
     @Volatile
     private var lastEngine: String = ""
 
-    /** `"Gemini TTS (gemini-3.8-flash-tts, Kore)"`, `"기기 TTS"`, or `""` before the first turn. */
+    /** `"Gemini TTS (gemini-3.8-flash-tts, Zephyr)"`, `"기기 TTS"`, or `""` before the first turn. */
     fun lastEngine(): String = lastEngine
 
     override fun speak(text: String, done: (Boolean) -> Unit) {
@@ -111,7 +121,7 @@ class AiSpeaker(
         val gemini = if (runCatching { geminiKey?.invoke() }.getOrNull().isNullOrBlank()) {
             "Gemini 키 없음 — 기기 TTS만"
         } else {
-            "Gemini 직접 음성 ${AiGeminiTts.VOICE} 사용 (실패하면 기기 TTS)"
+            "Gemini 직접 음성 ${AiVoice.of(voiceName()).label()} 사용 (실패하면 기기 TTS)"
         }
         val engines = runCatching { tts?.engines }.getOrNull() ?: runCatching {
             TextToSpeech(context, null).let { probe ->
@@ -166,7 +176,8 @@ class AiSpeaker(
         }
         val thread = Thread {
             val started = SystemClock.elapsedRealtime()
-            val clip = runCatching { AiGeminiTts(key).synthesize(text) }.getOrNull()
+            val chosen = voiceName()
+            val clip = runCatching { AiGeminiTts(key).synthesize(text, chosen) }.getOrNull()
             if (token.cancelled) {
                 finish(false)
                 return@Thread

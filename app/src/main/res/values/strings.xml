@@ -134,8 +134,18 @@
     <string name="ai_key_hotkey_saved">AI 호출 키를 %1$s 로 지정했어</string>
     <string name="ai_key_hotkey_cleared">AI 호출 키를 해제했어</string>
     <string name="ai_key_hotkey_hint">런처 화면에서는 이 키를 누르면 바로 비엠아가 듣고, 내비·음악 같은 다른 앱 화면에서는 접근성 서비스가 켜져 있을 때 같은 키로 불러옵니다. 볼륨·전원·홈·뒤로·통화 키는 지정할 수 없어요. 핸들 음성 버튼이 Voice Command 를 보내면 그대로 받습니다.</string>
-    <string name="ai_wake_switch">호출어 "비엠아" — 다음 버전</string>
-    <string name="ai_hint">홈 화면 오른쪽 아래 오브나 차량 정보 카드를 누르면 5초 안에 말한 질문을 듣고, 차량 센서값과 함께 제미나이에 보내 짧게 답합니다. 대답하는 동안 음악은 잠시 멈추고, 끝나면 아까 재생하던 곡만 다시 재생합니다. 마이크는 그 몇 초 동안만 켜집니다. 호출어 "비엠아" 상시 감지는 오프라인 음성 모델이 필요해 다음 단계로 미뤘습니다.</string>
+    <string name="ai_voice_title">AI 목소리 (Gemini TTS)</string>
+    <string name="ai_voice_zephyr">Zephyr · 밝고 경쾌</string>
+    <string name="ai_voice_leda">Leda · 젊고 또렷</string>
+    <string name="ai_voice_aoede">Aoede · 산뜻·부드러움</string>
+    <string name="ai_voice_kore">Kore · 차분한 저톤</string>
+    <string name="ai_voice_hint">고른 목소리는 다음 대답부터 바로 쓰여. 아래 테스트를 누르면 이 목소리로 대답해.</string>
+    <string name="ai_voice_saved">AI 목소리를 %1$s 로 바꿨어</string>
+    <string name="ai_wake_switch">호출어 "비엠아" 상시 듣기</string>
+    <string name="ai_wake_on">호출어 듣기 켬 — 세팅 화면에서만 마이크를 써</string>
+    <string name="ai_wake_off">호출어 듣기 꺼</string>
+    <string name="ai_wake_no_engine">이 올인원에는 음성인식 서비스가 없어 호출어를 들을 수 없어 — 언제든 다시 켜 볼 수 있어</string>
+    <string name="ai_hint">홈 화면 오른쪽 아래 오브나 차량 정보 카드를 누르면 5초 안에 말한 질문을 듣고, 차량 센서값과 함께 제미나이에 보내 짧게 답합니다. 대답하는 동안 음악은 잠시 멈추고, 끝나면 아까 재생하던 곡만 다시 재생합니다. 호출어 "비엠아" 상시 듣기를 켜면 런처 화면에 있는 동안 "비엠아"(BMR·비엠알·BM아 포함)를 듣고 대화를 시작하며, 대화 중에는 호출어 마이크를 즉시 놓아 줍니다.</string>
 
     <string name="section_presets">독 프리셋</string>
     <string name="section_intro">시작 인트로</string>

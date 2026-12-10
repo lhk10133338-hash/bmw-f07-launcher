@@ -26,8 +26,13 @@ import java.util.Base64
  *  - `gemini-2.5-flash-preview-tts`  — 33 s for the same sentence: unusable in a car;
  *  - `gemini-3.1-flash-tts-preview`  — 22 s, and it answers raw `audio/L16;rate=24000`: also out.
  *
- * The voice is **Kore**, the Korean-capable prebuilt voice; `Aoede` answered the same sentence in
- * the same 3.3 s (measured), and [VOICE] can be changed without touching the rest.
+ * The voice is **Zephyr** (v5.34), the bright one: v5.33 shipped **Kore**, the Korean-capable
+ * prebuilt voice, and the driver's report from the car was *"목소리가 너무 저 톤이라 밝은 목소리로
+ * 바꿔줘"*. All four voices in [AiVoice] answered the same Korean sentence with `audio/wav` on
+ * 2026-12-10 (Zephyr 2.7 s, Leda 2.6 s, Aoede 2.7 s); the `429`s between them were the free tier's
+ * ten-requests-a-day cap on this model, not a blocked voice name. The voice is a parameter of
+ * [synthesize] and comes from the driver's choice in the settings screen ([AiVoice]), so
+ * `Zephyr`, `Leda`, `Aoede` and `Kore` can all be picked without touching the rest of this class.
  *
  * `audio/wav` is returned whole, header included, and [AiTtsAudio.parse] reads the rate and channel
  * count out of that header instead of assuming them; the raw `audio/L16` shape (the 2.5/preview
@@ -214,8 +219,11 @@ class AiGeminiTts(private val apiKey: String) {
          */
         val MODELS = listOf("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts")
 
-        /** The Korean prebuilt voice. */
-        const val VOICE = "Kore"
+        /**
+         * The voice a call uses when the driver has not chosen one: [AiVoice.DEFAULT] (`Zephyr`).
+         * A caller that reads the settings passes its own name to [synthesize] instead.
+         */
+        const val VOICE = "Zephyr"
 
         fun endpoint(model: String): String =
             "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"

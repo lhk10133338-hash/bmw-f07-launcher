@@ -391,7 +391,11 @@ class PreviewRenderTest {
         binding.tvAiKeyAssigned.text = "AI 호출 키: VOICE_ASSIST (231)"
         binding.tvAiKeyCapture.visibility = android.view.View.VISIBLE
         binding.tvAiKeyCapture.text = "지금 부르고 싶은 버튼을 눌러 주세요 — BACK 은 취소"
-        binding.tvVersion.text = "BMW MN-Launcher v5.32 · 2560×720 / Android 14"
+        // v5.34 — the voice chooser (bright one selected) and the call-word state line.
+        binding.voiceGroup.check(R.id.rbVoiceZephyr)
+        binding.switchAiWake.isChecked = true
+        binding.tvAiWakeStatus.text = "켜짐 — 런처 화면에서 \"비엠아\"를 기다려. 대화가 시작되면 마이크를 놓아 줘"
+        binding.tvVersion.text = "BMW MN-Launcher v5.34 · 2560×720 / Android 14"
 
         val block = binding.aiBlock
         val width = 2560
@@ -407,7 +411,7 @@ class PreviewRenderTest {
         canvas.translate(14f, 20f)
         block.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher_v5.32_AiSettings.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher_v5.34_AiSettings.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
         assertTrue("the block must have height (${block.measuredHeight})", block.measuredHeight > 200)

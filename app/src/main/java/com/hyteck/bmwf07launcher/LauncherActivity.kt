@@ -47,6 +47,7 @@ import com.hyteck.bmwf07launcher.ai.AiHotkey
 import com.hyteck.bmwf07launcher.ai.AiInvoke
 import com.hyteck.bmwf07launcher.ai.AiScreen
 import com.hyteck.bmwf07launcher.ai.AiSession
+import com.hyteck.bmwf07launcher.ai.AiWakeListener
 import com.hyteck.bmwf07launcher.ai.AiKey
 import com.hyteck.bmwf07launcher.data.AppInfo
 import com.hyteck.bmwf07launcher.data.AppRepository
@@ -396,6 +397,15 @@ class LauncherActivity : ScaledActivity() {
     private var aiAssistant: AiAssistant? = null
 
     /**
+     * v5.34 (2026-12-10) — the call word *"비엠아"* heard on this screen.
+     *
+     * Owned by the activity because the activity knows when the launcher is really in front
+     * ([onResume]/[onPause]) and when an AI turn owns the microphone ([startAiTurn] and the phase
+     * callback). Null until [setupModeScreens] has run, which is also when the screens do.
+     */
+    private var aiWakeListener: AiWakeListener? = null
+
+    /**
      * v5.32 (2026-12-09) — the button the driver assigned to call "비엠아".
      *
      * Read once per resume instead of on every key: `dispatchKeyEvent` sees every press of every
@@ -466,6 +476,8 @@ class LauncherActivity : ScaledActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             ObdLog.add(if (granted) "AI 마이크 권한 허용됨" else "AI 마이크 권한 거부됨")
             if (granted) {
+                // v5.34 — the call-word listener needed the same permission; it starts now too.
+                startWakeIfWanted()
                 runAiTurn()
             } else {
                 // The orb was put in LISTENING for the prompt; a refused microphone returns it to
@@ -738,6 +750,11 @@ class LauncherActivity : ScaledActivity() {
                         AiSession.Phase.SPEAKING -> AiOrbView.State.SPEAKING
                     }
                 )
+                // v5.34 — the call-word listener yields the microphone for the whole turn and takes
+                // it back only once the turn is truly over (a beat after IDLE, so `AiRecorder`'s
+                // microphone is closed first).
+                if (phase == AiSession.Phase.IDLE) aiWakeListener?.resume()
+                else aiWakeListener?.pause("AI 대화")
             },
             onOutcome = { outcome ->
                 // What was not spoken is shown: a unit without a Korean voice still answers.
@@ -757,6 +774,18 @@ class LauncherActivity : ScaledActivity() {
         home.onAiTap = { startAiTurn() }
         // A finger on the orb itself is the same entry as a finger on the telemetry card.
         home.aiOrb.onTap = { startAiTurn() }
+
+        // v5.34 — *"이번에 호출어 기능도 넣어줘"*: the call word "비엠아" heard while the launcher is on
+        // screen. The listener opens the microphone only on this screen, gives it up for every AI
+        // turn (above), and reports honestly in the settings screen when this unit has no recogniser
+        // at all (see [AiWakeListener]).
+        aiWakeListener = AiWakeListener(
+            context = this,
+            onWake = { heard ->
+                ObdLog.add("AI 호출 — 호출어 \"$heard\"")
+                startAiTurn()
+            }
+        )
 
         val sport = binding.sportLayer
         sport.onRailPick = { item -> onRailPick(item) }
@@ -818,6 +847,9 @@ class LauncherActivity : ScaledActivity() {
             runCatching { micPermission.launch(Manifest.permission.RECORD_AUDIO) }
             return
         }
+        // v5.34 — the microphone changes hands here and nowhere else: the call-word recogniser is
+        // closed before the recorder opens, which is the one failure this feature must not cause.
+        aiWakeListener?.pause("AI 대화")
         // Immediate feedback: the turn's own LISTENING phase arrives with the first audio frame,
         // and the driver's finger should not wait for it.
         if (::binding.isInitialized) binding.homeLayer.setAiState(AiOrbView.State.LISTENING)
@@ -833,6 +865,30 @@ class LauncherActivity : ScaledActivity() {
             return
         }
         startAiTurn()
+    }
+
+    /**
+     * v5.34 — starts the call-word listener when the driver asked for it and this unit can do it.
+     *
+     * Called from [onResume] and from the microphone permission's result: a switch that is on but
+     * has no permission yet is the one state where the driver would think the feature is broken.
+     */
+    private fun startWakeIfWanted() {
+        val listener = aiWakeListener ?: return
+        // The first `onResume` can arrive before the preferences are read (v5.33's guarded
+        // `aiHotkey` access above is the same case): nothing to start yet, and nothing to crash.
+        if (!::settings.isInitialized) return
+        if (!settings.aiWake) {
+            listener.stop()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            listener.stop()
+            return
+        }
+        listener.start()
     }
 
     private fun onRailPick(item: ModeRail.Item) {
@@ -3552,6 +3608,8 @@ class LauncherActivity : ScaledActivity() {
         // v5.32 — a button assigned in the settings screen takes effect on the way back.
         if (::settings.isInitialized) aiHotkey = settings.aiKeyCode
         lastResumeAt = SystemClock.elapsedRealtime()
+        // v5.34 — back on screen: listen for the call word again if the driver wants it.
+        startWakeIfWanted()
         applyImmersive()
         // v4.13: coming back from the drawer, the settings screen or another window (the reverse
         // camera) leaves the mark where it was; only the clock's menu rule is re-evaluated.
@@ -3683,6 +3741,8 @@ class LauncherActivity : ScaledActivity() {
     override fun onPause() {
         super.onPause()
         visible = false
+        // v5.34 — off screen (navi, music, settings): the microphone is not ours to hold.
+        aiWakeListener?.pause("화면 밖")
         closePanePanels()
         handler.removeCallbacks(restoreRunnable)
     }
@@ -3693,6 +3753,8 @@ class LauncherActivity : ScaledActivity() {
         // v5.29 — the assistant's thread and any sentence being spoken end with the launcher.
         aiAssistant?.shutdown()
         aiAssistant = null
+        aiWakeListener?.shutdown()
+        aiWakeListener = null
         wakeToken++
         closeWake()
         handler.removeCallbacks(modeClockTick)

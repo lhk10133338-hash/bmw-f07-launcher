@@ -661,6 +661,69 @@
                     android:textColorHint="@color/text_secondary"
                     android:textSize="12sp" />
 
+                <!--
+                    v5.34 (2026-12-10) — the voice the answer is read in. Four names, one tap each,
+                    saved the moment it is chosen; the test button below then speaks in that voice,
+                    so the driver can hear the difference without leaving the settings screen.
+                -->
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/ai_voice_title"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp" />
+
+                <RadioGroup
+                    android:id="@+id/voiceGroup"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <RadioButton
+                        android:id="@+id/rbVoiceZephyr"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/ai_voice_zephyr"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+
+                    <RadioButton
+                        android:id="@+id/rbVoiceLeda"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/ai_voice_leda"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+
+                    <RadioButton
+                        android:id="@+id/rbVoiceAoede"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/ai_voice_aoede"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+
+                    <RadioButton
+                        android:id="@+id/rbVoiceKore"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/ai_voice_kore"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+                </RadioGroup>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/ai_voice_hint"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="10sp" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -697,12 +760,19 @@
                     android:id="@+id/switchAiWake"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:enabled="false"
                     android:paddingTop="6dp"
                     android:paddingBottom="2dp"
                     android:text="@string/ai_wake_switch"
-                    android:textColor="@color/text_secondary"
+                    android:textColor="@color/text_primary"
                     android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/tvAiWakeStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text=""
+                    android:textColor="@color/text_secondary"
+                    android:textSize="10sp" />
 
                 <TextView
                     android:layout_width="match_parent"

@@ -1,6 +1,7 @@
 package com.hyteck.bmwf07launcher.data
 
 import android.content.Context
+import com.hyteck.bmwf07launcher.ai.AiVoice
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -212,8 +213,34 @@ class Settings(context: Context) {
         get() = prefs.getInt(KEY_AI_KEY_CODE, 0)
         set(value) = write { it.putInt(KEY_AI_KEY_CODE, value) }
 
-    /** Forgets the assigned button, so no key calls the assistant until one is set again. */
+    /**
+     * Forgets the assigned button, so no key calls the assistant until one is set again. */
     fun clearAiKey() = write { it.remove(KEY_AI_KEY_CODE) }
+
+    /**
+     * v5.34 (2026-12-10) — which of Gemini's voices reads the answer out loud.
+     *
+     * Stored as the voice name (`Zephyr`), and read back through [AiVoice.of], so a preference typed
+     * by hand or left over from another build still resolves to a voice that exists: an installation
+     * that never opened the setting speaks with [AiVoice.DEFAULT] (`Zephyr`, 밝고 경쾌), and the
+     * v5.33 voice (`Kore`) is one tap away in the settings screen.
+     */
+    var aiVoice: String
+        get() = AiVoice.of(prefs.getString(KEY_AI_VOICE, null)).code
+        set(value) = putString(KEY_AI_VOICE, AiVoice.of(value).code)
+
+    /**
+     * v5.34 (2026-12-10) — does the launcher listen for the call word *"비엠아"* while it is on screen?
+     *
+     * On by default, because the driver asked for it (*"이번에 호출어 기능도 넣어줘"*). The listener
+     * itself refuses to open the microphone on a unit without a recognition service and says so in
+     * the settings screen ([com.hyteck.bmwf07launcher.ai.AiWakeListener.status]), so a build where the
+     * feature cannot work is quiet instead of broken; this switch is how the driver turns it off if
+     * the system recogniser's beep or its network use is not welcome in the car.
+     */
+    var aiWake: Boolean
+        get() = prefs.getBoolean(KEY_AI_WAKE, true)
+        set(value) = write { it.putBoolean(KEY_AI_WAKE, value) }
 
     var introEnabled: Boolean
         get() = prefs.getBoolean(KEY_INTRO, true)
@@ -412,6 +439,8 @@ class Settings(context: Context) {
         private const val KEY_OBD_NAME = "obd_adapter_name"
         private const val KEY_OBD_TRANSPORT = "obd_transport"
         private const val KEY_AI_KEY_CODE = "ai_key_code"
+        private const val KEY_AI_VOICE = "ai_voice"
+        private const val KEY_AI_WAKE = "ai_wake"
         private const val KEY_INTRO = "intro_enabled"
         private const val KEY_INTRO_SKIP_RETURN = "intro_skip_return"
         private const val KEY_INTRO_URI = "intro_uri"

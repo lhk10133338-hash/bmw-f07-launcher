@@ -45,9 +45,14 @@ class AiAssistant(
     private val recorder = AiRecorder(appContext)
     /**
      * v5.33 — the sentence is spoken by Gemini itself; the key is read per answer so one typed in
-     * the settings screen is used on the next turn.
+     * the settings screen is used on the next turn. v5.34 — the voice is read the same way, so the
+     * driver can switch `Zephyr`/`Leda`/`Aoede`/`Kore` in the car and hear it on the next answer.
      */
-    private val speaker = AiSpeaker(appContext, geminiKey = { AiKey.effective(appContext) })
+    private val speaker = AiSpeaker(
+        appContext,
+        geminiKey = { AiKey.effective(appContext) },
+        voice = { Settings(appContext).aiVoice }
+    )
     private val media = AiMediaGate(appContext, musicCard)
 
     /**

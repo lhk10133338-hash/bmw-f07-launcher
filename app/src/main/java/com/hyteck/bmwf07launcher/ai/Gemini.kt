@@ -32,10 +32,16 @@ import java.util.Base64
  *
  * Three more deliberate things:
  *
+ *  - **v5.34** — `maxOutputTokens` is 500 (a full-sensor answer was cut at 300 and read as an
+ *    unreadable response), and a `SERVER` failure retries twice and then tries the next model name;
  *  - **the key travels in a header** (`x-goog-api-key`), never in the URL — a URL ends up in
  *    `HttpURLConnection`'s own exception messages and in the log;
- *  - **one retry on 503** — the live API answered *"high demand … try again later"* twice during
- *    this build's checks, and a second attempt a second later succeeded;
+ *  - **retries on a server error, then the next model name** (v5.34) — the live API answered
+ *    *"high demand … try again later"* during this build's checks, and the car's own log showed
+ *    `SERVER HTTP 503 UNAVAILABLE` reaching the driver as *"구글 쪽에 문제가 있는 것 같아"*. A
+ *    `503` is about one model's capacity, not about the key, so a `SERVER` failure is retried twice
+ *    with a second between attempts and then walked down [MODELS] like a `404`; only a failure that
+ *    is not about the model ends the turn early;
  *  - **no exception escapes**: every failure becomes [Answer.Failure] with a kind the assistant
  *    turns into one short Korean sentence.
  */
@@ -84,10 +90,17 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
         send(json = false) { model, json -> buildTextRequest(system, text, model, json) }
 
     /**
-     * One request, walked down [MODELS] when a name is gone, and retried once on a 503.
+     * One request, walked down [MODELS] when a name is gone **or the model is over capacity**
+     * (v5.34), and retried [SERVER_RETRIES] times on a server error first.
      *
      * [build] produces the body for a given model name, so the audio call and the ping share this
      * loop instead of each writing its own fallback logic.
+     *
+     * Why a `503` walks on: the car's log of 2026-12-10 shows `SERVER HTTP 503 UNAVAILABLE` from
+     * `gemini-3.5-flash-lite` reaching the driver as *"구글 쪽에 문제가 있는 것 같아"*, while the
+     * same key answered `200` from `gemini-flash-lite-latest` minutes later. A `503` says *this
+     * model is busy*, so the next name is tried before the driver is told anything; a `401`/`429`/
+     * `400`/network failure would fail the same way on every name and ends the turn at once.
      */
     private fun send(json: Boolean, build: (String, Boolean) -> String): Answer {
         if (apiKey.isBlank()) return Answer.Failure(Answer.Kind.NO_KEY)
@@ -96,31 +109,42 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
         for (model in MODELS) {
             tried++
             var body = build(model, json)
-            var first = post(model, body)
+            var result = post(model, body)
             // v5.32 — a `responseMimeType` this model/generation does not accept is a 400 and
             // nothing else: the same request without it is the v5.31 shape, which the model still
             // answers (the prompt itself asks for the JSON object).
-            if (json && first is Answer.Failure && first.kind == Answer.Kind.BAD_REQUEST) {
+            if (json && result is Answer.Failure && result.kind == Answer.Kind.BAD_REQUEST) {
                 body = build(model, false)
-                first = post(model, body)
+                result = post(model, body)
             }
-            if (first is Answer.Text) return first
-            var failure = first as Answer.Failure
-            // 503: the model is momentarily over capacity. One more try after a pause.
-            if (failure.kind == Answer.Kind.SERVER && failure.detail.contains("503")) {
+            if (result is Answer.Text) return result
+            // 503: the model is momentarily over capacity. Two more tries, a second apart.
+            var retries = 0
+            while (result is Answer.Failure && result.kind == Answer.Kind.SERVER &&
+                retries < SERVER_RETRIES
+            ) {
+                retries++
                 sleep(RETRY_PAUSE_MS)
-                val again = post(model, body)
-                if (again is Answer.Text) return again
-                failure = again as Answer.Failure
+                result = post(model, body)
+            }
+            if (result is Answer.Text) return result
+            var failure = result as Answer.Failure
+            if (retries > 0) {
+                failure = failure.copy(detail = "${failure.detail} (재시도 ${retries}회)".trim())
             }
             last = failure
-            if (failure.kind != Answer.Kind.MODEL_GONE) return failure
-            // The name itself is not in this project's catalogue: the next name may be.
+            // Gone (404) or over capacity (503): another name may answer. Anything else — a bad
+            // key, a quota, a refused prompt, no network — would fail the same way everywhere.
+            if (failure.kind != Answer.Kind.MODEL_GONE && failure.kind != Answer.Kind.SERVER) {
+                return failure
+            }
         }
-        if (tried > 1) {
-            return Answer.Failure(Answer.Kind.MODEL_GONE, "${last.detail} (${MODELS.joinToString("/")})")
+        // Every name was tried: the detail names them, so the car's log photo says what happened.
+        return if (tried > 1) {
+            Answer.Failure(last.kind, "${last.detail} (${MODELS.joinToString("→")})".trim())
+        } else {
+            last
         }
-        return last
     }
 
     // -------------------------------------------------------------- request body
@@ -183,8 +207,13 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
     )
 
     /**
-     * Low temperature, 300 tokens — a spoken answer is two sentences, and the ceiling also caps how
+     * Low temperature, 500 tokens — a spoken answer is two sentences, and the ceiling also caps how
      * long the driver waits. No `thinkingConfig`: these models answer it with `400`.
+     *
+     * v5.34 — 300 became 500: a car question that asks about all eleven sensors made the model
+     * write a JSON line that ran past 300 tokens and came back cut in half, which [parseAnswer]
+     * read as *"unreadable response"* and the driver heard as *"구글 쪽에 문제가 있는 것 같아"*. The
+     * sentence is still one line; the room is for the JSON around it.
      *
      * v5.32 — [json] adds `responseMimeType: application/json` so the `{"say":…,"action":…}` line
      * comes back as one object rather than as prose around it. The ping leaves it off: it asks for
@@ -192,7 +221,7 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
      */
     private fun generationConfig(json: Boolean = true): JSONObject = JSONObject().apply {
         put("temperature", 0.4)
-        put("maxOutputTokens", 300)
+        put("maxOutputTokens", MAX_OUTPUT_TOKENS)
         if (json) put("responseMimeType", "application/json")
     }
 
@@ -255,7 +284,14 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
         /** A spoken answer is small; a player-side stall is not worth the driver's wait. */
         private const val READ_TIMEOUT_MS = 25_000
 
-        private const val RETRY_PAUSE_MS = 900L
+        /** A second between attempts: the live API's "try again later" clears in about that long. */
+        private const val RETRY_PAUSE_MS = 1_000L
+
+        /** v5.34 — attempts per model after the first one; a still-busy model then yields to the next. */
+        private const val SERVER_RETRIES = 2
+
+        /** v5.34 — enough room for the JSON around a two-sentence answer (was 300). */
+        const val MAX_OUTPUT_TOKENS = 500
 
         /**
          * The answer text out of a `generateContent` response.
@@ -299,13 +335,56 @@ class Gemini(private val apiKey: String) : AiSession.Llm {
             return Answer.Text(clean(answer), model)
         }
 
-        /** `*`, `#`, a leading dash and doubled spaces are markup a spoken answer does not need. */
-        fun clean(text: String): String = text
-            .replace("*", "")
-            .replace("#", "")
-            .replace("\n", " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        /**
+         * `*`, `#`, a leading dash and doubled spaces are markup a spoken answer does not need — and
+         * a sentence that begins by addressing the driver loses that address (v5.34).
+         *
+         * The driver's two corrections of 2026-12-10: *"AI가 자꾸 나를 BMR라고 불러"* and then
+         * *"사용자를 지칭할 때는 지칭을 하지 말고 그냥 말만 하도록"*. *비엠아* is what the driver calls
+         * the assistant, so a model that opens with *"비엠아, 냉각수는 92도야"* is naming the wrong
+         * person, and the TTS says that name out loud. The system prompt now forbids every form of
+         * address (rule 8); this is the second line of defence, and it runs on every sentence the
+         * assistant is about to speak — both the plain-text answer and the `say` field of the JSON
+         * one.
+         *
+         * Only the **start** of the sentence is touched, and the address words need the comma (or
+         * the exclamation, tilde, colon) that follows an address — so *"운전자는 안전벨트를"* keeps
+         * its subject, while *"운전자, 밥은 먹었어?"* loses the address. A sentence that talks *about*
+         * a name ("비엠아라고 부르면 돼") keeps it.
+         */
+        fun clean(text: String): String {
+            var out = text
+                .replace("*", "")
+                .replace("#", "")
+                .replace("\n", " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            // Twice at most: "비엠아, 비엠아," is one bad habit, not two sentences.
+            repeat(2) {
+                out = ADDRESS_AT_START.replace(out, "").trim()
+                out = CALL_AT_START.replace(out, "").trim()
+            }
+            return out
+        }
+
+        /**
+         * The ways the model addresses the driver by the assistant's own name: 비엠아 / 비엠알 /
+         * BMR / BMR아. Safe to strip even without a comma, because none of them can start a normal
+         * Korean sentence about something else.
+         */
+        private val CALL_AT_START = Regex(
+            "^\\s*(비엠아야|비엠아|비엠알|bmr아|bmr|비엠)\\s*[,!?~.…·:]?\\s*",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Every other form of address the driver ruled out — *"'운전자', '사장님', '너' 등 어떠한
+         * 호칭으로도"*. These need the punctuation after them, because the same words begin ordinary
+         * sentences ("운전자는", "너는").
+         */
+        private val ADDRESS_AT_START = Regex(
+            "^\\s*(운전자|운전자님|사장님|사장|고객님|손님|너|당신|어이)\\s*[,!?~.…·:]\\s*"
+        )
 
         /** Google's error envelope → the kind the assistant has a sentence for. */
         fun parseFailure(code: Int, body: String): Answer.Failure {
