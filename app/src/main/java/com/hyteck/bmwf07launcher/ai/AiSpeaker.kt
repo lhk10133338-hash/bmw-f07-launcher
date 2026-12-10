@@ -35,6 +35,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * One sentence at a time: a new [speak] cancels the previous Gemini fetch or playback before it
  * starts, and [shutdown] silences both paths. `utteranceId` stays unique per legacy call so a late
  * `onDone` from a cancelled sentence can never finish the wrong turn.
+ *
+ * v5.38 (2026-12-10) — the fallback stops sounding like a different person.
+ *
+ * The driver's report of v5.37: *"목소리가 바뀌고 섞인다"*. Two reasons, both fixed here and in
+ * [AiGeminiTts]: a `429` on the larger speech model used to drop the sentence onto the unit's
+ * engine (that model now hands over to the lite one), and when the unit's engine did speak it used
+ * whatever voice, pitch and rate it was left with. The legacy path now picks a Korean voice of its
+ * own (an on-device one first), pins [FALLBACK_PITCH] and [FALLBACK_RATE] for every utterance, and
+ * writes the engine it really used — `기기 TTS (voice name)` — into [lastEngine] and the log, so the
+ * settings screen can say which voice answered instead of a bare "기기 TTS".
  */
 class AiSpeaker(
     private val context: Context,
@@ -342,7 +352,14 @@ class AiSpeaker(
             val result = runCatching { engine?.setLanguage(Locale.KOREAN) }.getOrNull()
             koreanVoice = result != null && result != TextToSpeech.LANG_MISSING_DATA &&
                 result != TextToSpeech.LANG_NOT_SUPPORTED
-            ObdLog.add("TTS 준비 — 한국어 ${if (koreanVoice == true) "가능" else "없음"}")
+            // v5.38 — one voice, every sentence: the engine's Korean voice, its pitch and its rate
+            // are chosen once and kept, instead of whatever the engine was last left with.
+            val chosen = engine?.let { applyFallbackTuning(it) }
+            ObdLog.add(
+                "TTS 준비 — 한국어 ${if (koreanVoice == true) "가능" else "없음"}" +
+                    (if (chosen.isNullOrBlank()) "" else " · 음성 $chosen") +
+                    " · 피치 $FALLBACK_PITCH · 속도 $FALLBACK_RATE"
+            )
             val waiting = ArrayList(pending)
             pending.clear()
             for ((text, done) in waiting) {
@@ -363,12 +380,15 @@ class AiSpeaker(
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
                 if (utteranceId != currentId) return
-                ObdLog.add("AI 발화 시작 — TTS")
+                // v5.38 — the log names the engine and the tuning that actually spoke.
+                ObdLog.add(
+                    "AI 발화 시작 — ${legacyEngineName()} (피치 $FALLBACK_PITCH · 속도 $FALLBACK_RATE)"
+                )
             }
 
             override fun onDone(utteranceId: String?) {
                 if (utteranceId != currentId) return
-                lastEngine = "기기 TTS"
+                lastEngine = legacyEngineName()
                 finishCurrent(true)
             }
 
@@ -391,6 +411,48 @@ class AiSpeaker(
         })
     }
 
+    /**
+     * v5.38 — the unit voice the fallback picked (`""` until the engine has answered).
+     *
+     * Kept so every sentence of a drive goes through the same voice, and so the log and the settings
+     * screen can name it ([legacyEngineName]) instead of saying only `기기 TTS`.
+     */
+    private var fallbackVoiceName: String = ""
+
+    /**
+     * v5.38 — one Korean voice, one pitch, one rate for the unit's own engine.
+     *
+     * The car's report was *"목소리가 바뀌고 섞인다"*. When Gemini cannot speak (no key, both models
+     * busy, no audio), the sentence lands here — and the engine's own defaults are not a fixed thing:
+     * a unit whose Korean data came with a Chinese firmware may have several voices, and it keeps
+     * whatever pitch and rate were last set on it. The Korean voice of the engine is therefore chosen
+     * once (an on-device one first — a network voice would fail in a tunnel) and pitch and rate are
+     * re-applied before every sentence, so the fallback sounds like one voice for the whole drive.
+     *
+     * @return the voice name that was chosen, or `""` when the engine lists none.
+     */
+    private fun applyFallbackTuning(engine: TextToSpeech): String {
+        if (fallbackVoiceName.isBlank()) {
+            val korean = runCatching {
+                val voices = engine.voices
+                voices?.firstOrNull {
+                    it.locale.language == Locale.KOREAN.language && !it.isNetworkConnectionRequired
+                } ?: voices?.firstOrNull { it.locale.language == Locale.KOREAN.language }
+            }.getOrNull()
+            if (korean != null) {
+                runCatching { engine.voice = korean }
+                fallbackVoiceName = korean.name.orEmpty()
+            }
+        }
+        runCatching { engine.setPitch(FALLBACK_PITCH) }
+        runCatching { engine.setSpeechRate(FALLBACK_RATE) }
+        return fallbackVoiceName
+    }
+
+    /** `기기 TTS (ko-kr-x-ism…)`, or plain `기기 TTS` when the engine named no voice (v5.38). */
+    private fun legacyEngineName(): String =
+        fallbackVoiceName.takeIf { it.isNotBlank() }?.let { "기기 TTS ($it)" } ?: "기기 TTS"
+
     private fun speakNow(text: String, done: (Boolean) -> Unit) {
         val engine = tts
         if (engine == null) {
@@ -398,6 +460,9 @@ class AiSpeaker(
             return
         }
         finishCurrent(false) // a previous sentence is replaced, and its caller told
+        // v5.38 — the tuning is re-applied for every sentence: an engine that reloaded its voice
+        // data (or another app that changed it) must not be able to change how the answer sounds.
+        applyFallbackTuning(engine)
         val id = UUID.randomUUID().toString()
         currentId = id
         currentDone = done
@@ -438,8 +503,18 @@ class AiSpeaker(
     /** `4.7` — a duration for the log, in seconds with one decimal. */
     private fun seconds(ms: Int): String = "${ms / 1000}.${(ms % 1000) / 100}"
 
-    private companion object {
+    internal companion object {
         /** 4 KB per write: small enough that a cancel takes effect within a few milliseconds. */
         const val WRITE_CHUNK = 4096
+
+        /**
+         * v5.38 — the fallback engine's fixed tuning.
+         *
+         * A touch above the engine's own 1.0 pitch keeps the unit's voice nearer Gemini's bright
+         * `Zephyr` than its flat default, and an unchanged rate keeps Korean at the speed the engine
+         * was built for; both are re-applied before every sentence (see [applyFallbackTuning]).
+         */
+        const val FALLBACK_PITCH = 1.05f
+        const val FALLBACK_RATE = 1.0f
     }
 }

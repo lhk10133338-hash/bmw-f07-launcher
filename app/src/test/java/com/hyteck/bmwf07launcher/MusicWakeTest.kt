@@ -120,6 +120,72 @@ class MusicWakeTest {
     }
 
     /**
+     * v5.38 (2026-12-10) — `BUFFERING` is not playing, and only playing is left alone.
+     *
+     * v5.37 counted `BUFFERING` and `CONNECTING` as "already playing" everywhere, so a player whose
+     * stream never connected was never asked again: the silent boot the driver reported. A player
+     * that is really playing ([MusicWake.isPlayingNow]) is the one a wake may not touch; a player
+     * that is starting is a player to talk to — through its own session.
+     */
+    @Test
+    fun aBufferingPlayerIsNotAPlayingPlayer() {
+        assertTrue(MusicWake.isPlayingNow(PlaybackState.STATE_PLAYING))
+        assertFalse(MusicWake.isPlayingNow(PlaybackState.STATE_BUFFERING))
+        assertFalse(MusicWake.isPlayingNow(PlaybackState.STATE_CONNECTING))
+        assertFalse(MusicWake.isPlayingNow(PlaybackState.STATE_PAUSED))
+        assertFalse(MusicWake.isPlayingNow(null))
+
+        assertTrue(MusicWake.isStarting(PlaybackState.STATE_BUFFERING))
+        assertTrue(MusicWake.isStarting(PlaybackState.STATE_CONNECTING))
+        assertFalse(MusicWake.isStarting(PlaybackState.STATE_PLAYING))
+
+        // The wake's guard: a buffering player is given the wake, a playing one is not.
+        assertFalse(MusicWake.mayWake(MusicWake.isPlayingNow(PlaybackState.STATE_PLAYING)))
+        assertTrue(MusicWake.mayWake(MusicWake.isPlayingNow(PlaybackState.STATE_BUFFERING)))
+    }
+
+    /**
+     * v5.38 — the toggle routes are for a player that is neither playing nor starting.
+     *
+     * A media button is a toggle in several Korean players: sent while playing it pauses, sent while
+     * buffering it can cancel the request that is opening the stream.
+     */
+    @Test
+    fun theToggleKeysAreWithheldFromAPlayerThatIsPlayingOrStarting() {
+        assertFalse(MusicWake.keysMayBeSent(PlaybackState.STATE_PLAYING))
+        assertFalse(MusicWake.keysMayBeSent(PlaybackState.STATE_BUFFERING))
+        assertFalse(MusicWake.keysMayBeSent(PlaybackState.STATE_CONNECTING))
+        assertTrue(MusicWake.keysMayBeSent(PlaybackState.STATE_PAUSED))
+        assertTrue(MusicWake.keysMayBeSent(PlaybackState.STATE_STOPPED))
+        assertTrue(MusicWake.keysMayBeSent(PlaybackState.STATE_NONE))
+        assertTrue(MusicWake.keysMayBeSent(null))
+    }
+
+    /**
+     * v5.38 — the 3 s check asks a stuck buffering player to play once more, and nothing else.
+     *
+     * At the check the player's state has been unchanged since the wake first saw it. `BUFFERING`
+     * for longer than [MusicWake.STALL_MS] is stuck, not starting, so it is retried — without the
+     * toggle key, which [MusicWake.keysMayBeSent] refuses for the same state.
+     */
+    @Test
+    fun aPlayerStuckInBufferingIsAskedAgain() {
+        val buffering = PlaybackState.STATE_BUFFERING
+        assertFalse(MusicWake.isStalled(buffering, MusicWake.STALL_MS - 1))
+        assertTrue(MusicWake.isStalled(buffering, MusicWake.STALL_MS))
+        // A playing player is never "stuck" and never retried.
+        assertFalse(MusicWake.isStalled(PlaybackState.STATE_PLAYING, 60_000))
+        assertFalse(MusicWake.verifyNeedsRetry(PlaybackState.STATE_PLAYING, 60_000))
+        // Just started: still on its way, no second request.
+        assertFalse(MusicWake.verifyNeedsRetry(buffering, 200))
+        // The same state three seconds in: stuck.
+        assertTrue(MusicWake.verifyNeedsRetry(buffering, 3_000))
+        assertTrue(MusicWake.verifyNeedsRetry(PlaybackState.STATE_CONNECTING, 3_000))
+        // And a paused player is retried whatever the clock says.
+        assertTrue(MusicWake.verifyNeedsRetry(PlaybackState.STATE_PAUSED, 10))
+    }
+
+    /**
      * v5.16 — the wake's one summary line names each route and the player's state.
      *
      * It is the line the user reads in the car without a cable: which of the three went out, how far

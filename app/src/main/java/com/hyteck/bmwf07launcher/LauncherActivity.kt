@@ -82,6 +82,7 @@ import com.hyteck.bmwf07launcher.ui.HudReading
 import com.hyteck.bmwf07launcher.ui.IdriveHomeView
 import com.hyteck.bmwf07launcher.ui.PanePanel
 import com.hyteck.bmwf07launcher.ui.RatioMenu
+import com.hyteck.bmwf07launcher.ui.SplitDock
 import com.hyteck.bmwf07launcher.ui.SportClusterView
 import com.hyteck.bmwf07launcher.ui.TopHud
 import com.hyteck.bmwf07launcher.ui.toHudReading
@@ -214,6 +215,19 @@ class LauncherActivity : ScaledActivity() {
     // --------------------------------------------- background music wake (v5.12)
 
     /**
+     * v5.38 — the state the wake has been watching and since when, so a player that has stood in
+     * `BUFFERING` since before the wake can be told apart from one that has just started
+     * ([MusicWake.isStalled]). Reset at the start of every wake and moved whenever the player's
+     * own callback reports a different state.
+     */
+    @Volatile
+    private var wakeStateAt = 0L
+
+    /** The state [wakeStateAt] belongs to (`null` = none reported yet), for [noteWakeState]. */
+    @Volatile
+    private var wakeStateSeen: Int? = null
+
+    /**
      * v5.12 — the boot's own wake, separate from the auto-play chain above.
      *
      * The chain watches a player that is already up; this binds the player's `MediaBrowserService`
@@ -296,12 +310,22 @@ class LauncherActivity : ScaledActivity() {
      *   navigation prompt, another player). No request is sent while that is so: a player that is
      *   already making sound must never be toggled, and one that is silent while someone else
      *   talks can be asked a moment later.
+     * @property state the first state a session reported (`null` when none has yet) — v5.38, so the
+     *   wake can tell a player that is really playing from one that is only buffering.
      */
     private data class PlayerProbe(
         val session: Boolean,
         val appPlaying: Boolean,
-        val mixerLive: Boolean
-    )
+        val mixerLive: Boolean,
+        val state: Int? = null
+    ) {
+        /**
+         * v5.38 — really playing right now ([MusicWake.isPlayingNow]). This is the wake's own
+         * guard: `BUFFERING` and `CONNECTING` are a player that has taken a request and has no
+         * stream yet, and v5.37 left exactly those silent for a whole drive.
+         */
+        val playingNow: Boolean get() = MusicWake.isPlayingNow(state)
+    }
     private val restoreRunnable = Runnable {
         // v5.0: a return from the settings / drawer only restores the panes while the split
         // screen is the screen in front; the home and the cluster bring it back themselves.
@@ -1451,7 +1475,9 @@ class LauncherActivity : ScaledActivity() {
                 if (!settings.autoPlayMusic || settings.musicPackage != pkg) return@postDelayed
                 probePlayer(pkg) { probe ->
                     if (isFinishing || isDestroyed) return@probePlayer
-                    if (!MusicWake.mayWake(probe.appPlaying)) {
+                    // v5.38 — `BUFFERING` is not "playing": a player that is still buffering is
+                    // given the wake, which asks it through its own session and not with a key.
+                    if (!MusicWake.mayWake(probe.playingNow)) {
                         wakeLog("음악 재시도 ${attempt + 1} 생략 — 이미 재생 중")
                         return@probePlayer
                     }
@@ -1486,7 +1512,8 @@ class LauncherActivity : ScaledActivity() {
      *     and its root is browsed, which is why v5.12's bare `play()` left the boot silent;
      *  4. the request is looked at once more [WAKE_VERIFY_MS] later — a player that is still paused
      *     or stopped because its stream had not connected yet gets the same steps once more, plus
-     *     one package-scoped `ACTION_MEDIA_BUTTON` ([MusicWake.verifyNeedsRetry]);
+     *     one package-scoped `ACTION_MEDIA_BUTTON` ([MusicWake.verifyNeedsRetry]); a player that is
+     *     stuck in `BUFFERING`/`CONNECTING` gets one more `play()` and no button (v5.38);
      *  5. the connection is dropped [WAKE_HOLD_MS] after it was made (or when the controller is
      *     released): long enough for the player's own foreground service to take over, short enough
      *     that nothing of the launcher's is left bound in the player's process.
@@ -1524,6 +1551,24 @@ class LauncherActivity : ScaledActivity() {
      * pressed play before the launcher came up, or the launcher was recreated) paused it — the exact
      * opposite of what the wake exists for. The player is now asked first, on the media thread, and a
      * player that is playing gets nothing at all: no key, no button, no binding.
+     *
+     * ## v5.38 (2026-12-10) — the session goes first, the toggles are the backup
+     *
+     * The car's report of v5.37 was a boot that stayed silent. At 1.5 s the launcher sent the
+     * standard key and a fire-and-forget package broadcast to a player whose process and
+     * `MediaSession` did not exist yet — the key went to whatever held the media button and the
+     * broadcast went nowhere — and the browser path that followed then believed the player's
+     * `BUFFERING` was "already on its way". Now:
+     *
+     *  1. a `BUFFERING`/`CONNECTING` player is a player that is **not** playing ([MusicWake]'s
+     *     `isPlayingNow`), so the wake talks to it instead of leaving it silent;
+     *  2. the `MediaBrowserService`/`MediaController` path goes first — the one route that brings a
+     *     dead player up and hands back a session — and sends `play()` on it;
+     *  3. the standard key and the package button follow [MusicWake.MEDIA_KEY_BACKUP_MS] later
+     *     ([scheduleKeyBackup]) and only when the player is still neither playing nor starting;
+     *  4. at the 3 s check a player that has stood in `BUFFERING`/`CONNECTING` for 2.5 s is stuck
+     *     ([MusicWake.isStalled]) and gets one more `play()` through the session — never a toggle,
+     *     which would cancel the stream it is opening ([MusicWake.keysMayBeSent]).
      */
     private fun wakeMusicInBackground(pkg: String) {
         if (!settings.autoPlayMusic || settings.musicPackage != pkg) return
@@ -1534,29 +1579,117 @@ class LauncherActivity : ScaledActivity() {
         wakeBrowserState = "없음"
         probePlayer(pkg) { probe ->
             if (token != wakeToken) return@probePlayer
-            if (!MusicWake.mayWake(probe.appPlaying)) {
-                // The designated player is on its way already; anything sent now would toggle it.
+            noteWakeState(probe.state)
+            if (probe.playingNow) {
+                // The designated player is really playing; anything sent now would toggle it.
                 wakeBrowserState = "이미 재생"
                 wakeLog(
-                    "$pkg 이미 재생 중 — 표준 키·패키지 버튼·브라우저 모두 보내지 않음" +
+                    "$pkg 이미 재생 중 (${MusicWake.stateName(probe.state)}) — " +
+                        "표준 키·패키지 버튼·브라우저 모두 보내지 않음" +
                         if (probe.mixerLive) " (믹서 사용 중)" else ""
                 )
                 return@probePlayer
             }
-            // The two ways that need no service binding at all go first. The standard media key
-            // starts whatever player holds the media button (the platform's own path), and the
-            // package-scoped broadcast reaches the chosen app's receiver; both land in its process
-            // with nothing of its own on screen. The browser path below is then the second chance:
-            // if one of these already started the player, `wakePlayer` sees PLAYING and sends no play.
             if (probe.mixerLive) {
-                wakeLog("$pkg 은 멈춰 있지만 믹서에 다른 소리가 있습니다 — 그래도 한 번 요청")
+                wakeLog(
+                    "$pkg 은 ${MusicWake.stateName(probe.state)} 이지만 믹서에 다른 소리가 있습니다 " +
+                        "— 그래도 한 번 요청"
+                )
             }
-            sendStandardMediaKey(token, pkg)
-            sendMediaButton(pkg, "wake")
+            // v5.38 (2026-12-10) — the player's own session goes first.
+            //
+            // v5.16 sent the standard key and the package button before anything was known about
+            // the player, and on a cold boot both were addressed to a player with no process and
+            // no session yet: the key went to whatever held the media button and the broadcast was
+            // fire-and-forget into nothing. The `MediaBrowserService` binding is the one route that
+            // brings a dead player up and hands back its session, so the wake now asks through that
+            // controller first and sends the two toggle routes only as its backup
+            // ([scheduleKeyBackup]) — and not at all while the player is starting, where a toggle
+            // would cancel the request that is opening the stream.
             scheduleWakeSummary(token, pkg)
             startWakeBrowser(token, pkg)
+            if (MusicWake.keysMayBeSent(probe.state)) {
+                scheduleKeyBackup(token, pkg)
+            } else {
+                wakeLog(
+                    "$pkg ${MusicWake.stateName(probe.state)} — 표준 키·패키지 버튼은 보내지 않고 " +
+                        "세션 play로만 확인 (토글 방지)"
+                )
+            }
         }
     }
+
+    /**
+     * v5.38 — the standard key and the package button, sent only as the wake's backup.
+     *
+     * They go out [MusicWake.MEDIA_KEY_BACKUP_MS] after the session attempt, and only when the
+     * player is still neither playing nor starting: a player the controller's `play()` already
+     * started must never be handed a key that several Korean players read as a toggle (v5.17), and
+     * one that is buffering is starting (a key there cancels the stream). Nothing is sent twice —
+     * a route that already went out in [startWakeBrowser]'s failure paths is not repeated here.
+     */
+    private fun scheduleKeyBackup(token: Int, pkg: String) {
+        handler.postDelayed(
+            {
+                if (token != wakeToken) return@postDelayed
+                postToMediaThread {
+                    if (token != wakeToken) return@postToMediaThread
+                    if (wakeMediaKeySent && wakeMediaButtonSent) return@postToMediaThread
+                    val probe = readPlayer(pkg)
+                    val unchanged = wakeStateUnchangedMs()
+                    if (probe.playingNow) {
+                        wakeLog(
+                            "$pkg ${MusicWake.stateName(probe.state)} — 표준 키·패키지 버튼 보내지 않음 " +
+                                "(세션 play로 시작됨)"
+                        )
+                        return@postToMediaThread
+                    }
+                    if (MusicWake.isStarting(probe.state) &&
+                        !MusicWake.isStalled(probe.state, unchanged)
+                    ) {
+                        wakeLog(
+                            "$pkg 아직 ${MusicWake.stateName(probe.state)} — 시작 중이라 " +
+                                "표준 키를 보내지 않음"
+                        )
+                        return@postToMediaThread
+                    }
+                    wakeLog("$pkg 세션 play로 아직 반응 없음 — 표준 키·패키지 버튼 (보조)")
+                    sendStandardMediaKey(token, pkg)
+                    sendMediaButton(pkg, "보조", force = true)
+                }
+            },
+            MusicWake.MEDIA_KEY_BACKUP_MS
+        )
+    }
+
+    /** v5.38 — both toggle routes at once, for a player no session of ours could reach. */
+    private fun sendKeyFallback(token: Int, pkg: String, reason: String) {
+        wakeLog("$pkg $reason — 표준 키·패키지 버튼으로 시도")
+        sendStandardMediaKey(token, pkg)
+        sendMediaButton(pkg, reason, force = true)
+        sendMediaButtonLater(token, pkg)
+    }
+
+    /**
+     * v5.38 — the state the wake is watching, and the moment it last changed.
+     *
+     * Written when the probe first answers and on every `PlaybackState` change of the player's own
+     * callback, so "unchanged for 2.5 s" means the player stood still, not that the wake is old.
+     */
+    private fun noteWakeState(state: Int?) {
+        if (state == wakeStateSeen && wakeStateAt != 0L) return
+        wakeStateSeen = state
+        wakeStateAt = SystemClock.elapsedRealtime()
+    }
+
+    /** How long the player's state has stood still, in milliseconds (0 before the first look). */
+    private fun wakeStateUnchangedMs(): Long {
+        val at = wakeStateAt
+        return if (at == 0L) 0L else (SystemClock.elapsedRealtime() - at).coerceAtLeast(0L)
+    }
+
+    /** `2.7` — a millisecond span as seconds with one decimal, for the wake's log lines. */
+    private fun secondsOf(ms: Long): String = "${ms / 1000}.${(ms % 1000) / 100}"
 
     /**
      * v5.17 — the browser half of a wake, once the player has been asked and has nothing playing.
@@ -1569,8 +1702,7 @@ class LauncherActivity : ScaledActivity() {
         if (token != wakeToken) return
         val component = mediaBrowserComponent(pkg)
         if (component == null) {
-            wakeLog("$pkg · MediaBrowserService 없음 — 표준 키·패키지 버튼으로 시도")
-            sendMediaButtonLater(token, pkg)
+            sendKeyFallback(token, pkg, "MediaBrowserService 없음")
             return
         }
         wakeLog("$pkg · MediaBrowserService 발견 ${component.flattenToShortString()}")
@@ -1586,14 +1718,9 @@ class LauncherActivity : ScaledActivity() {
                         null
                     }
                     if (sessionToken == null) {
-                        wakeLog(
-                            "${component.flattenToShortString()} 연결됨 · 세션 토큰 없음 — " +
-                                "패키지 미디어 버튼으로 시도"
-                        )
                         wakeBrowserState = "토큰 없음"
                         closeWake()
-                        sendMediaButton(pkg, "토큰 없음")
-                        sendMediaButtonLater(token, pkg)
+                        sendKeyFallback(token, pkg, "연결됨 · 세션 토큰 없음")
                         return
                     }
                     val controller = MediaController(this@LauncherActivity, sessionToken)
@@ -1616,8 +1743,26 @@ class LauncherActivity : ScaledActivity() {
                                     return@postToMediaThread
                                 }
                                 val state = playbackStateOf(controller)
-                                wakeLog("$pkg 3초 확인 · ${MusicWake.stateName(state)}")
-                                if (!MusicWake.verifyNeedsRetry(state)) {
+                                noteWakeState(state)
+                                val unchanged = wakeStateUnchangedMs()
+                                wakeLog(
+                                    "$pkg 3초 확인 · ${MusicWake.stateName(state)} " +
+                                        "(${secondsOf(unchanged)}초 그대로)"
+                                )
+                                if (!MusicWake.verifyNeedsRetry(state, unchanged)) {
+                                    return@postToMediaThread
+                                }
+                                if (MusicWake.isStarting(state)) {
+                                    // v5.38 — buffering for the whole window is a stuck player, not a
+                                    // starting one: one more `play()` through its own session, and
+                                    // no toggle key (that would cancel the stream it is opening).
+                                    wakeLog(
+                                        "$pkg ${MusicWake.stateName(state)} 정체 — 세션 play만 다시 " +
+                                            "(표준 키 없음)"
+                                    )
+                                    wakePlayer(
+                                        token, pkg, controller, "wake-stall", force = true
+                                    )
                                     return@postToMediaThread
                                 }
                                 wakeLog("$pkg 아직 ${MusicWake.stateName(state)} — 한 번 더 요청")
@@ -1632,13 +1777,9 @@ class LauncherActivity : ScaledActivity() {
 
                 override fun onConnectionFailed() {
                     if (token != wakeToken) return
-                    wakeLog(
-                        "${component.flattenToShortString()} 연결 거부 — 패키지 미디어 버튼으로 재시도"
-                    )
                     wakeBrowserState = "거부"
                     closeWake()
-                    sendMediaButton(pkg, "연결 거부")
-                    sendMediaButtonLater(token, pkg)
+                    sendKeyFallback(token, pkg, "${component.flattenToShortString()} 연결 거부")
                 }
 
                 override fun onConnectionSuspended() {
@@ -1654,11 +1795,11 @@ class LauncherActivity : ScaledActivity() {
         try {
             browser.connect()
         } catch (t: Throwable) {
-            wakeLog("${component.flattenToShortString()} 연결 실패 (${t.javaClass.simpleName})")
             wakeBrowserState = "실패"
             closeWake()
-            sendMediaButton(pkg, "연결 실패")
-            sendMediaButtonLater(token, pkg)
+            sendKeyFallback(
+                token, pkg, "${component.flattenToShortString()} 연결 실패 (${t.javaClass.simpleName})"
+            )
             return
         }
         handler.postDelayed({ if (token == wakeToken) closeWake() }, WAKE_HOLD_MS)
@@ -1673,18 +1814,26 @@ class LauncherActivity : ScaledActivity() {
      * is made once and is what makes the service publish its queue; `play()` comes last. With
      * [withMediaButton] the same attempt also sends the package-scoped media button, which is the
      * second try the user asked for when the controller's request was not enough.
+     *
+     * v5.38 — [force] is the stuck-player attempt: `BUFFERING`/`CONNECTING` would stop the steps at
+     * the guard below (they are "on their way" to [MusicWake.needsPlay]), but a player that has sat
+     * in one of them for 2.5 s has to be asked again. Only a really playing player is refused.
      */
     private fun wakePlayer(
         token: Int,
         pkg: String,
         controller: MediaController,
         source: String,
-        withMediaButton: Boolean = false
+        withMediaButton: Boolean = false,
+        force: Boolean = false
     ) {
         postToMediaThread {
             if (token != wakeToken || wakeController !== controller) return@postToMediaThread
             val state = playbackStateOf(controller)
-            if (!MusicWake.needsPlay(state)) {
+            noteWakeState(state)
+            val alreadyOnItsWay =
+                if (force) MusicWake.isPlayingNow(state) else !MusicWake.needsPlay(state)
+            if (alreadyOnItsWay) {
                 wakeLog("$pkg 이미 ${MusicWake.stateName(state)} ($source) — 요청 없음")
                 return@postToMediaThread
             }
@@ -1826,6 +1975,8 @@ class LauncherActivity : ScaledActivity() {
         val callback = object : MediaController.Callback() {
             override fun onPlaybackStateChanged(state: PlaybackState?) {
                 if (token != wakeToken) return
+                // v5.38 — a change of state restarts the "stuck" window.
+                noteWakeState(state?.state)
                 wakeLog("$pkg 상태 ${MusicWake.stateName(state?.state)}")
             }
         }
@@ -1866,13 +2017,13 @@ class LauncherActivity : ScaledActivity() {
                     // first button already started would be paused by a second one. The player is
                     // therefore asked through its own sessions as well.
                     val probe = readPlayer(pkg)
-                    if (!MusicWake.mayWake(probe.appPlaying)) {
+                    if (!MusicWake.mayWake(probe.playingNow)) {
                         wakeLog("$pkg 미디어 버튼 재시도 생략 — 이미 재생 중")
                         return@postToMediaThread
                     }
                     val controller = wakeController
                     val state = controller?.let { playbackStateOf(it) }
-                    if (controller != null && state != null && !MusicWake.needsPlay(state)) {
+                    if (controller != null && state != null && !MusicWake.keysMayBeSent(state)) {
                         wakeLog("$pkg 미디어 버튼 재시도 생략 — 이미 ${MusicWake.stateName(state)}")
                         return@postToMediaThread
                     }
@@ -2143,28 +2294,37 @@ class LauncherActivity : ScaledActivity() {
         overridePendingTransition(0, 0)
     }
 
+    /**
+     * Puts the split screen's dock column back together: the mode rail and the dock on the side
+     * [Settings.dockAtLeft] chooses, the panes taking the rest.
+     *
+     * v5.38 (2026-12-10) — the rail is part of the row again. v5.30 added `splitRail` to
+     * `activity_launcher.xml` and this method kept rebuilding `rootRow` from `dock` + `split` only,
+     * so `removeAllViews()` took the rail off the screen on the first `onCreate` and every
+     * `onResume` had nothing to put back: the car's *"스플릿 화면 독이 사라졌다"*. The order and the
+     * rail's margins are [SplitDock]'s, and the column's own visibility follows the dock's — a
+     * hidden dock hides its rail with it (see [setDockHidden], which is why the two are one
+     * column).
+     */
     private fun applyDockSide(force: Boolean = false) {
-        if (!force && appliedDockAtLeft == settings.dockAtLeft) {
+        // A row that has lost the rail (an older layout, a force=false pass after a recreate) is
+        // rebuilt even when the side itself did not change.
+        val railAttached = binding.splitRail.parent === binding.rootRow
+        if (!force && appliedDockAtLeft == settings.dockAtLeft && railAttached) {
             if (!dockHidden) binding.dock.visibility = View.VISIBLE
             return
         }
         appliedDockAtLeft = settings.dockAtLeft
         val dock = binding.dock
+        val rail = binding.splitRail
         val split = binding.split
-        binding.rootRow.removeAllViews()
-        val dockParams = LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.MATCH_PARENT)
-        val splitParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-        if (settings.dockAtLeft) {
-            binding.rootRow.addView(dock, dockParams)
-            binding.rootRow.addView(split, splitParams)
-        } else {
-            binding.rootRow.addView(split, splitParams)
-            binding.rootRow.addView(dock, dockParams)
-        }
+        SplitDock.fill(binding.rootRow, rail, dock, split, settings.dockAtLeft) { value -> dp(value) }
         binding.dock.animate().cancel()
         binding.dock.translationX = 0f
         binding.dock.translationY = 0f
-        if (!dockHidden) binding.dock.visibility = View.VISIBLE
+        val visibility = if (dockHidden) View.INVISIBLE else View.VISIBLE
+        binding.dock.visibility = visibility
+        binding.splitRail.visibility = visibility
         scheduleBounds(commit = true)
     }
 
@@ -2601,7 +2761,7 @@ class LauncherActivity : ScaledActivity() {
         // would lose their first tap to the window above them. v3.0 used 2dp, which was not
         // enough — a free-form window carries its border/shadow a few pixels outside the
         // rectangle it was handed, so its left edge still sat on the dock and swallowed taps.
-        val dock = dockRectOnScreen()
+        val dock = dockColumnRectOnScreen()
         val gap = dp(DOCK_GAP_DP)
         var minLeft = 0
         var maxRight = 0
@@ -2636,16 +2796,29 @@ class LauncherActivity : ScaledActivity() {
         current.applyBounds(left, right, commit)
     }
 
-    /** Area of the visible dock in screen pixels (null when the dock is hidden). */
-    private fun dockRectOnScreen(): Rect? {
-        if (binding.dock.visibility != View.VISIBLE || binding.dock.width <= 0) return null
+    /**
+     * Area of the visible dock column in screen pixels (null when it is hidden).
+     *
+     * v5.38 — the column is the mode rail **and** the dock ([SplitDock.column]), because the rail
+     * stands in front of the panes too: a free-form window measured against the dock alone could
+     * still open on top of the 104 dp rail and swallow its taps.
+     */
+    private fun dockColumnRectOnScreen(): Rect? = SplitDock.column(
+        railVisibleRect(binding.splitRail),
+        railVisibleRect(binding.dock)
+    )
+
+    /** One view's rectangle on screen, or `null` when it is hidden or not laid out (v5.38). */
+    private fun railVisibleRect(view: View): Rect? {
+        if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return null
+        if (!view.isAttachedToWindow) return null
         val location = IntArray(2)
-        binding.dock.getLocationOnScreen(location)
+        view.getLocationOnScreen(location)
         return Rect(
             location[0],
             location[1],
-            location[0] + binding.dock.width,
-            location[1] + binding.dock.height
+            location[0] + view.width,
+            location[1] + view.height
         )
     }
 
@@ -3036,12 +3209,15 @@ class LauncherActivity : ScaledActivity() {
     private fun readPlayer(pkg: String): PlayerProbe {
         var session = false
         var playing = false
+        var firstState: Int? = null
         for (controller in sessionsOf(pkg)) {
             val state = try {
                 controller.playbackState?.state
             } catch (t: Throwable) {
                 null
             }
+            // v5.38: the first state any session reports, so a wake can tell PLAYING from BUFFERING.
+            if (firstState == null) firstState = state
             when {
                 state != null && state in PLAYING_STATES -> playing = true
                 // A live session is a player the launcher may ask to play: paused, stopped,
@@ -3049,7 +3225,7 @@ class LauncherActivity : ScaledActivity() {
                 else -> session = true
             }
         }
-        return PlayerProbe(session, playing, mixerHasStartedPlayer())
+        return PlayerProbe(session, playing, mixerHasStartedPlayer(), firstState)
     }
 
     /**

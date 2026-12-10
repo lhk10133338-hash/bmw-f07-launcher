@@ -5,6 +5,7 @@ import com.hyteck.bmwf07launcher.ai.AiTtsAudio
 import com.hyteck.bmwf07launcher.ai.AiWav
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -103,5 +104,38 @@ class AiTtsAudioTest {
     fun `no key means no request at all`() {
         assertNull(AiGeminiTts("").synthesize("안녕"))
         assertNull(AiGeminiTts("   ").synthesize("안녕"))
+    }
+
+    /**
+     * v5.38 (2026-12-10) — a busy model hands over to the next one instead of dropping to the
+     * unit's engine.
+     *
+     * The free tier answers `429` on `gemini-3.8-flash-tts` after ten requests in a day, and the
+     * driver heard Gemini for a few sentences and then the unit's own voice for the rest of the drive
+     * (*"목소리가 바뀌고 섞인다"*). `404` (no such model in the project), `429` (quota) and the `5xx`
+     * family are all "ask the next model"; a bad voice name or a key the project does not know stops
+     * at once so the driver's wait is not spent twice.
+     */
+    @Test
+    fun `a busy model hands over and a broken request does not`() {
+        for (code in listOf(404, 429, 500, 502, 503, 504)) {
+            assertTrue("HTTP $code should hand over", AiGeminiTts.handOverOn(code))
+        }
+        for (code in listOf(400, 401, 403, 408, 200)) {
+            assertFalse("HTTP $code should not hand over", AiGeminiTts.handOverOn(code))
+        }
+        // The first model is the one asked by default, and the lite one is its hand-over.
+        assertEquals("gemini-3.8-flash-tts", AiGeminiTts.MODELS.first())
+        assertTrue(AiGeminiTts.MODELS.size >= 2)
+    }
+
+    /**
+     * v5.38 — the unit engine's fallback tuning is fixed, so the fallback voice does not change
+     * between sentences: a touch above neutral pitch, the engine's own rate.
+     */
+    @Test
+    fun `the fallback voice keeps one pitch and one rate`() {
+        assertEquals(1.05f, com.hyteck.bmwf07launcher.ai.AiSpeaker.FALLBACK_PITCH, 0.0001f)
+        assertEquals(1.0f, com.hyteck.bmwf07launcher.ai.AiSpeaker.FALLBACK_RATE, 0.0001f)
     }
 }

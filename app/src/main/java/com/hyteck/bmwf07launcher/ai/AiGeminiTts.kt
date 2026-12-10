@@ -22,7 +22,7 @@ import java.util.Base64
  *  - `gemini-3.8-flash-tts`          — **2.9–3.3 s**, `audio/wav`, 24 kHz mono 16-bit, 5–7 s of
  *    speech: the one this build asks for;
  *  - `gemini-3.8-flash-lite-tts`     — **2.2 s**, the same 24 kHz WAV: the fallback when a project
- *    does not have the larger one (`404` only, like [Gemini.MODELS]);
+ *    does not have the larger one, or when that one is busy (`404`, `429`, `5xx` — v5.38);
  *  - `gemini-2.5-flash-preview-tts`  — 33 s for the same sentence: unusable in a car;
  *  - `gemini-3.1-flash-tts-preview`  — 22 s, and it answers raw `audio/L16;rate=24000`: also out.
  *
@@ -59,15 +59,28 @@ class AiGeminiTts(private val apiKey: String) {
     private sealed class Reply {
         data class Audio(val clip: Clip) : Reply()
 
-        /** The model name is not in this project's catalogue: try the next one. */
-        object Gone : Reply()
+        /**
+         * This model could not answer this time, but the next one may: its name is not in the
+         * project's catalogue (`404`), or it is busy (`429` quota, `5xx`). v5.38 — `429` used to end
+         * the attempt at once, which is how the driver heard Gemini's voice for a few sentences and
+         * then the unit's own engine for the rest of the drive.
+         */
+        data class HandOver(val detail: String) : Reply()
 
+        /** Nothing to gain from asking another model: report and let the caller fall back. */
         data class Failed(val detail: String) : Reply()
     }
 
     /**
      * Asks for [text] as speech, walking [MODELS] on a `404`, and returns `null` for every other
      * failure — the caller's fallback is the unit's TTS engine.
+     *
+     * v5.38 — a model that is busy hands over to the next one instead of giving up. The driver's
+     * report was *"목소리가 바뀌고 섞인다"*: the free tier's ten-requests-a-day cap answers `429` on
+     * `gemini-3.8-flash-tts` while `gemini-3.8-flash-lite-tts` is a separate quota, so the rest of
+     * the drive was spoken by the unit's own engine — a different voice every sentence after the
+     * tenth. Both models failing still falls back ([speakLegacy] in [AiSpeaker]), and that path now
+     * pins its pitch and rate so the fallback sounds like one voice too.
      */
     fun synthesize(text: String, voice: String = VOICE): Clip? {
         val sentence = text.trim()
@@ -76,8 +89,10 @@ class AiGeminiTts(private val apiKey: String) {
         for (model in MODELS) {
             when (val reply = post(model, buildRequest(sentence, voice))) {
                 is Reply.Audio -> return reply.clip
-                is Reply.Gone -> {
-                    lastDetail = "404 $model"
+                is Reply.HandOver -> {
+                    lastDetail = reply.detail
+                    // One line per hand-over: the car's log then says which model refused.
+                    log("Gemini TTS ${reply.detail} — 다음 모델로")
                     continue
                 }
                 is Reply.Failed -> {
@@ -139,10 +154,13 @@ class AiGeminiTts(private val apiKey: String) {
             val code = connection.responseCode
             if (code !in 200..299) {
                 val detail = connection.errorStream?.use { readAll(it) }.orEmpty()
-                return if (code == 404) {
-                    Reply.Gone
+                val status = statusOf(detail)
+                return if (handOverOn(code)) {
+                    Reply.HandOver(
+                        ("HTTP $code $model" + if (status.isEmpty()) "" else " ($status)").trim()
+                    )
                 } else {
-                    Reply.Failed("HTTP $code ${statusOf(detail)}".trim())
+                    Reply.Failed("HTTP $code $model $status".trim())
                 }
             }
             val json = connection.inputStream?.use { readAll(it) }.orEmpty()
@@ -227,6 +245,23 @@ class AiGeminiTts(private val apiKey: String) {
 
         fun endpoint(model: String): String =
             "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+
+        /**
+         * v5.38 — the codes that mean "ask the next model" rather than "give up":
+         *
+         *  - `404` — this project does not have the model (the v5.33 rule, kept);
+         *  - `429` — the free tier's ten-requests-a-day cap on *this* model, while the lite model
+         *    keeps its own quota ([MODELS]);
+         *  - `500`/`502`/`503`/`504` — the model is busy or the gateway timed out. A car cannot wait
+         *    for a retry on the same model, but the next one may answer inside the same budget.
+         *
+         * Everything else (`400` — a bad voice name, `401`/`403` — a key the project does not know)
+         * fails at once: asking a second model would only spend the driver's wait twice.
+         */
+        fun handOverOn(code: Int): Boolean = when (code) {
+            404, 429, 500, 502, 503, 504 -> true
+            else -> false
+        }
 
         /** A speech request has to fit inside the driver's patience, not a download. */
         private const val CONNECT_TIMEOUT_MS = 4_000

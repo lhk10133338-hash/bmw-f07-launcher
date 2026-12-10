@@ -33,6 +33,18 @@ import android.view.KeyEvent
  * package-scoped `ACTION_MEDIA_BUTTON` broadcast, and only then binds the service. Nothing here
  * starts an activity; the three routes differ in who is asked, not in what appears on screen.
  * [summaryLine] is the one log line that says which were sent and whether the player started.
+ *
+ * v5.38 (2026-12-10): the order is inverted — the player's own session is asked **first**.
+ *
+ * The car's report of v5.37 was that the boot's music stayed silent: 1.5 s after the screen came up
+ * the launcher sent the standard `KEYCODE_MEDIA_PLAY` and one fire-and-forget package broadcast to a
+ * player that had no process and no `MediaSession` yet, and both were simply lost. A wake now
+ * connects the `MediaBrowserService` (or waits out the session's appearance) and sends `play()`
+ * through the `MediaController` first; the standard key and the package button go out
+ * [MEDIA_KEY_BACKUP_MS] later, and only if the player is still neither playing nor starting — as a
+ * backup, never as the first attempt. The 3 s check now also covers a player that is stuck in
+ * `BUFFERING` ([isStalled], [verifyNeedsRetry]), asking it to play once more instead of believing it
+ * is already on its way.
  */
 internal object MusicWake {
 
@@ -65,8 +77,65 @@ internal object MusicWake {
         PlaybackState.STATE_REWINDING
     )
 
+    /**
+     * v5.38 (2026-12-10) — states in which the player is really making sound, or moving through a
+     * track, right now. This is the only thing a wake must leave alone.
+     */
+    private val ACTIVE_STATES = intArrayOf(
+        PlaybackState.STATE_PLAYING,
+        PlaybackState.STATE_FAST_FORWARDING,
+        PlaybackState.STATE_REWINDING
+    )
+
+    /**
+     * v5.38 — states that mean "starting": the player has taken a request and is waiting for its
+     * stream, but nothing is coming out of the speaker yet.
+     */
+    private val STARTING_STATES = intArrayOf(
+        PlaybackState.STATE_BUFFERING,
+        PlaybackState.STATE_CONNECTING
+    )
+
     /** True when a session in [state] still has to be asked to play. */
     fun needsPlay(state: Int?): Boolean = state == null || state !in PLAYING_STATES
+
+    /**
+     * v5.38 (2026-12-10) — is the player producing sound (or moving through the track) right now?
+     *
+     * The car's report of v5.37 was that the boot's music sometimes stays silent while the player
+     * sits in `BUFFERING` for the whole drive: a session that says `BUFFERING` was counted as
+     * "already playing" ([PLAYING_STATES]) by every guard of the wake, so a player whose stream
+     * never connected was never asked again. Only `PLAYING` — and the two seek states, which are
+     * a playing session moving — is playing.
+     */
+    fun isPlayingNow(state: Int?): Boolean = state != null && state in ACTIVE_STATES
+
+    /** v5.38 — the player has taken a request and is waiting for its stream (`BUFFERING`/`CONNECTING`). */
+    fun isStarting(state: Int?): Boolean = state != null && state in STARTING_STATES
+
+    /**
+     * v5.38 — may a **toggle-style** route go out while the player is in [state]?
+     *
+     * The standard media key and the package-scoped `ACTION_MEDIA_BUTTON` are toggles in several
+     * Korean players (the v5.17 lesson): sent to a player that is playing they pause it, and sent to
+     * one that is starting they can cancel the very request that is opening the stream. So they are
+     * allowed only when the player is neither playing nor starting — a paused, stopped, dead or
+     * yet-unknown player — and a player that is starting is asked through its own
+     * `transportControls.play()` instead, which is not a toggle.
+     */
+    fun keysMayBeSent(state: Int?): Boolean = !isPlayingNow(state) && !isStarting(state)
+
+    /**
+     * v5.38 — how long a starting player may sit unchanged before it is treated as stuck.
+     *
+     * The wake looks at the player [WAKE_VERIFY_MS] (3 s) after it asked, so a threshold of 2.5 s
+     * cannot fire on the first look of a player that has just begun to buffer; it fires when the
+     * player was already `BUFFERING` when the wake started and is still there at the 3 s check.
+     */
+    const val STALL_MS = 2_500L
+
+    /** v5.38 — a starting player whose state has not changed for [STALL_MS] is stuck, not starting. */
+    fun isStalled(state: Int?, unchangedMs: Long): Boolean = isStarting(state) && unchangedMs >= STALL_MS
 
     /**
      * v5.17 (2026-12-06) — whether a wake may send anything at all.
@@ -77,8 +146,12 @@ internal object MusicWake {
      * the very playback it was sent to start. A player the probe already reports as playing is
      * therefore left completely alone: no key, no broadcast, no `MediaBrowser` binding.
      *
-     * @param appPlaying the designated player's own session is playing, buffering, connecting,
-     *   fast-forwarding or rewinding (the auto-play chain's `PLAYING_STATES`).
+     * @param appPlaying the designated player's own session is really playing right now
+     *   ([isPlayingNow]). v5.38: **buffering and connecting are not playing.** A player that reports
+     *   `BUFFERING` has taken a request but has no stream yet, and v5.37 treated that as "already
+     *   playing" and never asked again — the silent boot the driver reported. Such a player is now
+     *   asked through its own session (`transportControls.play()`, never a toggle key) and is asked
+     *   again if it is still in the same state at the 3 s check ([isStalled]).
      */
     fun mayWake(appPlaying: Boolean): Boolean = !appPlaying
 
@@ -98,14 +171,20 @@ internal object MusicWake {
     /**
      * v5.13 — whether the [WAKE_VERIFY_MS] check should make one more attempt.
      *
-     * The user asked for a second try when the player is "not PLAYING" three seconds in. The rule
-     * used here is [needsPlay]: a session that reports `BUFFERING` or `CONNECTING` at that moment is
-     * starting, and the second attempt's media-button broadcast is a *toggle* in many players — sent
-     * there, it would pause the very playback it was meant to start. `PLAYING`, `BUFFERING` and
-     * `CONNECTING` are therefore left alone; `PAUSED`, `STOPPED`, `NONE`, `ERROR` and no state at
-     * all are retried.
+     * The user asked for a second try when the player is "not PLAYING" three seconds in. A session
+     * that reports `BUFFERING` or `CONNECTING` at that moment is starting, and the second attempt's
+     * media-button broadcast is a *toggle* in many players — sent there, it would pause the very
+     * playback it was meant to start. `PLAYING` is therefore left alone, and `BUFFERING`/
+     * `CONNECTING` only when the state has already stood still for [STALL_MS] ([unchangedMs] since
+     * the wake first saw it): that is a stuck player, not a starting one, and it gets one more
+     * `play()` through its own session ([keysMayBeSent] is false, so no toggle is sent).
+     * `PAUSED`, `STOPPED`, `NONE`, `ERROR` and no state at all are retried.
      */
-    fun verifyNeedsRetry(state: Int?): Boolean = needsPlay(state)
+    fun verifyNeedsRetry(state: Int?, unchangedMs: Long = 0L): Boolean = when {
+        isPlayingNow(state) -> false
+        isStarting(state) -> isStalled(state, unchangedMs)
+        else -> true
+    }
 
     /** A `PlaybackState` as one log word (`PLAYING`, `PAUSED`, `없음`, …), for the car's log. */
     fun stateName(state: Int?): String = when (state) {
@@ -135,6 +214,16 @@ internal object MusicWake {
      * second chance instead of the only one.
      */
     const val MEDIA_KEY_CODE = KeyEvent.KEYCODE_MEDIA_PLAY
+
+    /**
+     * v5.38 — how long the session/browser attempt is given before the toggle routes are sent.
+     *
+     * The `MediaBrowserService` binding and the `play()` on its controller go out immediately; a
+     * player that is dead needs that moment to come up and register its session. 1.2 s is past the
+     * point where a live player has answered `play()` and short of the 3 s check, so a player the
+     * session already started is never handed a toggle.
+     */
+    const val MEDIA_KEY_BACKUP_MS = 1_200L
 
     /** The key events one standard media key carries, down before up. */
     fun mediaKeyActions(): List<Int> = listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)

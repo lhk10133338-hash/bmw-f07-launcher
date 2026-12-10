@@ -158,6 +158,51 @@ class PreviewRenderTest {
         assertTrue(lightPixels(bitmap) > 1_000)
     }
 
+    /**
+     * v5.38 (2026-12-10) — the real `activity_launcher.xml` after the dock column is rebuilt.
+     *
+     * The bug the driver reported (*"스플릿 화면 독이 사라졌다"*) is not a drawing mistake but a
+     * missing child: `applyDockSide` emptied `rootRow` and added the dock and the panes, so the
+     * `splitRail` inflated from this layout had no parent. This test inflates the same layout,
+     * rebuilds the row exactly as the activity does ([com.hyteck.bmwf07launcher.ui.SplitDock.fill]),
+     * lays the screen out at 2560×720 and draws it — the rail must be there, 104 dp wide, to the
+     * left of the dock, and the panes must start to the right of both.
+     */
+    @Test
+    fun splitDockColumnV538() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val themed = android.view.ContextThemeWrapper(context, R.style.Theme_BmwLauncher)
+        val binding = com.hyteck.bmwf07launcher.databinding.ActivityLauncherBinding.inflate(
+            android.view.LayoutInflater.from(themed)
+        )
+        com.hyteck.bmwf07launcher.ui.SplitDock.fill(
+            binding.rootRow,
+            binding.splitRail,
+            binding.dock,
+            binding.split,
+            dockAtLeft = true
+        ) { it }
+        binding.splitRail.selected = com.hyteck.bmwf07launcher.ui.ModeRail.Item.SPLIT
+        binding.root.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(height, android.view.View.MeasureSpec.EXACTLY)
+        )
+        binding.root.layout(0, 0, width, height)
+        val railX = binding.splitRail.left
+        val dockX = binding.dock.left
+        val panesX = binding.split.left
+        assertTrue("the rail must be on screen", binding.splitRail.width > 0)
+        assertTrue("the rail is 104 dp wide", binding.splitRail.width >= 100)
+        assertTrue(
+            "the rail stands left of the dock and the panes start right of the dock: " +
+                "rail $railX..${binding.splitRail.right}, dock $dockX..${binding.dock.right}, panes from $panesX",
+            railX < dockX && panesX >= binding.dock.right
+        )
+        val bitmap = render(binding.root, "BMW-MN-Launcher_v5.38_Split_Dock.png")
+        // The rail's own glass picture is drawn, not a black column: some pixel of it is lit.
+        assertTrue(lightPixels(bitmap) > 1_000)
+    }
+
     /** Two pane placeholders: a navigation map on the left, the player on the right. */
     private class PaneMock(context: Context) : android.view.View(context) {
         private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
