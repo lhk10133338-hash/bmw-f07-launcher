@@ -55,4 +55,68 @@ class TurnSeqTest {
         )
         assertEquals(130L, IdriveHomeView.TURN_STEP_MS)
     }
+
+    /**
+     * v5.37 (2026-12-10) — the room's second reviewer's finding: v5.36 asked for a frame every
+     * 43 ms (`TURN_STEP_MS / 3`), so two frames painted the chevrons that were already on the
+     * glass. The next frame now waits for the step the picture is about to take.
+     */
+    @Test
+    fun aFrameWaitsForTheNextStepNotAFixed43ms() {
+        assertEquals("the whole first step", 130L, IdriveHomeView.turnNextFrameMs(0))
+        assertEquals("mid step", 83L, IdriveHomeView.turnNextFrameMs(47))
+        assertEquals("just before the step", 1L, IdriveHomeView.turnNextFrameMs(129))
+        assertEquals("a draw that landed on the edge waits a full step", 130L, IdriveHomeView.turnNextFrameMs(130))
+    }
+
+    @Test
+    fun theHoldIsCoveredByOneFrameAndTheGapByTheNextStep() {
+        // The four-chevron hold is 260 ms in which nothing changes: one frame is asked for at its
+        // start and the picture is left alone until it ends.
+        assertEquals(250L, IdriveHomeView.turnNextFrameMs(400))
+        assertEquals(130L, IdriveHomeView.turnNextFrameMs(390 + IdriveHomeView.TURN_HOLD_MS))
+        assertEquals(1L, IdriveHomeView.turnNextFrameMs(IdriveHomeView.TURN_CYCLE_MS - 1))
+        assertEquals("the cycle wraps", 130L, IdriveHomeView.turnNextFrameMs(IdriveHomeView.TURN_CYCLE_MS))
+    }
+
+    @Test
+    fun walkingTheDelayLandsOnEveryStepExactly() {
+        var phase = 0L
+        val litAtEachFrame = mutableListOf<Int>()
+        repeat(5) {
+            litAtEachFrame += IdriveHomeView.turnLitCount(phase)
+            phase += IdriveHomeView.turnNextFrameMs(phase)
+        }
+        assertEquals("1→2→3→4→꺼짐", listOf(1, 2, 3, 4, 0), litAtEachFrame)
+        assertEquals("one full cycle in five frames", IdriveHomeView.TURN_CYCLE_MS, phase)
+    }
+
+    @Test
+    fun aCycleCostsFiveFramesInsteadOfTheEighteenA43msTickAskedFor() {
+        var phase = 0L
+        var frames = 0
+        while (phase < IdriveHomeView.TURN_CYCLE_MS) {
+            phase += IdriveHomeView.turnNextFrameMs(phase)
+            frames++
+        }
+        // 780 / 43 was 18 repaints of which 13 showed exactly what the last one did.
+        assertEquals(5, frames)
+        assertEquals(18, (IdriveHomeView.TURN_CYCLE_MS / 43L).toInt())
+    }
+
+    @Test
+    fun anotherAnimationDrawingMidStepKeepsTheSweepOnItsOwnSchedule() {
+        // The music card's progress repaints whenever a now-playing snapshot arrives — at any
+        // phase. That frame must ask for the coming step and nothing sooner, so the picture at the
+        // landing phase is always a different one from the frame that asked for it.
+        for (phase in 0L until IdriveHomeView.TURN_CYCLE_MS) {
+            val delay = IdriveHomeView.turnNextFrameMs(phase)
+            assertTrue("phase $phase waited $delay ms", delay in 1L..IdriveHomeView.TURN_HOLD_MS)
+            val landing = (phase + delay) % IdriveHomeView.TURN_CYCLE_MS
+            assertTrue(
+                "phase $phase + $delay = $landing changed nothing",
+                IdriveHomeView.turnLitCount(phase + delay) != IdriveHomeView.turnLitCount(phase)
+            )
+        }
+    }
 }

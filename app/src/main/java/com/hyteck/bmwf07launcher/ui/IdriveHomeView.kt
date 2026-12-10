@@ -191,6 +191,34 @@ class IdriveHomeView @JvmOverloads constructor(
                 else -> 0
             }
         }
+
+        /**
+         * v5.37 — the moments a cycle's picture can change, ms from the signal coming on: the three
+         * steps, the end of the hold, and the end of the dark gap (which is the next cycle's 0).
+         */
+        private val TURN_EDGES_MS = longArrayOf(
+            TURN_STEP_MS,
+            TURN_STEP_MS * 2,
+            TURN_STEP_MS * 3,
+            TURN_STEP_MS * 3 + TURN_HOLD_MS,
+            TURN_CYCLE_MS
+        )
+
+        /**
+         * v5.37 (2026-12-10) — how long the frame drawn at [phaseMs] may wait before the next one.
+         *
+         * v5.36 asked for a frame every 43 ms (`TURN_STEP_MS / 3`) whether or not anything had
+         * moved, and the room's second reviewer caught it: [turnLitCount] only ever changes at the
+         * edges above, so the two frames between them repainted the same chevrons. This returns the
+         * distance to the next edge instead — one frame per step, five per 780 ms cycle instead of
+         * eighteen — and a draw that lands a hair past an edge waits for the following one, so a
+         * clock that reads slightly behind cannot turn into a burst of 1 ms frames.
+         */
+        fun turnNextFrameMs(phaseMs: Long): Long {
+            val t = ((phaseMs % TURN_CYCLE_MS) + TURN_CYCLE_MS) % TURN_CYCLE_MS
+            val next = TURN_EDGES_MS.firstOrNull { it > t } ?: TURN_CYCLE_MS
+            return (next - t).coerceAtLeast(1L)
+        }
     }
 
     /**
@@ -221,7 +249,10 @@ class IdriveHomeView @JvmOverloads constructor(
 
     private val content = ContentView(context)
 
-    /** v5.36 — one more frame while a turn signal is sweeping (about eight a second). */
+    /**
+     * v5.36 — one more frame while a turn signal is sweeping. v5.37 — one frame per step edge, so
+     * this is what wakes the panel when the sweep is the only thing on screen that moves.
+     */
     private val turnFrame = object : Runnable {
         override fun run() {
             turnFrameScheduled = false
@@ -365,9 +396,12 @@ class IdriveHomeView @JvmOverloads constructor(
                 // v5.36 — the turn panel is the only thing here that moves on its own: while a
                 // signal is on it asks for the next frame, and the moment both turn off the
                 // screen goes back to being painted only when a value changes.
+                // v5.37 — that next frame is the coming step, not a fixed 43 ms tick (the music
+                // progress and every other animation keep their own reasons to repaint; this loop
+                // only adds the frame the sweep itself needs).
                 if (turnActive() && !turnFrameScheduled) {
                     turnFrameScheduled = true
-                    postDelayed(turnFrame, TURN_STEP_MS / 3)
+                    postDelayed(turnFrame, turnNextFrameMs(turnPhaseMs()))
                 }
             } catch (t: Throwable) {
                 reportDrawFailure(t)
