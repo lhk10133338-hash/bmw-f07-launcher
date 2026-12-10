@@ -230,16 +230,38 @@ class Settings(context: Context) {
         set(value) = putString(KEY_AI_VOICE, AiVoice.of(value).code)
 
     /**
+     * v5.35 (2026-12-10) — the assistant's master switch.
+     *
+     * *"설정에서 AI를 껐다 켰다 할 수 있는 기능도 넣어야 될 것 같아"* — one switch at the top of the
+     * AI block turns the whole assistant off: the home orb disappears, the assigned call key and the
+     * accessibility key are ignored, and the call-word listener is stopped and told to stay closed
+     * ([com.hyteck.bmwf07launcher.ai.AiWakeListener.stop]).
+     *
+     * On by default, because an installation that never opens this setting should behave exactly as
+     * it did before this switch existed. Unlike [aiWake] this is not a preference about *how* the
+     * assistant is called — it is whether the assistant exists at all on this screen.
+     */
+    var aiEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AI_ENABLED, true)
+        set(value) = write { it.putBoolean(KEY_AI_ENABLED, value) }
+
+    /**
      * v5.34 (2026-12-10) — does the launcher listen for the call word *"비엠아"* while it is on screen?
      *
-     * On by default, because the driver asked for it (*"이번에 호출어 기능도 넣어줘"*). The listener
-     * itself refuses to open the microphone on a unit without a recognition service and says so in
-     * the settings screen ([com.hyteck.bmwf07launcher.ai.AiWakeListener.status]), so a build where the
-     * feature cannot work is quiet instead of broken; this switch is how the driver turns it off if
-     * the system recogniser's beep or its network use is not welcome in the car.
+     * v5.35 — **off by default**. The car's v5.34 drive showed why: the system recogniser is not a
+     * keyword spotter, so in a cabin with music, road noise and conversation it woke the assistant on
+     * its own, and each wake recorded a question, answered it and listened again — the driver's
+     * *"무한 반복으로 생각하고 대답하고 생각하고 대답하고"*. A microphone that is open all the time
+     * has to be something the driver asks for, not something he has to find and switch off, so this
+     * is now the second switch to turn on after the master one ([aiEnabled]). Pressing the orb, the
+     * telemetry card or the assigned key never needed it.
+     *
+     * The listener itself refuses to open the microphone on a unit without a recognition service and
+     * says so in the settings screen ([com.hyteck.bmwf07launcher.ai.AiWakeListener.status]), so a
+     * build where the feature cannot work is quiet instead of broken.
      */
     var aiWake: Boolean
-        get() = prefs.getBoolean(KEY_AI_WAKE, true)
+        get() = prefs.getBoolean(KEY_AI_WAKE, false)
         set(value) = write { it.putBoolean(KEY_AI_WAKE, value) }
 
     var introEnabled: Boolean
@@ -440,6 +462,7 @@ class Settings(context: Context) {
         private const val KEY_OBD_TRANSPORT = "obd_transport"
         private const val KEY_AI_KEY_CODE = "ai_key_code"
         private const val KEY_AI_VOICE = "ai_voice"
+        private const val KEY_AI_ENABLED = "ai_enabled"
         private const val KEY_AI_WAKE = "ai_wake"
         private const val KEY_INTRO = "intro_enabled"
         private const val KEY_INTRO_SKIP_RETURN = "intro_skip_return"

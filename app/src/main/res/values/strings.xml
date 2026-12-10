@@ -111,6 +111,12 @@
 
     <!-- v5.29 (2026-12-08) — "비엠아" AI assistant -->
     <string name="section_ai">AI 비서 ("비엠아")</string>
+    <!-- v5.35 (2026-12-10) — the master switch, at the top of the block -->
+    <string name="ai_master_switch">AI 사용 — 비엠아 전체 켜기 / 끄기</string>
+    <string name="ai_master_on">AI 켬 — 오브·호출 키로 부를 수 있어</string>
+    <string name="ai_master_off">AI 끔 — 홈 오브·호출 키·호출어 모두 멈춰</string>
+    <string name="ai_master_status_on">켜짐 — 홈 오른쪽 아래 오브, 차량 정보 카드, AI 호출 키, 켜 둔 호출어로 부를 수 있어</string>
+    <string name="ai_master_status_off">꺼짐 — 홈의 AI 오브가 사라지고, AI 호출 키와 호출어도 듣지 않아. 대화·마이크·Gemini 호출이 모두 멈춰 있어</string>
     <string name="ai_key_hint">Gemini API 키 — 비우면 기본 키 사용</string>
     <string name="ai_key_save">키 저장</string>
     <string name="ai_key_saved">키를 저장했어</string>

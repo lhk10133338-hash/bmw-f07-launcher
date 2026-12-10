@@ -178,6 +178,16 @@ class IdriveHomeView @JvmOverloads constructor(
      */
     var onAiTap: (() -> Unit)? = null
 
+    /**
+     * v5.35 (2026-12-10) — the assistant's master switch ([Settings.aiEnabled]).
+     *
+     * Off means the home screen does not offer the assistant at all: the orb is `GONE` (so it is
+     * neither drawn nor touchable, and the map underneath gets those pixels) and the telemetry card
+     * is a card again instead of a call button. The switch itself lives in the settings screen; this
+     * screen only obeys it.
+     */
+    private var aiEnabled = true
+
     // ------------------------------------------------------------------ state
 
     private var reading: HudReading = HudReading()
@@ -1017,6 +1027,8 @@ class IdriveHomeView @JvmOverloads constructor(
      * still runs, which is what the preview and the touch test exercise.
      */
     fun invokeAi() {
+        // v5.35 — with the master switch off the card and the orb are not AI entries.
+        if (!aiEnabled) return
         val tap = onAiTap
         if (tap != null) {
             tap()
@@ -1032,6 +1044,24 @@ class IdriveHomeView @JvmOverloads constructor(
         aiOrb.state = state
         if (state == AiOrbView.State.IDLE) aiOrb.level = 0f
     }
+
+    /**
+     * v5.35 — the driver's master switch. `GONE` rather than `INVISIBLE`: a hidden orb must not keep
+     * a 168 px patch of the map from receiving its own touches.
+     */
+    fun setAiEnabled(enabled: Boolean) {
+        if (aiEnabled == enabled) return
+        aiEnabled = enabled
+        aiOrb.visibility = if (enabled) android.view.View.VISIBLE else android.view.View.GONE
+        if (!enabled) {
+            aiOrb.state = AiOrbView.State.IDLE
+            aiOrb.level = 0f
+        }
+        invalidate()
+    }
+
+    /** True while the master switch lets the assistant be called from this screen. */
+    fun isAiEnabled(): Boolean = aiEnabled
 
     /** v5.29 — the microphone level while LISTENING, 0..1. */
     fun setAiLevel(level: Float) {

@@ -27,6 +27,10 @@ import org.robolectric.annotation.Config
  * Nothing here needs a car, a microphone or Google: the prompt is a pure function, the cleaner is a
  * regular expression, and the wake table is strings. `org.json` comes from Robolectric, which is why
  * the class runs on its runner like [AiControlTest] does.
+ *
+ * v5.35 adds the two switches ([com.hyteck.bmwf07launcher.data.Settings.aiEnabled] on by default,
+ * the call word off), the short forms that are no longer a call, and rule 10 that forbids an action
+ * guessed from noise.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -138,9 +142,20 @@ class AiVoiceAndWakeTest {
         )) {
             assertTrue("\"$said\" is a call", AiWakeWord.said(said))
         }
-        // The dropped-syllable forms, when that is all that was said.
-        for (said in listOf("비엠", "BMW", "비엠!", "bm")) {
-            assertTrue("\"$said\" alone is a call", AiWakeWord.said(said))
+    }
+
+    /**
+     * v5.35 — the short forms are gone. The car's *"혼자서 갑자기 음악을 다음 곡으로 넘김"* and the
+     * endless think/answer loop began with a session that heard the badge, a lyric or the answer's
+     * own tail as *"BMW"* and treated it as a call. Only the full call word may wake the assistant.
+     */
+    @Test
+    fun `the badge alone is not a call any more`() {
+        for (said in listOf(
+            "비엠", "BMW", "비엠!", "bm", "BMW BMW", "비엠 비엠", "BMW M Performance",
+            "Dynamite", "오늘도 좋은 하루", "음악", "다음 곡", "일시정지"
+        )) {
+            assertFalse("\"$said\" must not wake the assistant", AiWakeWord.said(said))
         }
     }
 
@@ -152,6 +167,48 @@ class AiVoiceAndWakeTest {
         )) {
             assertFalse("\"$said\" is not a call", AiWakeWord.said(said))
         }
+    }
+
+    // ------------------------------------------------------------------ the switches
+
+    /**
+     * v5.35 — the two switches and their defaults, as an installed unit reads them: the assistant is
+     * on for everybody (nothing changes for a driver who never opens the settings screen), and the
+     * always-open microphone is off for everybody (the v5.34 drive's loop cannot return by default).
+     */
+    @Test
+    fun `the assistant is on by default and the call word is off by default`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        // Nothing written on this installation yet: these are the two defaults themselves.
+        val settings = com.hyteck.bmwf07launcher.data.Settings(context)
+        assertTrue("a fresh installation has the assistant", settings.aiEnabled)
+        assertFalse("a fresh installation does not hold the microphone", settings.aiWake)
+        // A driver who turns the microphone on gets it back after a reboot: the value is persisted.
+        settings.aiWake = true
+        assertTrue(com.hyteck.bmwf07launcher.data.Settings(context).aiWake)
+        settings.aiWake = false
+        // And the master switch is persisted the same way.
+        settings.aiEnabled = false
+        assertFalse(com.hyteck.bmwf07launcher.data.Settings(context).aiEnabled)
+        settings.aiEnabled = true
+    }
+
+    /**
+     * v5.35 — rule 10: an unclear sentence, a lyric or the cabin's noise is answered with a question,
+     * never with an action. The car skipped a song by itself; this is the instruction that forbids it.
+     */
+    @Test
+    fun `the prompt forbids guessing an action from noise or a song`() {
+        val prompt = AiPrompt.systemPrompt(AiCarState(coolant = 92))
+        assertTrue(prompt.contains("노래 가사"))
+        assertTrue(prompt.contains("혼잣말"))
+        assertTrue(prompt.contains("action은 반드시 \"none\""))
+        assertTrue(prompt.contains("분명한 명령일 때만"))
+        assertTrue(prompt.contains("가사나 노랫소리를"))
+        assertTrue("the answer when it did not understand", prompt.contains("다시 말해줘"))
+        // The other rules the driver settled are still there, not overwritten by this one.
+        assertTrue(prompt.contains("호칭 없이"))
+        assertTrue(prompt.contains("센서를 전부 나열하지 마"))
     }
 
     @Test

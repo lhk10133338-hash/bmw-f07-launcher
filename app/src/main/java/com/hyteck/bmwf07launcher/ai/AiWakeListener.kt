@@ -52,10 +52,31 @@ import java.util.Locale
  * ### What the driver may notice
  *
  * The system recogniser is not a keyword spotter: each session listens for a phrase, and many
- * engines play a short beep when one starts. That is why this is a **switch** ([Settings.aiWake]) —
- * one tap turns it off — and why the trip through [AiWakeWord] tolerates 비엠아 / BMR / 비엠알 /
- * BM아 / 비엠 아 alike: a session that hears the call word in any of those spellings wakes the
- * assistant, so the driver rarely has to repeat himself into a session that just beeped.
+ * engines play a short beep when one starts. That is why this is a **switch** ([Settings.aiWake],
+ * off by default since v5.35) — one tap turns it off — and why the trip through [AiWakeWord]
+ * tolerates 비엠아 / BMR / 비엠알 / BM아 alike: a session that hears the call word in any of those
+ * spellings wakes the assistant, so the driver rarely has to repeat himself into a session that
+ * just beeped.
+ *
+ * ### v5.35 — the loop this class must never make (2026-12-10)
+ *
+ * The car's report was *"무한 반복으로 생각하고 대답하고 생각하고 대답하고 무한 반복"*: one wake led to a
+ * turn, the turn ended, the listener opened again and heard something (the tail of the answer, the
+ * music resuming, the cabin), woke again, and the assistant answered into the next turn without
+ * anybody asking. Two things were feeding it, and both are closed here:
+ *
+ *  1. **The callbacks that arrive after `cancel()`.** `SpeechRecognizer.cancel()` does not stop the
+ *     session silently: `onError(ERROR_CLIENT)` and `onResults` are delivered on the main thread a
+ *     moment later, and each of them used to call [scheduleRetry] and open a fresh session — after a
+ *     wake that had already handed the microphone to [AiRecorder]. [wake] now sets `paused` **before**
+ *     it touches the recogniser and drops every queued callback
+ *     (`removeCallbacksAndMessages(null)`), and [onResults]/[onError]/[scheduleRetry]/[openSession]
+ *     all refuse while `paused` or `!wanted`, so no path can reopen a session between a wake and the
+ *     turn's own IDLE.
+ *  2. **The answer's own sound.** `resume()` used to reopen the microphone 350 ms after IDLE — while
+ *     the TTS tail and the resumed player were still in the cabin. It is [RESUME_DELAY_MS] (2 s) now,
+ *     and the matcher only accepts the full call word ([AiWakeWord]), so a song or a sentence that is
+ *     not the driver calling cannot start a turn.
  */
 class AiWakeListener(
     private val context: Context,
@@ -220,11 +241,16 @@ class AiWakeListener(
             override fun onPartialResults(partialResults: android.os.Bundle?) {
                 // v5.34 — a call word can be spotted before the sentence ends, which is what makes
                 // an always-on listener feel instant.
+                // v5.35 — but never once this listener has given the microphone away.
+                if (!wanted || paused) return
                 val heard = transcripts(partialResults)
                 if (AiWakeWord.said(heard)) wake(heard)
             }
 
             override fun onResults(results: android.os.Bundle?) {
+                // v5.35 — a result that arrives after `pause()`/`cancel()` is the session we already
+                // ended, not a reason to listen again: this is where the car's loop was born.
+                if (!wanted || paused) return
                 if (!listening) return
                 listening = false
                 val heard = transcripts(results)
@@ -238,6 +264,9 @@ class AiWakeListener(
             }
 
             override fun onError(error: Int) {
+                // v5.35 — `cancel()` reports ERROR_CLIENT through this callback; before this guard
+                // each of those errors scheduled the next session, i.e. the loop itself.
+                if (!wanted || paused) return
                 listening = false
                 val name = errorName(error)
                 status = "듣기 오류 — $name"
@@ -264,8 +293,14 @@ class AiWakeListener(
 
     private fun wake(heard: String) {
         if (!wanted || paused || triggered) return
+        // v5.35 — the microphone changes hands here, and this line is what makes it final: `paused`
+        // is set before the recogniser is touched (so the [onError]/[onResults] callbacks that
+        // `cancel()` is about to deliver are ignored), and every queued retry is dropped with the
+        // messages behind it, so nothing can reopen a session while the AI's recorder owns the mic.
+        paused = true
         triggered = true
         listening = false
+        main.removeCallbacksAndMessages(null)
         status = "호출어를 들었어 — 대화 시작"
         log(AiWakeWord.heard(heard, matched = true))
         // The recogniser is closed *here*, before the AI's recorder can open its microphone: a
@@ -278,6 +313,8 @@ class AiWakeListener(
 
     /** A pause before the next session; repeated errors back off instead of hammering the engine. */
     private fun scheduleRetry(delayMs: Long = 0L) {
+        // v5.35 — the single gate every retry passes: no session is ever scheduled while the driver
+        // has turned the listener off or a turn owns the microphone.
         if (!wanted || paused) return
         val delay = if (delayMs > 0L) delayMs else {
             errorsInARow++
@@ -333,8 +370,14 @@ class AiWakeListener(
     private companion object {
         const val LOCALE = "ko-KR"
 
-        /** A beat after the AI reports IDLE, so `AiRecorder`'s microphone is truly closed. */
-        const val RESUME_DELAY_MS = 350L
+        /**
+         * A beat after the AI reports IDLE, so `AiRecorder`'s microphone is truly closed.
+         *
+         * v5.35 — 350 ms was measured from the wrong thing: IDLE is posted when the turn ends, but
+         * the answer's TTS tail and the player the AI resumed are still audible in the cabin, and the
+         * recogniser caught them as a new call. Two seconds is long enough for both to pass.
+         */
+        const val RESUME_DELAY_MS = 2_000L
 
         /** The next session after a silent one — long enough not to spin, short enough to feel on. */
         const val RESTART_QUICK_MS = 250L

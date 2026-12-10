@@ -417,6 +417,12 @@ class LauncherActivity : ScaledActivity() {
     private var aiHotkey: Int = AiHotkey.NONE
 
     /**
+     * v5.35 — the master switch last painted on this screen, so [applyAiEnabled] can log a change
+     * once instead of on every resume. `null` until the preferences have been read once.
+     */
+    private var aiEnabledApplied: Boolean? = null
+
+    /**
      * v5.32 — the launcher's half of the assistant's actions ([AiActionExecutor.Screens]).
      *
      * It is a field rather than a block inside `setupModeScreens` because [AiAssistant] is built
@@ -786,6 +792,8 @@ class LauncherActivity : ScaledActivity() {
                 startAiTurn()
             }
         )
+        // v5.35 — the master switch can already be off on the first screen of this process.
+        applyAiEnabled()
 
         val sport = binding.sportLayer
         sport.onRailPick = { item -> onRailPick(item) }
@@ -834,6 +842,12 @@ class LauncherActivity : ScaledActivity() {
      */
     private fun startAiTurn() {
         val assistant = aiAssistant ?: return
+        // v5.35 — the driver's master switch: with the assistant off there is no microphone, no
+        // answer and no orb, from the orb, the card, the key or a call word alike.
+        if (!::settings.isInitialized || !settings.aiEnabled) {
+            ObdLog.add("AI 호출 — 꺼져 있음 (설정의 AI 마스터)")
+            return
+        }
         // A second tap during a turn must not paint LISTENING over the answer being spoken.
         if (assistant.isBusy()) {
             toast("아직 대답하는 중이야")
@@ -878,6 +892,12 @@ class LauncherActivity : ScaledActivity() {
         // The first `onResume` can arrive before the preferences are read (v5.33's guarded
         // `aiHotkey` access above is the same case): nothing to start yet, and nothing to crash.
         if (!::settings.isInitialized) return
+        // v5.35 — and the master switch is checked before the call-word switch: with the assistant
+        // off the listener is stopped outright, even if the driver had turned listening on.
+        if (!settings.aiEnabled) {
+            listener.stop()
+            return
+        }
         if (!settings.aiWake) {
             listener.stop()
             return
@@ -889,6 +909,26 @@ class LauncherActivity : ScaledActivity() {
             return
         }
         listener.start()
+    }
+
+    /**
+     * v5.35 — tells the home screen whether the assistant exists, and stops the microphone if not.
+     *
+     * Called from [onResume] (the settings screen is the only place the switch can change) and from
+     * [setupModeScreens] so a launcher that starts with the switch already off never paints the orb.
+     */
+    private fun applyAiEnabled() {
+        if (!::settings.isInitialized) return
+        val on = settings.aiEnabled
+        if (aiEnabledApplied == on) return
+        aiEnabledApplied = on
+        if (::binding.isInitialized) binding.homeLayer.setAiEnabled(on)
+        if (!on) {
+            aiWakeListener?.stop()
+            ObdLog.add("AI 마스터 — 꺼짐, 오브·호출 키·호출어 모두 무시")
+        } else {
+            ObdLog.add("AI 마스터 — 켜짐")
+        }
     }
 
     private fun onRailPick(item: ModeRail.Item) {
@@ -2080,6 +2120,9 @@ class LauncherActivity : ScaledActivity() {
      */
     private fun triggerAiAssistant() {
         if (isFinishing || isDestroyed) return
+        // v5.35 — the master switch is the first thing every entry checks, so a key the driver gave
+        // to the assistant (here or through the accessibility service) does nothing while it is off.
+        if (!::settings.isInitialized || !settings.aiEnabled) return
         if (aiAssistant?.isBusy() == true) {
             toast(getString(R.string.ai_busy))
             return
@@ -3608,6 +3651,10 @@ class LauncherActivity : ScaledActivity() {
         // v5.32 — a button assigned in the settings screen takes effect on the way back.
         if (::settings.isInitialized) aiHotkey = settings.aiKeyCode
         lastResumeAt = SystemClock.elapsedRealtime()
+        // v5.35 — the master switch read on every return, so turning the assistant off in the
+        // settings screen hides the orb (and stops the call-word listener) the moment the launcher
+        // is back in front.
+        applyAiEnabled()
         // v5.34 — back on screen: listen for the call word again if the driver wants it.
         startWakeIfWanted()
         applyImmersive()

@@ -964,6 +964,8 @@ class SettingsActivity : ScaledActivity() {
     private fun setupAi() {
         updateAiUi(null)
         binding.etAiKey.setText("")
+        // v5.35 — the master switch is the block's first control and everything else follows it.
+        setupAiMaster()
         setupAiVoice()
         setupAiWake()
 
@@ -1037,6 +1039,41 @@ class SettingsActivity : ScaledActivity() {
         }
     }
 
+    // ------------------------------------------------ AI 마스터 스위치 (v5.35)
+
+    /**
+     * v5.35 (2026-12-10) — *"설정에서 AI를 껐다 켰다 할 수 있는 기능도 넣어야 될 것 같아"*.
+     *
+     * One switch at the top of the AI block. It is saved the moment it is tapped, and the line under
+     * it says exactly what is now off (the orb, the card, the assigned key, the call word) so the
+     * driver can tell the difference between "the assistant is off" and "the assistant is broken" —
+     * the two look identical from the driver's seat otherwise. The call-word switch below is greyed
+     * out while the master is off, because listening for a call word for an assistant that cannot
+     * answer is only a microphone left open in the cabin.
+     */
+    private fun setupAiMaster() {
+        binding.switchAiMaster.isChecked = settings.aiEnabled
+        applyAiMasterUi()
+        binding.switchAiMaster.setOnCheckedChangeListener { _, checked ->
+            settings.aiEnabled = checked
+            applyAiMasterUi()
+            toast(getString(if (checked) R.string.ai_master_on else R.string.ai_master_off))
+            ObdLog.add("AI 마스터 — ${if (checked) "켬" else "끔"}")
+        }
+    }
+
+    /** Paints the master switch's own line and what it disables. */
+    private fun applyAiMasterUi() {
+        val on = settings.aiEnabled
+        binding.tvAiMasterStatus.text =
+            getString(if (on) R.string.ai_master_status_on else R.string.ai_master_status_off)
+        // The call-word switch is the one control whose whole job is to open a microphone.
+        binding.switchAiWake.isEnabled = on
+        binding.switchAiWake.alpha = if (on) 1f else 0.4f
+        binding.tvAiWakeStatus.alpha = if (on) 1f else 0.4f
+        binding.tvAiWakeStatus.text = wakeStatusLine()
+    }
+
     /**
      * v5.34 (2026-12-10) — *"이번에 호출어 기능도 넣어줘"*: the switch, and the truth about it.
      *
@@ -1057,6 +1094,10 @@ class SettingsActivity : ScaledActivity() {
 
     /** What the call-word switch can honestly promise on this unit, right now. */
     private fun wakeStatusLine(): String {
+        // v5.35 — with the assistant off there is no listening to describe at all.
+        if (!settings.aiEnabled) {
+            return "AI가 꺼져 있어 호출어도 멈춰 있어 — 위의 AI 스위치를 먼저 켜 줘"
+        }
         val engine = runCatching { SpeechRecognizer.isRecognitionAvailable(this) }.getOrDefault(false)
         val mic = micGranted()
         return when {

@@ -393,9 +393,15 @@ class PreviewRenderTest {
         binding.tvAiKeyCapture.text = "지금 부르고 싶은 버튼을 눌러 주세요 — BACK 은 취소"
         // v5.34 — the voice chooser (bright one selected) and the call-word state line.
         binding.voiceGroup.check(R.id.rbVoiceZephyr)
-        binding.switchAiWake.isChecked = true
-        binding.tvAiWakeStatus.text = "켜짐 — 런처 화면에서 \"비엠아\"를 기다려. 대화가 시작되면 마이크를 놓아 줘"
-        binding.tvVersion.text = "BMW MN-Launcher v5.34 · 2560×720 / Android 14"
+        // v5.35 — the master switch, first in the block, with its own line.
+        binding.switchAiMaster.isChecked = true
+        binding.tvAiMasterStatus.text =
+            "켜짐 — 홈 오른쪽 아래 오브, 차량 정보 카드, AI 호출 키, 켜 둔 호출어로 부를 수 있어"
+        // v5.35 — the call word is off by default now; the picture shows the line it has when on.
+        binding.switchAiWake.isChecked = false
+        binding.tvAiWakeStatus.text =
+            "꺼짐 — 스위치를 켜면 런처 화면에서 \"비엠아\"를 들어 (기본값 꺼짐)"
+        binding.tvVersion.text = "BMW MN-Launcher v5.35 · 2560×720 / Android 14"
 
         val block = binding.aiBlock
         val width = 2560
@@ -411,11 +417,24 @@ class PreviewRenderTest {
         canvas.translate(14f, 20f)
         block.draw(canvas)
         val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher_v5.34_AiSettings.png").outputStream().use { out ->
+        File(dir, "BMW-MN-Launcher_v5.35_AiSettings.png").outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
         assertTrue("the block must have height (${block.measuredHeight})", block.measuredHeight > 200)
         assertTrue("the block must stay inside the screen's width", block.measuredWidth <= width)
+        // v5.35 — the master switch is the first control: above the key line, above everything.
+        val masterTop = binding.switchAiMaster.top
+        var top = 0
+        var node: android.view.View? = binding.switchAiMaster
+        while (node != null && node !== binding.aiBlock) {
+            top += node.top
+            node = node.parent as? android.view.View
+        }
+        val keyTop = binding.tvAiKeyStatus.top
+        assertTrue(
+            "the master switch must sit above the key line ($masterTop … $keyTop)",
+            top <= keyTop
+        )
     }
 
     /**

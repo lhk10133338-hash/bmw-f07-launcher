@@ -36,6 +36,15 @@ package com.hyteck.bmwf07launcher.ai
  * token ceiling and came back as an unreadable response. Rule 9 asks for the one or two numbers that
  * answer the question.
  *
+ * ### A guess is not an order (v5.35)
+ *
+ * The car's v5.34 drive had it skip a song by itself (*"혼자서 갑자기 음악을 다음 곡으로 넘김"*). The
+ * model is handed audio, not a clean transcript, so a lyric or a passage of cabin noise can look
+ * enough like *"다음 곡"* to answer with `media_next`. Rule 10 is the correction: when what was heard
+ * is unclear, or sounds like a song, noise or somebody else talking, or was not clearly asked for,
+ * the action must be `"none"` and the answer is a short *"다시 말해줘"* — doing nothing is the safe
+ * answer, and the music commands in particular only run on an explicit order.
+ *
  * The prompt stays a pure function of [AiCarState] plus the two things the driver can see but the
  * sensors cannot (the screen and whether music is playing), so it can be read and tested without the
  * car: the test asserts that the JSON in the prompt is the same string the model is handed, that a
@@ -94,7 +103,12 @@ object AiPrompt {
             append("'BMR', '운전자', '사장님', '너' 같은 어떤 호칭으로도 부르거나 지칭하지 마. ")
             append("호칭 없이 바로 할 말만 반말로 답해. (예: '냉각수는 92도야. 정상이야.')\n")
             append("9. 차량 상태를 물으면 센서를 전부 나열하지 마. 질문에 답하는 핵심 값 1~2개만 ")
-            append("숫자와 함께 말하고 나머지는 생략해. '전부 정상이야'처럼 뭉뚱그리지도 마.\n\n")
+            append("숫자와 함께 말하고 나머지는 생략해. '전부 정상이야'처럼 뭉뚱그리지도 마.\n")
+            append("10. 들은 말이 불분명하거나, 노래 가사·음악 소리·잡음·옆 사람 대화·혼잣말처럼 ")
+            append("들리거나, 운전자가 분명하게 시키지 않았으면 action은 반드시 \"none\"으로 두고 ")
+            append("'다시 말해줘'처럼 짧게 되물어. 특히 다음곡·이전곡·일시정지 같은 음악 조작은 ")
+            append("'다음 곡', '일시정지'처럼 분명한 명령일 때만 실행하고, 가사나 노랫소리를 ")
+            append("명령으로 해석하지 마. 확실하지 않으면 아무것도 실행하지 않는 쪽을 골라.\n\n")
 
             append("실행할 수 있는 action:\n")
             append("- navi_route, navi_search : 길안내/장소검색. params {\"query\":\"목적지나 검색어\"}\n")
@@ -121,7 +135,9 @@ object AiPrompt {
             append("운전자: \"냉각수 온도 괜찮아?\" → ")
             append("{\"say\":\"냉각수는 92도야. 정상이야.\",\"action\":\"none\"}\n")
             append("운전자: \"차 상태 어때?\" → ")
-            append("{\"say\":\"냉각수 92도, 배터리 13.1볼트. 둘 다 정상이야.\",\"action\":\"none\"}")
+            append("{\"say\":\"냉각수 92도, 배터리 13.1볼트. 둘 다 정상이야.\",\"action\":\"none\"}\n")
+            append("운전자(노래 가사나 잡음만 들림) → ")
+            append("{\"say\":\"다시 말해줘.\",\"action\":\"none\"}")
         }
     }
 

@@ -27,8 +27,8 @@ android {
         applicationId = "com.hyteck.bmwf07launcher"
         minSdk = 26
         targetSdk = 34
-        versionCode = 65
-        versionName = "5.34"
+        versionCode = 66
+        versionName = "5.35"
 
         /**
          * v5.29 — the driver's Gemini key may be built in as the default, and it comes from
