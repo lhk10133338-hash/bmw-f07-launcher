@@ -1,4 +1,3 @@
-import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -27,32 +26,11 @@ android {
         applicationId = "com.hyteck.bmwf07launcher"
         minSdk = 26
         targetSdk = 34
-        versionCode = 69
-        versionName = "5.38"
+        versionCode = 70
+        versionName = "5.39"
 
-        /**
-         * v5.29 — the driver's Gemini key may be built in as the default, and it comes from
-         * `local.properties` only.
-         *
-         * That file is gitignored (`.gitignore` line 3), so the repository and every commit carry
-         * the reference and never the value; `BuildConfig.DEFAULT_GEMINI_API_KEY` is generated into
-         * `build/` (also ignored) at assemble time. A blank value means "no built-in key", and the
-         * settings screen's own key is then the only one — see
-         * [com.hyteck.bmwf07launcher.ai.AiKey].
-         */
-        val localProps = rootProject.file("local.properties")
-        val props = Properties()
-        if (localProps.exists()) {
-            localProps.inputStream().use { props.load(it) }
-        }
-        val geminiKey = props.getProperty("GEMINI_API_KEY", "").trim()
-        buildConfigField(
-            "String",
-            "DEFAULT_GEMINI_API_KEY",
-            "\"" + geminiKey.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
-        )
-        // The build itself reports whether a built-in key exists, never the key.
-        println("DEFAULT_GEMINI_API_KEY: " + (if (geminiKey.isBlank()) "not set" else "set (${geminiKey.length} chars)"))
+        // v5.39 (2026-12-11) — the built-in Gemini key went with the assistant. Nothing in this
+        // build reads `local.properties`, and no BuildConfig field carries a secret any more.
     }
 
     /**

@@ -130,14 +130,10 @@ class IdriveHomeView @JvmOverloads constructor(
         const val MAP_H = DESIGN_H
 
         /**
-         * The AI orb: a 168 px box centred on (2452, 530) — the map's bottom-right corner, lifted
-         * 88 px by the user's 2026-12-08 photo (*"이거 살짝 겹치니까 위로 올려줘"*) so its rim
-         * (`y 446 … 614`) clears Naver Map's own bottom bar (`≡`) instead of touching it.
+         * v5.39 (2026-12-11) — the map's bottom-right corner is the map's own again: the assistant's
+         * orb that used to sit here (a 168 px box centred on 2452, 530) is gone with the rest of
+         * the AI, so Naver Map's bottom bar and its own corner controls take their own touches.
          */
-        private const val ORB_SIZE = 168f
-        private const val ORB_CX = 2452f
-        private const val ORB_CY = 530f
-
 
         /** How many cards the entrance staggers (the turn card is not part of it). */
         private const val CARD_COUNT = 5
@@ -240,13 +236,6 @@ class IdriveHomeView @JvmOverloads constructor(
     /** Where the live map's picture is drawn. The engine's display is created at this size. */
     val mapTexture = TextureView(context)
 
-    /**
-     * v5.27 — the "비엠아" AI orb. It is a child view of its own so its animation repaints 168 px
-     * and not the whole home canvas (the v5.14 lesson: a per-frame full-screen redraw is what
-     * cost the GPU).
-     */
-    val aiOrb = AiOrbView(context)
-
     private val content = ContentView(context)
 
     /**
@@ -276,29 +265,6 @@ class IdriveHomeView @JvmOverloads constructor(
     var onVolumeDown: (() -> Unit)? = null
     var onVolumeMute: (() -> Unit)? = null
     var onVolumeUp: (() -> Unit)? = null
-
-    /**
-     * v5.28 — the AI was called (the orb itself, or the telemetry card). The caller can log it; the
-     * microphone and the answer are the next step of `BMW-MN-Launcher_AI_설계안.md`.
-     */
-    var onAiInvoke: ((AiOrbView.State) -> Unit)? = null
-
-    /**
-     * v5.29 — the real call: the launcher starts a turn (microphone → Gemini → TTS). Set, both the
-     * orb and the telemetry card report through here and the turn itself moves the orb's state; the
-     * v5.28 state cycle stays as the fallback when nothing is attached (the preview, the hand test).
-     */
-    var onAiTap: (() -> Unit)? = null
-
-    /**
-     * v5.35 (2026-12-10) — the assistant's master switch ([Settings.aiEnabled]).
-     *
-     * Off means the home screen does not offer the assistant at all: the orb is `GONE` (so it is
-     * neither drawn nor touchable, and the map underneath gets those pixels) and the telemetry card
-     * is a card again instead of a call button. The switch itself lives in the settings screen; this
-     * screen only obeys it.
-     */
-    private var aiEnabled = true
 
     // ------------------------------------------------------------------ state
 
@@ -374,7 +340,6 @@ class IdriveHomeView @JvmOverloads constructor(
         setBackgroundColor(0xFF0A0E16.toInt())
         addView(mapTexture, LayoutParams(0, 0))
         addView(content, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(aiOrb, LayoutParams(0, 0))
         rail.onPick = { item -> onRailPick?.invoke(item) }
         addView(rail, LayoutParams(0, 0))
         mapTexture.alpha = 0f
@@ -558,11 +523,6 @@ class IdriveHomeView @JvmOverloads constructor(
             MeasureSpec.makeMeasureSpec(mapW, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(mapH, MeasureSpec.EXACTLY)
         )
-        val orbSize = (ORB_SIZE * s).roundToInt().coerceAtLeast(1)
-        aiOrb.measure(
-            MeasureSpec.makeMeasureSpec(orbSize, MeasureSpec.EXACTLY),
-            MeasureSpec.makeMeasureSpec(orbSize, MeasureSpec.EXACTLY)
-        )
         content.measure(
             MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
@@ -582,12 +542,6 @@ class IdriveHomeView @JvmOverloads constructor(
             (offY + MAP_T * s).roundToInt(),
             (offX + DESIGN_W * s).roundToInt(),
             (offY + (MAP_T + MAP_H) * s).roundToInt()
-        )
-        aiOrb.layout(
-            (offX + (ORB_CX - ORB_SIZE / 2f) * s).roundToInt(),
-            (offY + (ORB_CY - ORB_SIZE / 2f) * s).roundToInt(),
-            (offX + (ORB_CX + ORB_SIZE / 2f) * s).roundToInt(),
-            (offY + (ORB_CY + ORB_SIZE / 2f) * s).roundToInt()
         )
         content.layout(0, 0, right - left, bottom - top)
     }
@@ -1340,57 +1294,6 @@ class IdriveHomeView @JvmOverloads constructor(
         val color: Int
     )
 
-    // ------------------------------------------------------------------ ai call
-
-    /**
-     * v5.28 (2026-12-08) — one way to call the AI, for both the orb and the telemetry card.
-     *
-     * v5.29: when [onAiTap] is set (the launcher has the microphone behind it) the tap goes there
-     * and this screen only reports it; the turn decides the orb's state. Without it the v5.28 cycle
-     * still runs, which is what the preview and the touch test exercise.
-     */
-    fun invokeAi() {
-        // v5.35 — with the master switch off the card and the orb are not AI entries.
-        if (!aiEnabled) return
-        val tap = onAiTap
-        if (tap != null) {
-            tap()
-            onAiInvoke?.invoke(aiOrb.state)
-            return
-        }
-        aiOrb.cycle()
-        onAiInvoke?.invoke(aiOrb.state)
-    }
-
-    /** v5.29 — the turn's phase, painted on the orb (the launcher's worker thread posts this). */
-    fun setAiState(state: AiOrbView.State) {
-        aiOrb.state = state
-        if (state == AiOrbView.State.IDLE) aiOrb.level = 0f
-    }
-
-    /**
-     * v5.35 — the driver's master switch. `GONE` rather than `INVISIBLE`: a hidden orb must not keep
-     * a 168 px patch of the map from receiving its own touches.
-     */
-    fun setAiEnabled(enabled: Boolean) {
-        if (aiEnabled == enabled) return
-        aiEnabled = enabled
-        aiOrb.visibility = if (enabled) android.view.View.VISIBLE else android.view.View.GONE
-        if (!enabled) {
-            aiOrb.state = AiOrbView.State.IDLE
-            aiOrb.level = 0f
-        }
-        invalidate()
-    }
-
-    /** True while the master switch lets the assistant be called from this screen. */
-    fun isAiEnabled(): Boolean = aiEnabled
-
-    /** v5.29 — the microphone level while LISTENING, 0..1. */
-    fun setAiLevel(level: Float) {
-        aiOrb.level = level
-    }
-
     // ------------------------------------------------------------------- touch
 
     /** Is (x, y) on one of the three cards of the information column? */
@@ -1404,14 +1307,9 @@ class IdriveHomeView @JvmOverloads constructor(
         val x = (event.x - offX) / scale
         val y = (event.y - offY) / scale
 
-        // v5.28 — the user's *"AI 부를 때 … 오른쪽 정보바 … 그쪽 아무 데나 터치하면 그 호출할 수 있게"*:
-        // the telemetry card is the AI's own button now, all of it, beside the orb in the map's
-        // corner. Both go through [invokeAi], so the next step (the microphone) has one entry.
-        if (x in COL_L..COL_R && y in CARD_A_T..CARD_A_B) {
-            invokeAi()
-            return true
-        }
-
+        // v5.39 (2026-12-11) — the telemetry card used to be one way to call the assistant (v5.28).
+        // The assistant is gone, so the card is a read-out again and a tap on it does nothing; the
+        // cards below keep their own touches.
         if (x in 622f..COL_R && y in CARD_C_T..CARD_C_B) {
             // v5.36 — the `DRIVE MODE` cell is gone from the card, so nothing there answers a tap
             // any more; the sport cluster is on the rail's CAR. The place now holds the car's own

@@ -109,50 +109,6 @@
     <string name="switch_auto_play_network">데이터 연결된 뒤에 재생</string>
     <string name="music_hint">음악 앱을 창·프리셋·부팅 복원으로 열면 앱이 스스로 재생 세션을 올릴 때까지 기다렸다가(최대 35초) 그 세션으로 바로 재생을 요청합니다. 이미 재생 중이면 아무것도 보내지 않고, 요청이 먹지 않으면 4초 뒤 한 번만 더 시도합니다. 데이터 연결 후 재생을 켜 두면 통신이 붙을 때까지 같은 시간 안에서 기다립니다.</string>
 
-    <!-- v5.29 (2026-12-08) — "비엠아" AI assistant -->
-    <string name="section_ai">AI 비서 ("비엠아")</string>
-    <!-- v5.35 (2026-12-10) — the master switch, at the top of the block -->
-    <string name="ai_master_switch">AI 사용 — 비엠아 전체 켜기 / 끄기</string>
-    <string name="ai_master_on">AI 켬 — 오브·호출 키로 부를 수 있어</string>
-    <string name="ai_master_off">AI 끔 — 홈 오브·호출 키·호출어 모두 멈춰</string>
-    <string name="ai_master_status_on">켜짐 — 홈 오른쪽 아래 오브, 차량 정보 카드, AI 호출 키, 켜 둔 호출어로 부를 수 있어</string>
-    <string name="ai_master_status_off">꺼짐 — 홈의 AI 오브가 사라지고, AI 호출 키와 호출어도 듣지 않아. 대화·마이크·Gemini 호출이 모두 멈춰 있어</string>
-    <string name="ai_key_hint">Gemini API 키 — 비우면 기본 키 사용</string>
-    <string name="ai_key_save">키 저장</string>
-    <string name="ai_key_saved">키를 저장했어</string>
-    <string name="ai_key_cleared">키를 지웠어 — 기본 키로 돌아가</string>
-    <string name="ai_test">AI 연결 · TTS 테스트</string>
-    <string name="ai_testing">확인 중…</string>
-    <string name="ai_mic">마이크 권한</string>
-    <string name="ai_mic_granted">마이크 허용됨</string>
-    <string name="ai_mic_needed">마이크 허용 필요</string>
-    <string name="ai_busy">아직 대답하는 중이야</string>
-    <string name="ai_key_assign">AI 호출 키 지정</string>
-    <string name="ai_key_reset">키 초기화</string>
-    <string name="ai_key_accessibility">접근성 설정</string>
-    <string name="ai_key_accessibility_failed">접근성 설정을 열지 못했어</string>
-    <string name="ai_key_accessibility_toast">BMW MN-Launcher 접근성 서비스를 켜면 다른 앱 위에서도 이 키로 불러</string>
-    <string name="ai_key_assigned">AI 호출 키: %1$s</string>
-    <string name="ai_key_assigned_none">AI 호출 키: 미지정</string>
-    <string name="ai_key_capture_wait">지금 부르고 싶은 버튼을 눌러 주세요 — BACK 은 취소</string>
-    <string name="ai_key_capture_cancelled">키 지정을 취소했어</string>
-    <string name="ai_key_reserved">%1$s 는 원래 기능이 있어 지정할 수 없어 — 다른 버튼을 눌러 주세요</string>
-    <string name="ai_key_hotkey_saved">AI 호출 키를 %1$s 로 지정했어</string>
-    <string name="ai_key_hotkey_cleared">AI 호출 키를 해제했어</string>
-    <string name="ai_key_hotkey_hint">런처 화면에서는 이 키를 누르면 바로 비엠아가 듣고, 내비·음악 같은 다른 앱 화면에서는 접근성 서비스가 켜져 있을 때 같은 키로 불러옵니다. 볼륨·전원·홈·뒤로·통화 키는 지정할 수 없어요. 핸들 음성 버튼이 Voice Command 를 보내면 그대로 받습니다.</string>
-    <string name="ai_voice_title">AI 목소리 (Gemini TTS)</string>
-    <string name="ai_voice_zephyr">Zephyr · 밝고 경쾌</string>
-    <string name="ai_voice_leda">Leda · 젊고 또렷</string>
-    <string name="ai_voice_aoede">Aoede · 산뜻·부드러움</string>
-    <string name="ai_voice_kore">Kore · 차분한 저톤</string>
-    <string name="ai_voice_hint">고른 목소리는 다음 대답부터 바로 쓰여. 아래 테스트를 누르면 이 목소리로 대답해.</string>
-    <string name="ai_voice_saved">AI 목소리를 %1$s 로 바꿨어</string>
-    <string name="ai_wake_switch">호출어 "비엠아" 상시 듣기</string>
-    <string name="ai_wake_on">호출어 듣기 켬 — 세팅 화면에서만 마이크를 써</string>
-    <string name="ai_wake_off">호출어 듣기 꺼</string>
-    <string name="ai_wake_no_engine">이 올인원에는 음성인식 서비스가 없어 호출어를 들을 수 없어 — 언제든 다시 켜 볼 수 있어</string>
-    <string name="ai_hint">홈 화면 오른쪽 아래 오브나 차량 정보 카드를 누르면 5초 안에 말한 질문을 듣고, 차량 센서값과 함께 제미나이에 보내 짧게 답합니다. 대답하는 동안 음악은 잠시 멈추고, 끝나면 아까 재생하던 곡만 다시 재생합니다. 호출어 "비엠아" 상시 듣기를 켜면 런처 화면에 있는 동안 "비엠아"(BMR·비엠알·BM아 포함)를 듣고 대화를 시작하며, 대화 중에는 호출어 마이크를 즉시 놓아 줍니다.</string>
-
     <string name="section_presets">독 프리셋</string>
     <string name="section_intro">시작 인트로</string>
     <string name="section_dock">독</string>

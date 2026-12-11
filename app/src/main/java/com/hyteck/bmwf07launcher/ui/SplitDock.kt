@@ -24,11 +24,34 @@ import android.widget.LinearLayout
  */
 object SplitDock {
 
-    /** The mode rail's width (v5.30): 104 dp, the same rail the home and the cluster draw. */
-    const val RAIL_DP = 104
+    /**
+     * v5.39 (2026-12-11) — the rail's width in **design px**, not dp.
+     *
+     * The home and the cluster draw everything in a 2560×720 design space and scale it by
+     * `min(w/2560, h/720)`, so their rail is exactly 104 of the 2560 px at this unit's size. The
+     * split screen measured the same number in dp, and dp is multiplied by the unit's density
+     * (> 1.0), so the rail there came out wider than the one on the screen it replaced — the
+     * driver's *"스플릿 화면 독이 홈과 크기가 다르다"*. The three widths below are design px now and
+     * are converted once, by [pixels], against the screen the column is drawn on.
+     */
+    const val RAIL_DESIGN = 104
 
-    /** The slim preset dock's width (v4.0). */
+    /**
+     * The slim preset dock's width (v4.0), in dp.
+     *
+     * It stays dp: its buttons are 44 dp of XML inside a 56 dp column, so shrinking the column to
+     * design px would clip them. The dock exists only on this screen, so nothing else has to match
+     * it — the rail, which is the thing under the driver's thumb on all three screens, is the one
+     * that is measured in design px.
+     */
     const val DOCK_DP = 56
+
+    /** The design space the home and the cluster draw in. */
+    const val DESIGN_W = 2560f
+
+    /** One of the widths above, in the pixels of a [screenWidth]-wide screen. */
+    fun pixels(designPx: Int, screenWidth: Int): Int =
+        Math.round(designPx * screenWidth / DESIGN_W)
 
     /** What `rootRow` holds, left to right, for one dock side. */
     enum class Slot { RAIL, DOCK, PANES }
@@ -71,18 +94,20 @@ object SplitDock {
         dock: View,
         panes: View,
         dockAtLeft: Boolean,
+        designPx: ((Int) -> Int)? = null,
         dp: (Int) -> Int
     ) {
+        val design = designPx ?: dp
         row.removeAllViews()
         val inset = railInset(dockAtLeft)
         val railParams = LinearLayout.LayoutParams(
-            dp(RAIL_DP),
+            design(RAIL_DESIGN),
             ViewGroup.LayoutParams.MATCH_PARENT
         ).apply {
-            marginStart = dp(inset.startDp)
-            topMargin = dp(inset.topDp)
-            marginEnd = dp(inset.endDp)
-            bottomMargin = dp(inset.bottomDp)
+            marginStart = design(inset.startDp)
+            topMargin = design(inset.topDp)
+            marginEnd = design(inset.endDp)
+            bottomMargin = design(inset.bottomDp)
         }
         val dockParams = LinearLayout.LayoutParams(
             dp(DOCK_DP),

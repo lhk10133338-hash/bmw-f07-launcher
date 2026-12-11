@@ -1,7 +1,6 @@
 package com.hyteck.bmwf07launcher.data
 
 import android.content.Context
-import com.hyteck.bmwf07launcher.ai.AiVoice
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -200,70 +199,6 @@ class Settings(context: Context) {
         get() = prefs.getString(KEY_START_MODE, MODE_IDRIVE_HOME) ?: MODE_IDRIVE_HOME
         set(value) = putString(KEY_START_MODE, value)
 
-    /**
-     * v5.32 (2026-12-09) — the button that calls "비엠아".
-     *
-     * `KeyEvent.KEYCODE_UNKNOWN` (0) means no button has been assigned, which is how an installation
-     * that never opens the setting behaves: exactly as before, with the orb and the telemetry card
-     * as the only entries. Any other value is the raw `keyCode` the driver pressed in the capture
-     * screen; the meaning of the number is [com.hyteck.bmwf07launcher.ai.AiHotkey]'s business (which
-     * keys may be assigned, what the button is called).
-     */
-    var aiKeyCode: Int
-        get() = prefs.getInt(KEY_AI_KEY_CODE, 0)
-        set(value) = write { it.putInt(KEY_AI_KEY_CODE, value) }
-
-    /**
-     * Forgets the assigned button, so no key calls the assistant until one is set again. */
-    fun clearAiKey() = write { it.remove(KEY_AI_KEY_CODE) }
-
-    /**
-     * v5.34 (2026-12-10) — which of Gemini's voices reads the answer out loud.
-     *
-     * Stored as the voice name (`Zephyr`), and read back through [AiVoice.of], so a preference typed
-     * by hand or left over from another build still resolves to a voice that exists: an installation
-     * that never opened the setting speaks with [AiVoice.DEFAULT] (`Zephyr`, 밝고 경쾌), and the
-     * v5.33 voice (`Kore`) is one tap away in the settings screen.
-     */
-    var aiVoice: String
-        get() = AiVoice.of(prefs.getString(KEY_AI_VOICE, null)).code
-        set(value) = putString(KEY_AI_VOICE, AiVoice.of(value).code)
-
-    /**
-     * v5.35 (2026-12-10) — the assistant's master switch.
-     *
-     * *"설정에서 AI를 껐다 켰다 할 수 있는 기능도 넣어야 될 것 같아"* — one switch at the top of the
-     * AI block turns the whole assistant off: the home orb disappears, the assigned call key and the
-     * accessibility key are ignored, and the call-word listener is stopped and told to stay closed
-     * ([com.hyteck.bmwf07launcher.ai.AiWakeListener.stop]).
-     *
-     * On by default, because an installation that never opens this setting should behave exactly as
-     * it did before this switch existed. Unlike [aiWake] this is not a preference about *how* the
-     * assistant is called — it is whether the assistant exists at all on this screen.
-     */
-    var aiEnabled: Boolean
-        get() = prefs.getBoolean(KEY_AI_ENABLED, true)
-        set(value) = write { it.putBoolean(KEY_AI_ENABLED, value) }
-
-    /**
-     * v5.34 (2026-12-10) — does the launcher listen for the call word *"비엠아"* while it is on screen?
-     *
-     * v5.35 — **off by default**. The car's v5.34 drive showed why: the system recogniser is not a
-     * keyword spotter, so in a cabin with music, road noise and conversation it woke the assistant on
-     * its own, and each wake recorded a question, answered it and listened again — the driver's
-     * *"무한 반복으로 생각하고 대답하고 생각하고 대답하고"*. A microphone that is open all the time
-     * has to be something the driver asks for, not something he has to find and switch off, so this
-     * is now the second switch to turn on after the master one ([aiEnabled]). Pressing the orb, the
-     * telemetry card or the assigned key never needed it.
-     *
-     * The listener itself refuses to open the microphone on a unit without a recognition service and
-     * says so in the settings screen ([com.hyteck.bmwf07launcher.ai.AiWakeListener.status]), so a
-     * build where the feature cannot work is quiet instead of broken.
-     */
-    var aiWake: Boolean
-        get() = prefs.getBoolean(KEY_AI_WAKE, false)
-        set(value) = write { it.putBoolean(KEY_AI_WAKE, value) }
-
     var introEnabled: Boolean
         get() = prefs.getBoolean(KEY_INTRO, true)
         set(value) = write { it.putBoolean(KEY_INTRO, value) }
@@ -460,10 +395,6 @@ class Settings(context: Context) {
         private const val KEY_OBD_ADDRESS = "obd_adapter_address"
         private const val KEY_OBD_NAME = "obd_adapter_name"
         private const val KEY_OBD_TRANSPORT = "obd_transport"
-        private const val KEY_AI_KEY_CODE = "ai_key_code"
-        private const val KEY_AI_VOICE = "ai_voice"
-        private const val KEY_AI_ENABLED = "ai_enabled"
-        private const val KEY_AI_WAKE = "ai_wake"
         private const val KEY_INTRO = "intro_enabled"
         private const val KEY_INTRO_SKIP_RETURN = "intro_skip_return"
         private const val KEY_INTRO_URI = "intro_uri"

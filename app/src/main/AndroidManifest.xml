@@ -5,59 +5,10 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!--
-      v5.29 (2026-12-08) — the "비엠아" AI assistant.
-
-        · INTERNET       — the question's audio goes to Gemini (generativelanguage.googleapis.com)
-                           and the answer comes back; until v5.29 the launcher never made a request
-                           of its own.
-        · RECORD_AUDIO   — the driver's question, 16 kHz mono, 5 s at most (ai/AiRecorder.kt).
-                           Asked for at the first tap on the orb; the SystemUID build holds it at
-                           install.
-        · MODIFY_AUDIO_SETTINGS — the pause/resume of whatever is playing (ai/AiMediaGate.kt)
-                           through the audio manager's media keys.
-
-      There is deliberately no FOREGROUND_SERVICE / FOREGROUND_SERVICE_MICROPHONE yet: the
-      microphone is open only for the seconds of a turn, from the activity that is on screen. The
-      always-on wake word ("비엠아") would need them together with a microphone-typed service, and
-      that is the next step of the AI design, not this build.
-    -->
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-
-    <!--
-      v5.32 (2026-12-09) — the AI's hands, as far as the platform allows them.
-
-        · WRITE_SETTINGS        — 화면 밝기 (`Settings.System.SCREEN_BRIGHTNESS`) from a voice
-                                  command (ai/AiActionExecutor.kt). On the platform-signed SystemUID
-                                  build the app-op is granted at install; an ordinary installation
-                                  still needs the driver to allow it once in the system screen.
-        · WRITE_SECURE_SETTINGS — signature permission, held by the SystemUID build: the fallback
-                                  for a firmware whose brightness lives in a secure setting.
-        · START_ANY_ACTIVITY    — signature permission: an action that opens an app ("유튜브 열어")
-                                  starts an activity from the assistant's own worker thread, i.e.
-                                  not from a user gesture.
-        · MODIFY_AUDIO_SETTINGS is already declared above; QUERY_ALL_PACKAGES is declared below and
-          is what lets the app-name match see every installed app.
-
-      Nothing here spends money, deletes data or reaches another person; the actions are the
-      launcher's own screens, the unit's volume and brightness, and the apps the driver already has.
-    -->
-    <uses-permission
-        android:name="android.permission.WRITE_SETTINGS"
-        tools:ignore="ProtectedPermissions" />
-    <uses-permission
-        android:name="android.permission.WRITE_SECURE_SETTINGS"
-        tools:ignore="ProtectedPermissions" />
-    <uses-permission
-        android:name="android.permission.START_ANY_ACTIVITY"
-        tools:ignore="ProtectedPermissions" />
-
-    <!--
       v4.9: the auto-play chain waits for a data connection before it sends the media key
       (ConnectivityManager.activeNetwork / getNetworkCapabilities).
     -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!--
       v4.20: the Vgate vLinker BM+ diagnostic adapter.
@@ -147,6 +98,15 @@
     <uses-permission
         android:name="android.permission.INJECT_EVENTS"
         tools:ignore="ProtectedPermissions" />
+    <!--
+      v5.0: the navigation-notification listener's own grant, written at start-up where the firmware
+      allows it (service/NavigationListenerService.kt). Signature permission: the platform-signed
+      SystemUID build holds it; an ordinary installation opens the system list instead.
+    -->
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
     <uses-permission
         android:name="android.permission.MANAGE_ACTIVITY_TASKS"
         tools:ignore="ProtectedPermissions" />
@@ -219,19 +179,6 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.HOME" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-            <!--
-              v5.32 — a wheel/remote voice button that the unit sends as an intent. When the
-              launcher is the app the driver picked for it, the same turn starts here
-              (LauncherActivity.handleIntent → triggerAiAssistant).
-            -->
-            <intent-filter>
-                <action android:name="android.intent.action.VOICE_COMMAND" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.speech.action.VOICE_SEARCH_HANDS_FREE" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>

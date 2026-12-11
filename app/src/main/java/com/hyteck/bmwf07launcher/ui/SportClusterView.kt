@@ -157,6 +157,21 @@ class SportClusterView @JvmOverloads constructor(
         internal const val HEADER_B = 272f
 
         /**
+         * v5.39 — the door card's picture box, in design px: the rendered top view of the car with
+         * every opening's own swung-out version in the same frame, so a door, a tailgate or the
+         * bonnet is drawn by pasting the picture of it rather than by drawing a shape.
+         *
+         * The renders are 640 × 396 and this box is that ratio, so nothing is stretched. v5.39b
+         * (2026-12-11) — the six names that used to stand outside the body are gone, so the
+         * picture no longer has to leave room for them on the sides and takes the card's own
+         * height instead: 166 of the card's 168 px, one pixel of border showing all round.
+         * An open door swings out to the edge of the render, so the height is what the car can
+         * grow to — a wider box would only add empty dark either side of the nose and tail.
+         */
+        private const val PIC_H = 166f
+        private const val PIC_W = PIC_H * 640f / 396f
+
+        /**
          * The four wheels on the x-ray picture, as fractions of its own box: front-left, front-right,
          * rear-left, rear-right in the order the asset draws them (nose at the left of the car).
          */
@@ -381,6 +396,17 @@ class SportClusterView @JvmOverloads constructor(
     private val mediaToggleRect = RectF()
 
     private var reading: HudReading = HudReading()
+
+    /**
+     * v5.39 — the six openings the M View's right header card reports instead of the tires.
+     *
+     * The reading carries them ([HudReading.doors]): an empty `GetCarDoorInfo` array leaves them
+     * unknown (the card draws `--`), and a car that reports fewer slots than this one leaves the
+     * rest unknown rather than guessing. There is no second copy to fall out of step with the
+     * reading — the card is a picture of exactly what the 올인원 last said.
+     */
+    private val doors: Doors get() = reading.doors
+
     private var clockMain = ""
     private var nowPlaying: NowPlaying.Snapshot? = null
 
@@ -557,6 +583,37 @@ class SportClusterView @JvmOverloads constructor(
     }
     private val wheelRedFilter by lazy {
         android.graphics.PorterDuffColorFilter(TPMS_RED, android.graphics.PorterDuff.Mode.MULTIPLY)
+    }
+
+    /**
+     * v5.39 — the door card's car: the closed render and its six openings' own overlays.
+     *
+     * v5.38 drew the car as vectors and the driver's answer was *"방향성은 맞는데 그림이 너무
+     * 구리다!"*. A top view is a photograph of a car, so the card now uses one: the same body,
+     * nose to the right, and — from the same camera — a second render per opening with that door,
+     * the tailgate or the bonnet swung out in orange. Each overlay carries only the pixels that
+     * changed, so several can be laid over the closed body at once and the car is the car.
+     */
+    private val doorCar: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_door_car)
+    }
+    private val doorFl: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_door_fl)
+    }
+    private val doorRl: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_door_rl)
+    }
+    private val doorFr: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_door_fr)
+    }
+    private val doorRr: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_door_rr)
+    }
+    private val doorTrunk: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_door_trunk)
+    }
+    private val doorHood: Bitmap? by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.bmw_door_hood)
     }
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1640,7 +1697,7 @@ class SportClusterView @JvmOverloads constructor(
         }
 
         drawGearCard(canvas)
-        drawTpmsCard(canvas)
+        drawDoorCard(canvas)
 
         // v5.1 (2026-12-04): the six cells are laid out from the big box's own slanted edges rather
         // than a guessed 46 px. Each row takes the box's left/right x **at that row's own height**
@@ -1839,6 +1896,126 @@ class SportClusterView @JvmOverloads constructor(
         text.color = if (tire.celsius != null) 0xFF8FA0AE.toInt() else DIM
         canvas.drawText(tireTemp[slot], if (left) x else x, valueBaseline + 15f, text)
         text.textAlign = Paint.Align.LEFT
+    }
+
+    /**
+     * v5.39 — the right header card: the car's six openings, seen from above.
+     *
+     * v5.39 marked them as dots on the 20° x-ray picture and wrote `열림` / `닫힘` beside each one;
+     * the driver's answer said the dots should be the doors themselves, and then, seeing the
+     * picture, *"저런 화면이면 굳이 글자를 안 넣어도 될 것 같은데"*. A dot says a door is open — a
+     * door shows it. So the card draws the car the way BMW's own door warning does: a top-down
+     * sedan, nose to the right, with each opening's own edge of the body lit in its state and an
+     * open one drawn swung out of the car in orange. v5.39b took his second answer too: the six
+     * names (`FL`, `FR`, `RL`, `RR`, `HOOD`, `TRUNK`) and their ticks are gone, the picture grew to
+     * the card's full height, and what a driver reads is the header's `DOORS / DOOR STATUS` and
+     * `2곳 열림` against the car that is plainly missing a door.
+     *
+     * The car is a render, not a shape. [doorCar] is the closed body and each of the six overlays
+     * is the same car with that one opening swung out, all from one camera, so a state the car
+     * reports is a picture the driver recognises as their own car seen from above.
+     */
+    private fun drawDoorCard(canvas: Canvas) {
+        val l = columnX(HEADER_B, 1)
+        val r = l + CELL_W
+        val t = HEADER_T
+        val b = HEADER_B
+        val open = doors.openCount
+        angledCard(
+            canvas, l, t, r, b,
+            if (open > 0) 0x99FF9500.toInt() else 0x5537EB96,
+            0xF0081013.toInt()
+        )
+
+        val headerY = t + 24f
+        val headerX = l + (b - headerY) * SKEW_RATIO + 14f
+        text.typeface = orbitronBold
+        text.textSize = 14f
+        text.letterSpacing = 0.16f
+        text.textSkewX = F1.SKEW
+        text.textAlign = Paint.Align.LEFT
+        text.color = if (open > 0) DOOR_OPEN else TPMS_GREEN
+        // v5.39b — ` / DOOR STATUS` is gone with the six names. At the card's full height an open
+        // front door swings up across that corner in the all-open state, so the subtitle would be
+        // read through an orange door panel; `DOORS` and `2곳 열림` say the same and stay clear.
+        canvas.drawText("DOORS", headerX, headerY, text)
+
+        val summaryX = r + (b - headerY) * SKEW_RATIO - 14f
+        text.textAlign = Paint.Align.RIGHT
+        text.textSize = 12f
+        text.letterSpacing = 0.02f
+        text.color = when {
+            !doors.known -> DIM
+            open > 0 -> DOOR_OPEN
+            else -> TPMS_GREEN
+        }
+        canvas.drawText(
+            when {
+                !doors.known -> "--"
+                open == 0 -> "모두 닫힘"
+                else -> "${open}곳 열림"
+            },
+            summaryX, headerY, text
+        )
+        text.textAlign = Paint.Align.LEFT
+
+        // v5.39b — no names on the car: the picture itself says which opening is open (its own
+        // panel swung out in orange) and the header says it in words, so the card is the car and
+        // the summary, nothing else. The picture is centred on the card's own middle.
+        val cy = (t + b) / 2f
+        val cx = (l + r) / 2f + (b - cy) * SKEW_RATIO
+        drawDoorPicture(canvas, cx, cy)
+    }
+
+    /**
+     * The car, and whichever of its six openings are open over it.
+     *
+     * All seven renders share one camera and one frame, so every overlay's own pixel grid is the
+     * closed body's: each is drawn into the same rectangle, in order, and lands where it was
+     * rendered. Nothing is rotated, scaled or placed by a number here — the door that swings in
+     * the picture is the door the car reports.
+     */
+    private fun drawDoorPicture(canvas: Canvas, cx: Float, cy: Float) {
+        val base = doorCar ?: return
+        val left = cx - PIC_W / 2f
+        val top = cy - PIC_H / 2f
+        // A studio floor: a faint cool pool under the body, so the dark paint has something to sit
+        // on and the card does not read as a hole with a car floating in it.
+        canvas.save()
+        canvas.translate(cx, cy)
+        rect.set(-PIC_W * 0.58f, -PIC_H * 0.34f, PIC_W * 0.58f, PIC_H * 0.34f)
+        fill.shader = doorFloor
+        canvas.drawOval(rect, fill)
+        fill.shader = null
+        canvas.restore()
+
+        rect.set(left, top, left + PIC_W, top + PIC_H)
+        bitmapPaint.alpha = 255
+        canvas.drawBitmap(base, null, rect, bitmapPaint)
+        if (!doors.known && doors.openCount == 0) return
+        if (doors.fl == true) overlay(canvas, doorFl)
+        if (doors.fr == true) overlay(canvas, doorFr)
+        if (doors.rl == true) overlay(canvas, doorRl)
+        if (doors.rr == true) overlay(canvas, doorRr)
+        if (doors.trunk == true) overlay(canvas, doorTrunk)
+        if (doors.hood == true) overlay(canvas, doorHood)
+    }
+
+    /** The faint pool of light the car stands on, built once. */
+    private val doorFloor: android.graphics.Shader by lazy {
+        android.graphics.RadialGradient(
+            0f, 0f, PIC_W * 0.58f,
+            intArrayOf(0x4A5FC3E0.toInt(), 0x1C306C86, 0x00000000),
+            floatArrayOf(0f, 0.52f, 1f),
+            android.graphics.Shader.TileMode.CLAMP
+        )
+    }
+
+    /** One opening's own render, laid on the closed body in the same rectangle. */
+    private fun overlay(canvas: Canvas, panel: Bitmap?) {
+        if (panel == null) return
+        bitmapPaint.alpha = 255
+        canvas.drawBitmap(panel, null, rect, bitmapPaint)
     }
 
     /** A tire's own colour: dim when unknown, red outside a tire, amber outside the normal band. */
@@ -2216,6 +2393,9 @@ class SportClusterView @JvmOverloads constructor(
 
     /** v5.5 — the TPMS card's own three colours (the user's spec, 2026-12-04). */
     private val TPMS_GREEN = 0xFF37EB96.toInt()
+
+    /** v5.39 — an opening that is open, on the door card: the driver's own `오렌지색`. */
+    private val DOOR_OPEN = 0xFFFF9500.toInt()
     private val TPMS_AMBER = 0xFFFFB932.toInt()
     private val TPMS_RED = 0xFFFF3B4E.toInt()
 
@@ -2286,4 +2466,26 @@ internal class NeedleSpring {
         /** ...and how slow, so a needle still moving through that band is not stopped short. */
         internal const val SNAP_RATE = 20f
     }
+}
+
+/**
+ * v5.39 — the car's six openings, as the M View's door card shows them.
+ *
+ * `true` is open, `false` is shut, `null` is "the 올인원 has not said" (it reports an empty array
+ * while it is away, and a car that answers with a shorter array leaves the rest unknown rather
+ * than guessing). The order of [states] is the one the card draws in:
+ * front-left, front-right, rear-left, rear-right, bonnet, tailgate.
+ */
+data class Doors(
+    val fl: Boolean? = null,
+    val fr: Boolean? = null,
+    val rl: Boolean? = null,
+    val rr: Boolean? = null,
+    val trunk: Boolean? = null,
+    val hood: Boolean? = null
+) {
+    val states: List<Boolean?> get() = listOf(fl, fr, rl, rr, trunk, hood)
+    val known: Boolean get() = states.any { it != null }
+    val openCount: Int get() = states.count { it == true }
+    val anyOpen: Boolean get() = openCount > 0
 }

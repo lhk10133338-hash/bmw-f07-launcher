@@ -146,6 +146,17 @@ internal data class McuLiveState(
     val volumeText: String? get() = volumeText(volume, maxVolume, mute)
 
     /**
+     * v5.39 — `GetCarDoorInfo` exactly as it answered, for the settings screen: `doors=[0,0,0,0,0,0]`.
+     *
+     * The door card maps the array by slot ([com.hyteck.bmwf07launcher.ui.doorsFrom]), and the
+     * only way to be sure the unit uses the same order is to open one door at a time in the car
+     * and read this line: the slot that turns non-zero is that opening. Nothing is interpreted
+     * here — the array is printed as it came.
+     */
+    val doorArrayText: String
+        get() = if (doors.isEmpty()) "doors=--" else "doors=[" + doors.joinToString(",") + "]"
+
+    /**
      * The HUD's own words for this state, in the order the home card prints them: the volume first
      * (it is the value the user changes most), then the road's signals, then the doors.
      *

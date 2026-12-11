@@ -6,16 +6,11 @@ import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.graphics.Path
 import android.os.Build
-import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
-import com.hyteck.bmwf07launcher.LauncherActivity
-import com.hyteck.bmwf07launcher.ai.AiHotkey
-import com.hyteck.bmwf07launcher.ai.AiInvoke
-import com.hyteck.bmwf07launcher.data.Settings
 
 /**
- * The accessibility service has three jobs, and it never reads screen content:
+ * The accessibility service has two jobs, and it never reads screen content:
  *
  *  - it can start activities with explicit bounds (used by
  *    [com.hyteck.bmwf07launcher.engine.SystemSplitEngine]) in situations where the launcher itself
@@ -24,11 +19,9 @@ import com.hyteck.bmwf07launcher.data.Settings
  *    ([dispatchVirtualTouch]), so the apps running on the panes' virtual displays can be used even
  *    when Shizuku is not installed. Android 11 added
  *    `GestureDescription.Builder.setDisplayId`, which is what makes that possible.
- *  - v5.32: it hears the driver's assigned AI button **above another app** ([onKeyEvent]) — the
- *    navigation app, the music app, the unit's own screens — where the launcher's own
- *    `dispatchKeyEvent` cannot see a key at all. `flagRequestFilterKeyEvents` and
- *    `canRequestFilterKeyEvents` in `accessibility_service_config.xml` are what enable that; the
- *    key itself is the one the driver pressed in the settings screen ([AiHotkey]).
+ *
+ * v5.39 (2026-12-11) — the third job went with the assistant: the service no longer filters key
+ * events, so the unit's buttons reach whatever app is in front and nothing is heard above it.
  */
 class LauncherAccessibilityService : AccessibilityService() {
 
@@ -39,27 +32,6 @@ class LauncherAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // No screen content is read.
-    }
-
-    /**
-     * v5.32 — the assigned AI button, from above whatever app is in front.
-     *
-     * The launcher consumes this key itself while it is visible ([LauncherActivity.isVisible]), so
-     * this path is only the one the driver needs while navigating or listening to music: start the
-     * launcher with [AiInvoke], and it begins the turn once it is resumed.
-     *
-     * The capture screen in the settings holds [AiHotkey.capturing], which keeps a press of the
-     * *already assigned* key from calling the assistant while the driver is trying to change it.
-     * Only the first `ACTION_DOWN` counts, so a held button is one call.
-     */
-    override fun onKeyEvent(event: KeyEvent): Boolean {
-        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) return false
-        val assigned = runCatching { Settings(this).aiKeyCode }.getOrDefault(AiHotkey.NONE)
-        if (!AiHotkey.triggers(event, assigned)) return false
-        if (AiHotkey.capturing) return false
-        if (LauncherActivity.isVisible()) return false
-        AiInvoke.start(this, AiHotkey.label(assigned))
-        return true
     }
 
     override fun onInterrupt() {

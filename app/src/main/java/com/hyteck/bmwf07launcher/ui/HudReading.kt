@@ -53,7 +53,15 @@ data class HudReading(
     val turnLeft: Boolean = false,
     val turnRight: Boolean = false,
     val hazard: Boolean = false,
-    val doorOpen: Boolean = false
+    val doorOpen: Boolean = false,
+    /**
+     * v5.39 — the six openings one by one, for the M View's door card.
+     *
+     * [doorOpen] above is the home card's single word ("any door is open"); this one keeps *which*
+     * opening it is, in the order `GetCarDoorInfo` answered (see [doorsFrom]). Unknown (`null`)
+     * is not the same as shut, so a car that has not answered draws `--` rather than a calm card.
+     */
+    val doors: Doors = Doors()
 ) {
     /**
      * True when the vLinker has answered anything at all — the OBD suffix of the telemetry card's
@@ -65,6 +73,28 @@ data class HudReading(
             boostBar != null || dpfGrams != null || econKmL != null || fuelPct != null ||
             rpm != null || tpms != TpmsReading()
 }
+
+/**
+ * v5.39 — `GetCarDoorInfo`'s raw array as the door card's six openings.
+ *
+ * The unit answers one slot per opening in its own fixed order — `[0]=fl, [1]=fr, [2]=rl,
+ * [3]=rr, [4]=trunk, [5]=hood` — and anything but `0` is open. The order is the unit's, not the
+ * card's, so the settings screen prints the raw array beside this mapping: the driver opens one
+ * door at a time and the array says which slot that door is. A short or empty answer leaves the
+ * slots it does not carry unknown (`null`) instead of calling them shut.
+ */
+fun doorsFrom(raw: List<Int>): Doors = Doors(
+    fl = raw.onSlot(0),
+    fr = raw.onSlot(1),
+    rl = raw.onSlot(2),
+    rr = raw.onSlot(3),
+    trunk = raw.onSlot(4),
+    hood = raw.onSlot(5)
+)
+
+/** One slot of the array: open when it is there and not `0`, otherwise unknown. */
+private fun List<Int>.onSlot(index: Int): Boolean? =
+    if (index < size) this[index] != 0 else null
 
 /**
  * v5.24 — this reading with the 올인원's live values folded in.
@@ -82,7 +112,8 @@ internal fun HudReading.withMcu(mcu: McuLiveState): HudReading = copy(
     turnLeft = mcu.leftTurn && mcu.connected,
     turnRight = mcu.rightTurn && mcu.connected,
     hazard = mcu.hazard && mcu.connected,
-    doorOpen = mcu.doorOpen && mcu.connected
+    doorOpen = mcu.doorOpen && mcu.connected,
+    doors = if (mcu.connected) doorsFrom(mcu.doors) else Doors()
 )
 
 /** The launcher's current reading: the last OBD snapshot with [McuLiveClient]'s state folded in. */

@@ -540,7 +540,7 @@ class PreviewRenderTest {
         //  * the clock is a translucent pane on the map's top-right corner, 24 px from the edge;
         //  * the NOW PLAYING card is the enlarged one;
         //  * the turn-by-turn card and the GEAR / SPEED / RPM strip are gone;
-        //  * the AI orb sits in the map's bottom-right corner.
+        //  * (v5.39) the map's bottom-right corner is the map's own again — no orb.
         assertEquals(
             "the 20 px gap between the column and the map must be the dark ground",
             0xFF0A0E16.toInt(),
@@ -586,268 +586,16 @@ class PreviewRenderTest {
             0xFF0A0E16.toInt(),
             bitmap.getPixel(200, 715)
         )
-        assertNotNull(
-            "the AI orb must be lit in the map's bottom-right corner, above the map's own bottom bar",
+        // v5.39 (2026-12-11) — the assistant's orb is gone from the map's bottom-right corner, so
+        // nothing of the launcher is drawn there any more: the map's own bar and corner controls
+        // have those pixels.
+        assertNull(
+            "nothing may be drawn where the assistant's orb used to be",
             blueBox(bitmap, 2370, 460, 2535, 630)
         )
     }
 
-    /**
-     * v5.29 (2026-12-08) — the settings section the driver will use in the car, drawn on its own.
-     *
-     * The settings page is taller than the unit's screen, so the OBD log shot above covers it; this
-     * one inflates the real `activity_settings.xml` and draws exactly the `aiBlock` box that v5.29
-     * added (key line, key field, the three buttons, the test report, the wake-word switch and the
-     * hint), at the unit's own 2560 px width so a wrapped line would show here first.
-     */
-    @Test
-    fun settingsAiBlock() {
-        val context: Context = ApplicationProvider.getApplicationContext()
-        val themed = android.view.ContextThemeWrapper(context, R.style.Theme_BmwLauncher)
-        val binding = com.hyteck.bmwf07launcher.databinding.ActivitySettingsBinding.inflate(
-            android.view.LayoutInflater.from(themed)
-        )
-        binding.tvAiKeyStatus.text =
-            "기본 키 사용 중 키 저장됨 (…1Mug, 53자) — 새 키를 넣으면 그 키로 바뀌어 · 마이크 허용됨"
-        binding.tvAiResult.text = """
-            연결 OK — gemini-3.5-flash-lite, 1040ms
-            대답: 안녕! 오늘도 안전운전해!
-            마이크: 허용됨
-            TTS: TTS 엔진: 삼성 TTS 엔진(com.samsung.SMT) · 한국어 음성 사용 가능
-            TTS 발화 OK — 방금 소리 났어
-        """.trimIndent()
-        binding.etAiKey.setHint("Gemini API 키 — 비우면 기본 키 사용")
-        // v5.32 — the assigned call button and the capture banner, shown as the car will show them.
-        binding.tvAiKeyAssigned.text = "AI 호출 키: VOICE_ASSIST (231)"
-        binding.tvAiKeyCapture.visibility = android.view.View.VISIBLE
-        binding.tvAiKeyCapture.text = "지금 부르고 싶은 버튼을 눌러 주세요 — BACK 은 취소"
-        // v5.34 — the voice chooser (bright one selected) and the call-word state line.
-        binding.voiceGroup.check(R.id.rbVoiceZephyr)
-        // v5.35 — the master switch, first in the block, with its own line.
-        binding.switchAiMaster.isChecked = true
-        binding.tvAiMasterStatus.text =
-            "켜짐 — 홈 오른쪽 아래 오브, 차량 정보 카드, AI 호출 키, 켜 둔 호출어로 부를 수 있어"
-        // v5.35 — the call word is off by default now; the picture shows the line it has when on.
-        binding.switchAiWake.isChecked = false
-        binding.tvAiWakeStatus.text =
-            "꺼짐 — 스위치를 켜면 런처 화면에서 \"비엠아\"를 들어 (기본값 꺼짐)"
-        binding.tvVersion.text = "BMW MN-Launcher v5.35 · 2560×720 / Android 14"
-
-        val block = binding.aiBlock
-        val width = 2560
-        val widthSpec = android.view.View.MeasureSpec.makeMeasureSpec(
-            width - (28 * context.resources.displayMetrics.density).toInt(), android.view.View.MeasureSpec.EXACTLY
-        )
-        val heightSpec = android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED)
-        block.measure(widthSpec, heightSpec)
-        block.layout(0, 0, block.measuredWidth, block.measuredHeight)
-        val bitmap = Bitmap.createBitmap(width, block.measuredHeight + 40, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.drawColor(0xFF000000.toInt())
-        canvas.translate(14f, 20f)
-        block.draw(canvas)
-        val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher_v5.35_AiSettings.png").outputStream().use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-        }
-        assertTrue("the block must have height (${block.measuredHeight})", block.measuredHeight > 200)
-        assertTrue("the block must stay inside the screen's width", block.measuredWidth <= width)
-        // v5.35 — the master switch is the first control: above the key line, above everything.
-        val masterTop = binding.switchAiMaster.top
-        var top = 0
-        var node: android.view.View? = binding.switchAiMaster
-        while (node != null && node !== binding.aiBlock) {
-            top += node.top
-            node = node.parent as? android.view.View
-        }
-        val keyTop = binding.tvAiKeyStatus.top
-        assertTrue(
-            "the master switch must sit above the key line ($masterTop … $keyTop)",
-            top <= keyTop
-        )
-    }
-
-    /**
-     * v5.29 (2026-12-08) — the orb's four states side by side, and the home screen while it listens.
-     *
-     * The driver approved the look of IDLE / THINKING / SPEAKING in the 셋톡 room; LISTENING is new
-     * in this build (the microphone is really open), so it is shown here before the car sees it:
-     * rings walking inward instead of outward, and 24 bars around the rim moved by the microphone's
-     * own level. Each cell is drawn from the real [com.hyteck.bmwf07launcher.ui.AiOrbView], so the
-     * picture is the code, not a drawing of it.
-     */
-    @Test
-    fun aiOrbStates() {
-        val context: Context = ApplicationProvider.getApplicationContext()
-        val states = listOf(
-            com.hyteck.bmwf07launcher.ui.AiOrbView.State.IDLE,
-            com.hyteck.bmwf07launcher.ui.AiOrbView.State.LISTENING,
-            com.hyteck.bmwf07launcher.ui.AiOrbView.State.THINKING,
-            com.hyteck.bmwf07launcher.ui.AiOrbView.State.SPEAKING
-        )
-        val cell = 340
-        val sheet = Bitmap.createBitmap(cell * states.size, cell, Bitmap.Config.ARGB_8888)
-        val sheetCanvas = Canvas(sheet)
-        sheetCanvas.drawColor(0xFF0A0E16.toInt())
-        val drawn = ArrayList<Bitmap>(states.size)
-        for ((index, state) in states.withIndex()) {
-            val orb = com.hyteck.bmwf07launcher.ui.AiOrbView(context)
-            orb.measure(
-                android.view.View.MeasureSpec.makeMeasureSpec(168, android.view.View.MeasureSpec.EXACTLY),
-                android.view.View.MeasureSpec.makeMeasureSpec(168, android.view.View.MeasureSpec.EXACTLY)
-            )
-            orb.layout(0, 0, 168, 168)
-            orb.state = state
-            // The microphone of a driver talking at arm's length in the cabin.
-            if (state == com.hyteck.bmwf07launcher.ui.AiOrbView.State.LISTENING) orb.level = 0.75f
-            sheetCanvas.save()
-            sheetCanvas.translate(index * cell + 67f, 67f)
-            orb.draw(sheetCanvas)
-            sheetCanvas.restore()
-
-            val one = Bitmap.createBitmap(168, 168, Bitmap.Config.ARGB_8888)
-            one.eraseColor(Color.TRANSPARENT)
-            orb.draw(Canvas(one))
-            drawn.add(one)
-        }
-        val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher_v5.29_AiOrb_States.png").outputStream().use { out ->
-            sheet.compress(Bitmap.CompressFormat.PNG, 100, out)
-        }
-        // Every state must be visibly its own: a listening orb that looks like an idle one would
-        // tell the driver nothing while the microphone is open.
-        for (i in 1 until drawn.size) {
-            assertTrue(
-                "state ${states[i]} must differ from ${states[i - 1]}",
-                lightPixels(drawn[i]) > 0 && !samePicture(drawn[i], drawn[i - 1])
-            )
-        }
-
-        // And the same orb on the home screen, while listening.
-        val home = IdriveHomeView(context)
-        home.setReading(reading)
-        home.setClock("PM 9:58")
-        home.setNowPlaying(media)
-        home.setNaviState(navi)
-        home.setMapNote("NAVER MAP")
-        home.setAiState(com.hyteck.bmwf07launcher.ui.AiOrbView.State.LISTENING)
-        home.setAiLevel(0.75f)
-        render(home, "BMW-MN-Launcher_v5.29_Home_Listening.png")
-    }
-
-    /**
-     * v5.31 (2026-12-09) — the aura, on its own sheet and on the home screen.
-     *
-     * The driver's approved style is `downloads/BMW-MN-Launcher_AI_Aura_Clean.gif`: a clean ring at
-     * rest and, while the orb works, a wide soft light behind it that brightens and dims slowly —
-     * *"반짝이는 빼자"*, *"평상시에는 그냥 가만히 있다가 동작할 때만 … 서서히 뒤에 아우라가 살짝
-     * 천천히 깜빡깜빡이는"*. This test draws the real [com.hyteck.bmwf07launcher.ui.AiOrbView] in
-     * all four states and then measures the one thing the sentences are about: there is light
-     * outside the ring while the orb works, and almost none at rest.
-     */
-    @Test
-    fun aiOrbStatesWithTheAura() {
-        val context: Context = ApplicationProvider.getApplicationContext()
-        val states = listOf(
-            com.hyteck.bmwf07launcher.ui.AiOrbView.State.IDLE to "IDLE",
-            com.hyteck.bmwf07launcher.ui.AiOrbView.State.LISTENING to "LISTENING",
-            com.hyteck.bmwf07launcher.ui.AiOrbView.State.THINKING to "THINKING",
-            com.hyteck.bmwf07launcher.ui.AiOrbView.State.SPEAKING to "SPEAKING"
-        )
-        val cell = 380
-        val cellHeight = 400
-        val sheet = Bitmap.createBitmap(cell * states.size, cellHeight, Bitmap.Config.ARGB_8888)
-        val sheetCanvas = Canvas(sheet)
-        sheetCanvas.drawColor(0xFF0A0E16.toInt())
-        val caption = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            isSubpixelText = true
-            color = 0xFF7FA6BC.toInt()
-            textSize = 22f
-            textAlign = android.graphics.Paint.Align.CENTER
-            typeface = androidx.core.content.res.ResourcesCompat.getFont(context, R.font.orbitron)
-            letterSpacing = 0.12f
-        }
-        val drawn = LinkedHashMap<String, Bitmap>()
-        for ((index, entry) in states.withIndex()) {
-            val (state, name) = entry
-            val orb = com.hyteck.bmwf07launcher.ui.AiOrbView(context)
-            orb.measure(
-                android.view.View.MeasureSpec.makeMeasureSpec(168, android.view.View.MeasureSpec.EXACTLY),
-                android.view.View.MeasureSpec.makeMeasureSpec(168, android.view.View.MeasureSpec.EXACTLY)
-            )
-            orb.layout(0, 0, 168, 168)
-            orb.state = state
-            if (state == com.hyteck.bmwf07launcher.ui.AiOrbView.State.LISTENING) orb.level = 0.75f
-
-            sheetCanvas.save()
-            sheetCanvas.translate(index * cell + (cell - 168) / 2f, 56f)
-            orb.draw(sheetCanvas)
-            sheetCanvas.restore()
-            sheetCanvas.drawText(name, index * cell + cell / 2f, 320f, caption)
-            sheetCanvas.drawLine(
-                index * cell + 40f, cellHeight - 24f,
-                (index + 1) * cell - 40f, cellHeight - 24f, caption
-            )
-
-            val one = Bitmap.createBitmap(168, 168, Bitmap.Config.ARGB_8888)
-            one.eraseColor(Color.TRANSPARENT)
-            orb.draw(Canvas(one))
-            drawn[name] = one
-        }
-        val dir = File("build/previews").apply { mkdirs() }
-        File(dir, "BMW-MN-Launcher_v5.31_AiOrb_States.png").outputStream().use { out ->
-            sheet.compress(Bitmap.CompressFormat.PNG, 100, out)
-        }
-
-        // The aura itself: light outside the 58 px ring (radius 62 … 80 of a box whose half is
-        // 84), which IDLE must not have. Measured on the drawn pixels, not on a drawing.
-        val idleLight = bandAlpha(drawn.getValue("IDLE"), 62f, 80f)
-        for (name in listOf("LISTENING", "THINKING", "SPEAKING")) {
-            val working = bandAlpha(drawn.getValue(name), 62f, 80f)
-            assertTrue(
-                "$name must carry an aura outside the ring: $working vs IDLE's $idleLight",
-                working > idleLight * 2f
-            )
-        }
-        // And resting must stay quiet: the halo is 0.14, so nothing near the box's edge is bright.
-        assertTrue("IDLE keeps still: $idleLight", idleLight < 24f)
-        // Each state is still visibly its own shape.
-        for (name in listOf("LISTENING", "THINKING", "SPEAKING")) {
-            assertTrue("$name must differ from IDLE", !samePicture(drawn.getValue(name), drawn.getValue("IDLE")))
-        }
-
-        // The home screen with the orb working, i.e. the aura over the map.
-        val home = IdriveHomeView(context)
-        home.setReading(reading)
-        home.setClock("PM 9:58")
-        home.setNowPlaying(media)
-        home.setNaviState(navi)
-        home.setMapNote("NAVER MAP")
-        home.setAiState(com.hyteck.bmwf07launcher.ui.AiOrbView.State.LISTENING)
-        home.setAiLevel(0.75f)
-        render(home, "BMW-MN-Launcher_v5.31_Home.png")
-    }
-
-    /** The mean alpha of the pixels in an annulus of the 168 px orb box, 0 … 255. */
-    private fun bandAlpha(bitmap: Bitmap, inner: Float, outer: Float): Float {
-        val c = bitmap.width / 2f
-        var sum = 0L
-        var count = 0
-        val outer2 = outer * outer
-        val inner2 = inner * inner
-        for (y in 0 until bitmap.height) {
-            for (x in 0 until bitmap.width) {
-                val dx = x - c
-                val dy = y - c
-                val d2 = dx * dx + dy * dy
-                if (d2 < inner2 || d2 > outer2) continue
-                sum += bitmap.getPixel(x, y) ushr 24 and 0xFF
-                count++
-            }
-        }
-        return if (count == 0) 0f else sum.toFloat() / count
-    }
-
+    /** How many pixels of the picture are lit at all — the "this screen drew something" check. */
     private fun lightPixels(bitmap: Bitmap): Int {
         var count = 0
         for (x in 0 until bitmap.width) {
@@ -858,16 +606,7 @@ class PreviewRenderTest {
         return count
     }
 
-    private fun samePicture(a: Bitmap, b: Bitmap): Boolean {
-        for (x in 0 until a.width step 2) {
-            for (y in 0 until a.height step 2) {
-                if (a.getPixel(x, y) != b.getPixel(x, y)) return false
-            }
-        }
-        return true
-    }
-
-    /** The bounding box of the orb's blue light inside [l, t, r, b], or null for none. */
+    /** The bounding box of the launcher's accent-blue light inside [l, t, r, b], or null for none. */
     private fun blueBox(
         bitmap: Bitmap,
         l: Int,
@@ -1083,29 +822,27 @@ class PreviewRenderTest {
     }
 
     /**
-     * v5.5 (2026-12-04) — the TPMS card's three states on one picture: a normal tire, a low one
-     * (amber), a badly low one (red) and a wheel the car has not reported (`-- bar`). The picture is
-     * for the eye; the assertion holds the two things the user asked for by number — the header
-     * cards sit exactly over the six cells' two columns, and nothing of the old full-width header
-     * band is left where they are.
+     * v5.39 (2026-12-11) — the header card that took the TPMS card's place: the car from above with
+     * one door and the tailgate open. The picture is for the eye; [DoorCardTest] holds the pixels by
+     * number (orange on an open opening, none on a shut car), and this one renders the state the
+     * driver will look at in the car.
      */
     @Test
-    fun sportClusterTpmsStates() {
+    fun sportClusterDoorStates() {
+        // v5.39 — the header card holds the car's six openings, not the tires: one door and the
+        // tailgate open is the state a driver actually catches.
         val context: Context = ApplicationProvider.getApplicationContext()
         val view = SportClusterView(context)
         view.setReading(
             reading.copy(
-                tpms = TpmsReading(
-                    fl = TireReading(2.5f, 38),
-                    fr = TireReading(2.0f, 31),
-                    rl = TireReading(1.6f, 27),
-                    rr = TireReading(null, null)
+                doors = com.hyteck.bmwf07launcher.ui.Doors(
+                    fl = true, fr = false, rl = false, rr = false, trunk = true, hood = false
                 )
             )
         )
         view.setClock("PM 9:58")
         view.setNowPlaying(media)
-        render(view, "BMW-MN-Launcher-v5.5-Sport-tpms-states.png")
+        render(view, "BMW-MN-Launcher-v5.39-Sport-doors.png")
     }
 
     /**

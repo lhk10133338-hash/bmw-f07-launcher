@@ -45,7 +45,7 @@ class SplitDockTest {
     /** The widths the layout and the keep-out both use: 104 dp rail, 56 dp dock. */
     @Test
     fun theRailAndTheDockKeepTheirWidths() {
-        assertEquals(104, SplitDock.RAIL_DP)
+        assertEquals(104, SplitDock.RAIL_DESIGN)
         assertEquals(56, SplitDock.DOCK_DP)
     }
 

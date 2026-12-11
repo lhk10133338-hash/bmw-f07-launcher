@@ -95,42 +95,23 @@ class HomeTouchTest {
         assertEquals("a tap on the song opens the player", 1, opened)
     }
 
+    /**
+     * v5.39 (2026-12-11) — the map's bottom-right corner is the map's own again.
+     *
+     * The assistant's orb was a child view over that corner (`x 2368 … 2536`, `y 446 … 614`), so a
+     * finger there never reached the map. The orb went with the assistant, and these points must
+     * now fall through to the map texture exactly like the rest of the map does.
+     */
     @Test
-    fun theOrbSitsAboveTheMapsOwnBottomBar() {
-        // v5.28 — the user's photo of 2026-12-08 (*"이거 살짝 겹치니까 위로 올려줘"*): the orb's
-        // rim used to reach y 702 and touch Naver Map's bottom bar; it now ends at 614.
+    fun theMapsCornerIsTheMapsOwnAgain() {
         val view = laidOutHome()
-        assertEquals("the orb's left edge", 2368, view.aiOrb.left)
-        assertEquals("the orb's top edge", 446, view.aiOrb.top)
-        assertEquals("the orb's right edge", 2536, view.aiOrb.right)
-        assertEquals("the orb's bottom edge", 614, view.aiOrb.bottom)
-        assertTrue("the orb must clear the map's bottom bar", view.aiOrb.bottom <= 620)
-    }
-
-    @Test
-    fun aTapAnywhereOnTheTelemetryCardCallsTheAi() {
-        // v5.28 — the user's *"오른쪽 정보바 … 그쪽 아무 데나 터치하면 그 호출할 수 있게"*: every
-        // corner of the car-information card is the AI's button, not only its centre.
-        for (point in listOf(150 to 30, 400 to 150, 860 to 250)) {
-            val view = laidOutHome()
-            var calls = 0
-            view.onAiInvoke = { calls++ }
-            val x = point.first.toFloat()
-            val y = point.second.toFloat()
-            val down = event(MotionEvent.ACTION_DOWN, x, y)
-            assertTrue(
-                "the telemetry card takes its own touch at ${point.first},${point.second}",
+        for (point in listOf(2400 to 480, 2500 to 590, 2452 to 530)) {
+            val down = event(MotionEvent.ACTION_DOWN, point.first.toFloat(), point.second.toFloat())
+            assertFalse(
+                "a touch at ${point.first},${point.second} belongs to the map now",
                 view.dispatchTouchEvent(down)
             )
-            val up = event(MotionEvent.ACTION_UP, x, y, down.eventTime)
-            view.dispatchTouchEvent(up)
             down.recycle()
-            up.recycle()
-            assertEquals("one AI call for ${point.first},${point.second}", 1, calls)
-            assertEquals(
-                com.hyteck.bmwf07launcher.ui.AiOrbView.State.THINKING,
-                view.aiOrb.state
-            )
         }
     }
 
