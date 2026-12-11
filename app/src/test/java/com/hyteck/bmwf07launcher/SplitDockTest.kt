@@ -42,11 +42,30 @@ class SplitDockTest {
         }
     }
 
-    /** The widths the layout and the keep-out both use: 104 dp rail, 56 dp dock. */
+    /** The widths the layout and the keep-out both use: 104 design px rail, 56 dp dock. */
     @Test
     fun theRailAndTheDockKeepTheirWidths() {
         assertEquals(104, SplitDock.RAIL_DESIGN)
         assertEquals(56, SplitDock.DOCK_DP)
+    }
+
+    /**
+     * v5.39 (2026-12-11) — the rail's 104 design px are converted once, against the screen.
+     *
+     * The bug the driver reported (*"스플릿 화면 독이 홈과 크기가 다르다"*) was a unit change: the rail
+     * was 104 **dp**, and dp is multiplied by the unit's density (> 1.0), so the split screen's rail
+     * came out wider than the 104 px the home and the cluster draw. On the 2560 px unit the number
+     * must come back unchanged; on a wider screen it scales with the design space, not with the
+     * density.
+     */
+    @Test
+    fun theRailIsTheScreensOwnDesignPixels() {
+        assertEquals(104, SplitDock.pixels(SplitDock.RAIL_DESIGN, 2560))
+        assertEquals(156, SplitDock.pixels(SplitDock.RAIL_DESIGN, 3840))
+        // The margins scale with it, so the column keeps its proportions.
+        assertEquals(8, SplitDock.pixels(8, 2560))
+        assertEquals(12, SplitDock.pixels(12, 2560))
+        assertEquals(12, SplitDock.pixels(8, 3840))
     }
 
     /** 8/8/12/8 dp on the left, mirrored on the right, so the column does not jump apart. */
