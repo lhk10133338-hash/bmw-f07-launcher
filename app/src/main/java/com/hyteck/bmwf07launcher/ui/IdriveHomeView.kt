@@ -22,6 +22,7 @@ import androidx.core.content.res.ResourcesCompat
 import com.hyteck.bmwf07launcher.R
 import com.hyteck.bmwf07launcher.media.NowPlaying
 import com.hyteck.bmwf07launcher.navi.NaviTurnState
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -161,6 +162,16 @@ class IdriveHomeView @JvmOverloads constructor(
 
         /** The hazard triangle: 52 px wide at its base, 44 px tall. */
         private const val HAZ_HALF_W = 26f
+
+        /**
+         * v5.40 (2026-12-12) — the double triangle's three thicknesses: the outer outline, the gap
+         * the panel shows through between the outlines, and the inner outline. The unit is the 44 px
+         * tall symbol, so the three together take 9.6 of the 26 px from the base's edge to its
+         * centre line.
+         */
+        private const val HAZ_BAND = 4.2f
+        private const val HAZ_GAP = 2.4f
+        private const val HAZ_RING = 3.0f
 
         /**
          * One step of the sweep: innermost 1 → 2 → 3 → 4 outward, a short hold on all four, then
@@ -1004,10 +1015,20 @@ class IdriveHomeView @JvmOverloads constructor(
     }
 
     /**
-     * The hazard triangle, with the driver's `!` cut out of it in the card's own dark tone.
+     * v5.40 (2026-12-12) — the hazard symbol: one empty triangle inside another, not the `!` that
+     * stood here until v5.39.
      *
-     * The exclamation is drawn in the card's background rather than in another colour because that
-     * is what the approved picture shows: a red triangle with the mark punched through it.
+     * The driver asked for it in those words (*"비상등 세모안에 느낌표를 지우고 세모안에 세모를 하나
+     * 더 그려서 넣어"*), and it is the symbol the standard draws for these lamps: ISO 2575 and UN
+     * R121 give the hazard warning signal as a triangle inside a larger triangle, an empty outline
+     * within an outline — the tell-tale you also find on the dashboard's hazard button.
+     *
+     * The four steps below are the same triangle path twice over: the outer band, its cut-out, the
+     * inner band, and that band's own hole. Every cut is the panel's own dark tone ([HAZ_CUT]) and
+     * not another colour, because the symbol is two red outlines with the panel showing between
+     * them; the ring is measured from the outer triangle's inscribed circle, so the gap is the same
+     * on all three sides. The dim (lamps-off) state draws the same four steps in the maroon tone,
+     * so the shape is still there, faintly, exactly where the lit one will be.
      */
     private fun drawHazard(canvas: Canvas, cx: Float, top: Float, bottom: Float, color: Int) {
         fill.shader = null
@@ -1018,13 +1039,43 @@ class IdriveHomeView @JvmOverloads constructor(
         path.lineTo(cx - HAZ_HALF_W, bottom)
         path.close()
         canvas.drawPath(path, fill)
-        if (color == HAZ_DIM) return
+
+        val inr = hazardInradius(top, bottom)
+        fill.color = HAZ_CUT
+        hazardRing(cx, top, bottom, inr, inr - HAZ_BAND)
+        canvas.drawPath(path, fill)
+
+        fill.color = color
+        hazardRing(cx, top, bottom, inr, inr - HAZ_BAND - HAZ_GAP)
+        canvas.drawPath(path, fill)
 
         fill.color = HAZ_CUT
-        val barTop = top + 12f
-        val barBottom = top + 27.5f
-        canvas.drawRoundRect(cx - 2.45f, barTop, cx + 2.45f, barBottom, 2.45f, 2.45f, fill)
-        canvas.drawCircle(cx, bottom - 13.5f, 2.5f, fill)
+        hazardRing(cx, top, bottom, inr, inr - HAZ_BAND - HAZ_GAP - HAZ_RING)
+        canvas.drawPath(path, fill)
+    }
+
+    /** The radius of the circle inscribed in the 52 px hazard triangle that spans [top]…[bottom]. */
+    private fun hazardInradius(top: Float, bottom: Float): Float {
+        val h = bottom - top
+        val side = hypot(HAZ_HALF_W, h)
+        return HAZ_HALF_W * h / (HAZ_HALF_W + side)
+    }
+
+    /**
+     * Leaves in [path] the triangle similar to the hazard's outline (whose inscribed circle has
+     * radius [outline]) whose own inscribed circle has radius [r] and the same incenter — so a band
+     * of even thickness on every side is what a bigger radius minus a smaller one draws.
+     */
+    private fun hazardRing(cx: Float, top: Float, bottom: Float, outline: Float, r: Float) {
+        val side = hypot(HAZ_HALF_W, bottom - top)
+        val middleY = bottom - outline
+        val halfW = HAZ_HALF_W * (r / outline)
+        val apexY = middleY - r * side / HAZ_HALF_W
+        path.reset()
+        path.moveTo(cx, apexY)
+        path.lineTo(cx + halfW, middleY + r)
+        path.lineTo(cx - halfW, middleY + r)
+        path.close()
     }
 
     /**

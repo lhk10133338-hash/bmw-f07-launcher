@@ -386,10 +386,17 @@ class PreviewRenderTest {
                 isLitGreen(colour)
             )
         }
-        // The hazard triangle: red at its two upper corners' height, and the mark cut out of it in
-        // the card's own dark tone (a lit triangle would be solid red down the middle).
-        assertTrue("the hazard triangle must be lit", isHazardRed(bitmap.getPixel(743, 650)))
-        assertTrue("the mark must be cut out of the triangle", !isHazardRed(bitmap.getPixel(743, 656)))
+        // The hazard triangle: two outlines with the panel showing between them (v5.40).
+        assertTrue("the hazard's outer band must be lit", isHazardRed(bitmap.getPixel(733, 665)))
+        assertTrue("the inner outline's base must be lit", isHazardRed(bitmap.getPixel(743, 676)))
+        assertTrue(
+            "the inner triangle must be empty — the panel shows through its middle",
+            !isHazardRed(bitmap.getPixel(743, 668))
+        )
+        assertTrue(
+            "the two outlines must be separated by the panel's own tone",
+            !isHazardRed(bitmap.getPixel(743, 652)) && !isHazardRed(bitmap.getPixel(743, 679))
+        )
 
         // The volume cluster: 43 px circles on y 525, the level in the accent colour above the
         // small ceiling, and the crossed-out speaker in red.
@@ -471,6 +478,97 @@ class PreviewRenderTest {
         val dir = File("build/previews").apply { mkdirs() }
         File(dir, "BMW-MN-Launcher_v5.36_Turn_Frames.png").outputStream().use { out ->
             strip.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+    }
+
+    /**
+     * v5.40 (2026-12-12) — the hazard symbol the driver asked for: the `!` gone, one empty triangle
+     * inside another.
+     *
+     * The two pictures are the deliverable (`downloads/BMW-MN-Launcher_v5.40_Hazard_Preview.png`,
+     * `…_Hazard_Zoom.png`): the whole home screen at the car's 2560×720 with the hazard on — both
+     * sides of the sequential indicator swept and the triangle lit — and a zoom sheet of the trip
+     * card's turn panel with the symbol itself at 9×.
+     *
+     * The assertion walks the symbol's centre column from its apex to its base: three red bands
+     * (outer outline, inner outline's apex, inner outline's base) with the panel's dark tone between
+     * them, and nothing red in the middle of the inner triangle. A `!`, or a single triangle, cannot
+     * pass that walk.
+     */
+    @Test
+    fun iDriveHomeV540HazardDoubleTriangle() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val view = IdriveHomeView(context)
+        view.nowMs = { 1_000L }
+        view.setReading(reading.copy(turnLeft = false, turnRight = false, hazard = true))
+        // 500 ms into the cycle is the hold on all four chevrons, with the hazard lit.
+        view.nowMs = { 1_500L }
+        view.setClock("PM 9:58")
+        view.setNowPlaying(media)
+        view.setNaviState(navi)
+        view.setMapNote("NAVER MAP")
+        view.setVolume(IdriveHomeView.VolumeInfo(level = 28, maxLevel = 30, muted = false))
+        val bitmap = render(view, "BMW-MN-Launcher_v5.40_Hazard_Preview.png")
+
+        // The symbol's centre column, x 744, from its apex (y 641) to its base (y 685):
+        // band 641…650, gap to 655, the inner outline's apex to 660.7, its empty middle to 675,
+        // its base bar to 677.8, the gap to 680.4, the outer base bar to 685.
+        val redRows = (640..686).map { y -> isHazardRed(bitmap.getPixel(744, y)) }
+        val runs = ArrayList<Pair<Boolean, Int>>()
+        for (red in redRows) {
+            val last = runs.lastOrNull()
+            if (last != null && last.first == red) runs[runs.lastIndex] = red to last.second + 1
+            else runs.add(red to 1)
+        }
+        val bands = runs.filter { it.first && it.second >= 2 }
+        assertTrue(
+            "the centre column must cross three red bands (outer, inner apex, inner base): $runs",
+            bands.size >= 3
+        )
+        assertTrue(
+            "the two outlines must be separated by dark: $runs",
+            runs.count { !it.first && it.second >= 2 } >= 2
+        )
+        assertTrue(
+            "the inner triangle must be empty: $runs",
+            !isHazardRed(bitmap.getPixel(744, 668))
+        )
+
+        // …and the symbol is still 52 px wide at its base, with its widest lit row on the base bar.
+        var widest = 0
+        for (y in 641 until 686) {
+            var count = 0
+            for (x in 700 until 790) if (isHazardRed(bitmap.getPixel(x, y))) count++
+            if (count > widest) widest = count
+        }
+        assertTrue("the hazard is 52 px wide at its base (widest lit row was $widest)", widest in 44..52)
+
+        // The zoom sheet: the trip card's turn panel at 3×, the lit symbol at 9×, and the same
+        // symbol with the lamps off, so the dim state's two outlines can be judged too.
+        val panel = Bitmap.createBitmap(bitmap, 124, 606, 748, 104)
+        val panelZoom = Bitmap.createScaledBitmap(panel, 748 * 3, 104 * 3, false)
+        val symbol = Bitmap.createBitmap(bitmap, 706, 637, 76, 52)
+        val symbolZoom = Bitmap.createScaledBitmap(symbol, 76 * 9, 52 * 9, false)
+
+        val off = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val offCanvas = Canvas(off)
+        offCanvas.drawColor(Color.BLACK)
+        view.nowMs = { 1_000L }
+        view.setReading(reading.copy(turnLeft = false, turnRight = false, hazard = false))
+        view.draw(offCanvas)
+        val dimZoom = Bitmap.createScaledBitmap(
+            Bitmap.createBitmap(off, 706, 637, 76, 52), 76 * 9, 52 * 9, false
+        )
+
+        val sheet = Bitmap.createBitmap(748 * 3, 104 * 3 + 52 * 9 + 20, Bitmap.Config.ARGB_8888)
+        val sheetCanvas = Canvas(sheet)
+        sheetCanvas.drawColor(0xFF0A0E16.toInt())
+        sheetCanvas.drawBitmap(panelZoom, 0f, 0f, null)
+        sheetCanvas.drawBitmap(symbolZoom, 24f, 104f * 3 + 10f, null)
+        sheetCanvas.drawBitmap(dimZoom, 24f + 76f * 9 + 24f, 104f * 3 + 10f, null)
+        val dir = File("build/previews").apply { mkdirs() }
+        File(dir, "BMW-MN-Launcher_v5.40_Hazard_Zoom.png").outputStream().use { out ->
+            sheet.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }
 

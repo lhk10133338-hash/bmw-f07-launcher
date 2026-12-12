@@ -26,8 +26,8 @@ android {
         applicationId = "com.hyteck.bmwf07launcher"
         minSdk = 26
         targetSdk = 34
-        versionCode = 70
-        versionName = "5.39"
+        versionCode = 71
+        versionName = "5.40"
 
         // v5.39 (2026-12-11) — the built-in Gemini key went with the assistant. Nothing in this
         // build reads `local.properties`, and no BuildConfig field carries a secret any more.
